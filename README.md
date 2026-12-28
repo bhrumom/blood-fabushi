@@ -54,6 +54,18 @@
 
 ---
 
+## Download Native Installers (`v4.0.0-beta.1`)
+
+Download pre-built installers directly from [GitHub Releases (`v4.0.0-beta.1`)](https://github.com/bhrumom/blood-fabushi/releases/tag/v4.0.0-beta.1):
+
+| Platform | Native Installer | Portable Archive | One-Line Install |
+|---|---|---|---|
+| **macOS (Apple Silicon `arm64`)** | `Fabushi-4.0.0-beta.1-macos-arm64.dmg` (Drag-to-Applications) · `.pkg` (Click-to-Install + `/usr/local/bin` CLI) | `Fabushi-4.0.0-beta.1-macos-arm64.zip` | `curl -fsSL https://raw.githubusercontent.com/bhrumom/blood-fabushi/main/scripts/install.sh \| sh` |
+| **Windows (`x86_64`)** | `Fabushi-4.0.0-beta.1-windows-x86_64-setup.exe` (Inno Setup 6 Wizard + PATH + Uninstaller) | `Fabushi-4.0.0-beta.1-windows-x86_64.zip` | `irm https://raw.githubusercontent.com/bhrumom/blood-fabushi/main/scripts/install.ps1 \| iex` |
+| **Linux (`x86_64`)** | `Fabushi-4.0.0-beta.1-linux-amd64.deb` (`sudo apt install ./Fabushi-*.deb`) · `.rpm` (`sudo dnf install ./Fabushi-*.rpm`) | `blood-fabushi-v4.0.0-beta.1-linux-x86_64.tar.gz` | `curl -fsSL https://raw.githubusercontent.com/bhrumom/blood-fabushi/main/scripts/install.sh \| sh` |
+
+---
+
 ## Quick Start
 
 ### 1. Build & Run Locally (Blood `v0.0.25`)

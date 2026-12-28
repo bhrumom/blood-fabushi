@@ -4,26 +4,106 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag to build and attach installers to (e.g. v4.0.0-beta.1)"
+        required: true
+        default: "v4.0.0-beta.1"
 
 permissions:
   contents: write
 
+env:
+  BLOOD_VERSION: "0.0.25"
+
 jobs:
-  build-release:
-    name: Build & Package (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: linux-x86_64
-            blood_asset: blood-0.0.25-linux-x86_64.tar.gz
-          - os: macos-15
-            target: macos-arm64
-            blood_asset: blood-0.0.25-macos-arm64.tar.gz
-    env:
-      BLOOD_VERSION: "0.0.25"
+  resolve-tag:
+    name: Resolve Release Tag
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag_name }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    name: Build Linux Installers (.deb, .rpm, .tar.gz)
+    needs: resolve-tag
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Packaging Tools (rpm)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.local/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+            | tar -xz -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
+
+      - name: Verify, Build & Package Linux Installers
+        shell: bash
+        run: |
+          VERSION="${{ needs.resolve-tag.outputs.version }}"
+          blood pkg fetch
+          blood check
+          blood lint
+          blood test
+          mkdir -p build/bin release/linux
+          blood build --release fabushi_server.main -o build/bin/fabushi-server
+          blood build --release fabushi_miniapp_server.main -o build/bin/fabushi-miniapp-server
+          blood build --release fabushi_desktop.main -o build/bin/fabushi-desktop
+          blood build --release fabushi_tui.main -o build/bin/fabushi-tui
+          blood build --release fabushi_cli.main -o build/bin/fabushi-cli
+          blood build --release fabushi_remote_daemon.main -o build/bin/fabushi-remote-daemon
+          blood build --release fabushi_verify.main -o build/bin/fabushi-verify
+          ./build/bin/fabushi-verify
+          ./build/bin/fabushi-desktop --headless-probe
+          python3 scripts/package_linux.py \
+            --version "$VERSION" \
+            --arch x86_64 \
+            --bin-dir build/bin \
+            --out-dir release/linux \
+            --require-rpm
+          ls -lh release/linux/
+
+      - name: Upload Linux Installers to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ needs.resolve-tag.outputs.tag }}"
+          gh release upload "$TAG" \
+            --repo "${GITHUB_REPOSITORY}" \
+            release/linux/*.deb \
+            release/linux/*.rpm \
+            release/linux/*.tar.gz \
+            --clobber || true
+
+      - name: Upload Linux Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: release/linux/*
+
+  build-macos:
+    name: Build macOS Installers (.dmg, .pkg, .zip)
+    needs: resolve-tag
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
@@ -31,53 +111,152 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$HOME/.local/blood"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${{ matrix.blood_asset }}" \
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz" \
             | tar -xz -C "$HOME/.local/blood"
           echo "$HOME/.local/blood" >> "$GITHUB_PATH"
           "$HOME/.local/blood/blood" --version
 
-      - name: Verify Workspace & Build Release Binaries
+      - name: Verify, Build & Package macOS Installers
         shell: bash
         run: |
+          VERSION="${{ needs.resolve-tag.outputs.version }}"
           blood pkg fetch
           blood check
           blood lint
           blood test
-          TAG="${GITHUB_REF_NAME}"
-          PKG="blood-fabushi-${TAG}-${{ matrix.target }}"
-          mkdir -p "release/${PKG}"
-          blood build --release fabushi_server.main -o "release/${PKG}/fabushi-server"
-          blood build --release fabushi_miniapp_server.main -o "release/${PKG}/fabushi-miniapp-server"
-          blood build --release fabushi_desktop.main -o "release/${PKG}/fabushi-desktop"
-          blood build --release fabushi_tui.main -o "release/${PKG}/fabushi-tui"
-          blood build --release fabushi_cli.main -o "release/${PKG}/fabushi-cli"
-          blood build --release fabushi_remote_daemon.main -o "release/${PKG}/fabushi-remote-daemon"
-          blood build --release fabushi_verify.main -o "release/${PKG}/fabushi-verify"
-          "./release/${PKG}/fabushi-verify"
-          "./release/${PKG}/fabushi-desktop" --headless-probe
-          cp README.md AGENTS.md docker-compose.yml "release/${PKG}/"
-          cp -r deploy "release/${PKG}/"
-          (cd release && tar -czf "${PKG}.tar.gz" "${PKG}")
-          (cd release && (command -v sha256sum >/dev/null && sha256sum "${PKG}.tar.gz" || shasum -a 256 "${PKG}.tar.gz") > "${PKG}.sha256")
+          mkdir -p build/bin release/macos
+          blood build --release fabushi_server.main -o build/bin/fabushi-server
+          blood build --release fabushi_miniapp_server.main -o build/bin/fabushi-miniapp-server
+          blood build --release fabushi_desktop.main -o build/bin/fabushi-desktop
+          blood build --release fabushi_tui.main -o build/bin/fabushi-tui
+          blood build --release fabushi_cli.main -o build/bin/fabushi-cli
+          blood build --release fabushi_remote_daemon.main -o build/bin/fabushi-remote-daemon
+          blood build --release fabushi_verify.main -o build/bin/fabushi-verify
+          ./build/bin/fabushi-verify
+          ./build/bin/fabushi-desktop --headless-probe
+          python3 scripts/package_macos.py \
+            --version "$VERSION" \
+            --arch arm64 \
+            --bin-dir build/bin \
+            --out-dir release/macos
+          ls -lh release/macos/
 
-      - name: Upload Platform Tarball to Release
+      - name: Smoke Test macOS DMG Mount & Contents
+        shell: bash
+        run: |
+          DMG="$(ls release/macos/*.dmg | head -n 1)"
+          MOUNT="/tmp/fabushi_dmg_verify"
+          mkdir -p "$MOUNT"
+          hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MOUNT"
+          trap 'hdiutil detach "$MOUNT" -force || true' EXIT
+          ls -la "$MOUNT"
+          test -L "$MOUNT/Applications"
+          test -d "$MOUNT/Fabushi Beta.app" || test -d "$MOUNT/Fabushi.app"
+
+      - name: Upload macOS Installers to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "${GITHUB_REF_NAME}" \
+          TAG="${{ needs.resolve-tag.outputs.tag }}"
+          gh release upload "$TAG" \
             --repo "${GITHUB_REPOSITORY}" \
-            release/*.tar.gz --clobber || true
+            release/macos/*.dmg \
+            release/macos/*.pkg \
+            release/macos/*.zip \
+            release/macos/latest-mac.json \
+            --clobber || true
 
-      - name: Upload Release Artifacts
+      - name: Upload macOS Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
-          path: |
-            release/*.tar.gz
-            release/*.sha256
+          name: release-macos-arm64
+          path: release/macos/*
+
+  build-windows:
+    name: Build Windows Installers (-setup.exe, .zip)
+    needs: resolve-tag
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        shell: pwsh
+        run: |
+          $BloodDir = "$env:USERPROFILE\.local\blood"
+          New-Item -ItemType Directory -Force -Path $BloodDir | Out-Null
+          $ZipPath = "$env:TEMP\blood-${env:BLOOD_VERSION}-windows-x86_64.zip"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v${env:BLOOD_VERSION}/blood-${env:BLOOD_VERSION}-windows-x86_64.zip" -OutFile $ZipPath
+          Expand-Archive -Path $ZipPath -DestinationPath $BloodDir -Force
+          $BloodExe = Get-ChildItem -Path $BloodDir -Filter "blood.exe" -Recurse | Select-Object -First 1
+          if (-not $BloodExe) { throw "blood.exe not found after extraction" }
+          $BloodExe.Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $BloodExe.FullName --version
+
+      - name: Ensure Inno Setup 6 (ISCC)
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc -and -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and -not (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Verify, Build & Package Windows Installers
+        shell: pwsh
+        run: |
+          $Version = "${{ needs.resolve-tag.outputs.version }}"
+          blood pkg fetch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path "build\bin", "release\windows" | Out-Null
+          $Targets = @(
+            @("fabushi_server.main", "build\bin\fabushi-server.exe"),
+            @("fabushi_miniapp_server.main", "build\bin\fabushi-miniapp-server.exe"),
+            @("fabushi_desktop.main", "build\bin\fabushi-desktop.exe"),
+            @("fabushi_tui.main", "build\bin\fabushi-tui.exe"),
+            @("fabushi_cli.main", "build\bin\fabushi-cli.exe"),
+            @("fabushi_remote_daemon.main", "build\bin\fabushi-remote-daemon.exe"),
+            @("fabushi_verify.main", "build\bin\fabushi-verify.exe")
+          )
+          foreach ($t in $Targets) {
+            Write-Host ">>> Building $($t[0]) -> $($t[1])"
+            blood build --release $t[0] -o $t[1]
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          .\build\bin\fabushi-verify.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build\bin\fabushi-desktop.exe --headless-probe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/package_windows.py `
+            --version "$Version" `
+            --arch x86_64 `
+            --bin-dir build\bin `
+            --out-dir release\windows `
+            --require-installer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem release\windows
+
+      - name: Upload Windows Installers to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $Tag = "${{ needs.resolve-tag.outputs.tag }}"
+          $Files = Get-ChildItem release\windows -Include *.exe,*.zip,latest-windows.json -File | ForEach-Object { $_.FullName }
+          gh release upload "$Tag" --repo "${env:GITHUB_REPOSITORY}" @Files --clobber
+
+      - name: Upload Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: release/windows/*
 
   publish-release:
-    needs: build-release
+    name: Combine Checksums & Finalize Release
+    needs: [resolve-tag, build-linux, build-macos, build-windows]
+    if: always() && (needs.build-linux.result == 'success' || needs.build-macos.result == 'success' || needs.build-windows.result == 'success')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -85,21 +264,29 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Combine Checksums & Publish GitHub Release
+      - name: Combine SHA256SUMS.txt & Upload All Release Assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cat artifacts/*.sha256 > artifacts/SHA256SUMS.txt
+          TAG="${{ needs.resolve-tag.outputs.tag }}"
+          cat artifacts/SHA256SUMS-*.txt | sort -k2 > artifacts/SHA256SUMS.txt
+          cat artifacts/SHA256SUMS.txt
           PRERELEASE_FLAG=""
-          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+          if [[ "${TAG}" == *-* ]]; then
             PRERELEASE_FLAG="--prerelease"
           fi
-          gh release create "${GITHUB_REF_NAME}" \
+          UPLOAD_FILES=()
+          for f in artifacts/*.dmg artifacts/*.pkg artifacts/*.exe artifacts/*.deb artifacts/*.rpm artifacts/*.zip artifacts/*.tar.gz artifacts/latest-*.json artifacts/SHA256SUMS.txt; do
+            if [ -f "$f" ]; then
+              UPLOAD_FILES+=("$f")
+            fi
+          done
+          gh release create "${TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
-            artifacts/*.tar.gz artifacts/SHA256SUMS.txt \
-            --title "Blood-Fabushi ${GITHUB_REF_NAME}" \
+            "${UPLOAD_FILES[@]}" \
+            --title "Blood-Fabushi ${TAG}" \
             --generate-notes \
             ${PRERELEASE_FLAG} || \
-          gh release upload "${GITHUB_REF_NAME}" \
+          gh release upload "${TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
-            artifacts/*.tar.gz artifacts/SHA256SUMS.txt --clobber
+            "${UPLOAD_FILES[@]}" --clobber
