@@ -3,6 +3,11 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "README.md"
+      - "assets/**"
+      - "scripts/**"
+      - ".github/workflows/release.yml"
   pull_request:
 
 jobs:
@@ -12,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-14]
+        os: [ubuntu-24.04, macos-15]
     env:
       BLOOD_VERSION: "0.0.25"
     steps:

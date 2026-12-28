@@ -11,6 +11,8 @@
 *.exe
 .blood/
 .DS_Store
+__pycache__/
+*.pyc
 
 # Runtime local data
 /data/

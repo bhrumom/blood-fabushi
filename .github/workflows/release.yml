@@ -103,7 +103,7 @@ jobs:
   build-macos:
     name: Build macOS Installers (.dmg, .pkg, .zip)
     needs: resolve-tag
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -244,7 +244,9 @@ jobs:
         shell: pwsh
         run: |
           $Tag = "${{ needs.resolve-tag.outputs.tag }}"
-          $Files = Get-ChildItem release\windows -Include *.exe,*.zip,latest-windows.json -File | ForEach-Object { $_.FullName }
+          $Files = @(Get-ChildItem -Path "release\windows\*" -Include *.exe,*.zip,latest-windows.json -File | ForEach-Object { $_.FullName })
+          if ($Files.Count -eq 0) { throw "No Windows release installers found in release\windows" }
+          Write-Host "Uploading Windows installers: $($Files -join ', ')"
           gh release upload "$Tag" --repo "${env:GITHUB_REPOSITORY}" @Files --clobber
 
       - name: Upload Windows Artifacts
