@@ -22,14 +22,15 @@ jobs:
         shell: bash
         run: |
           if [ "${{ runner.os }}" = "macOS" ]; then
-            ASSET="blood-v${BLOOD_VERSION}-aarch64-darwin.tar.gz"
+            ASSET="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
           else
-            ASSET="blood-v${BLOOD_VERSION}-x86_64-linux.tar.gz"
+            ASSET="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
           fi
           mkdir -p "$HOME/.local/blood"
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ASSET}" \
-            | tar -xz -C "$HOME/.local/blood" --strip-components=1
+            | tar -xz -C "$HOME/.local/blood"
           echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
 
       - name: Blood Check
         run: blood check

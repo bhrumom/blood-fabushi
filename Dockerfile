@@ -12,10 +12,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl clang git lld tar xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
-RUN ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "aarch64" || echo "x86_64") \
+RUN ARCH=$([ "$TARGETARCH" = "arm64" ] && echo "arm64" || echo "x86_64") \
     && mkdir -p /opt/blood \
-    && curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-v${BLOOD_VERSION}-${ARCH}-linux.tar.gz" \
-       | tar -xz -C /opt/blood --strip-components=1
+    && curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-${ARCH}.tar.gz" \
+       | tar -xz -C /opt/blood
 
 ENV PATH="/opt/blood:${PATH}"
 WORKDIR /src
