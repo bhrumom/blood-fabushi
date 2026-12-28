@@ -39,6 +39,7 @@ jobs:
       - name: Verify Workspace & Build Release Binaries
         shell: bash
         run: |
+          blood pkg fetch
           blood check
           blood lint
           blood test
@@ -58,6 +59,14 @@ jobs:
           cp -r deploy "release/${PKG}/"
           (cd release && tar -czf "${PKG}.tar.gz" "${PKG}")
           (cd release && (command -v sha256sum >/dev/null && sha256sum "${PKG}.tar.gz" || shasum -a 256 "${PKG}.tar.gz") > "${PKG}.sha256")
+
+      - name: Upload Platform Tarball to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            release/*.tar.gz --clobber || true
 
       - name: Upload Release Artifacts
         uses: actions/upload-artifact@v4

@@ -59,6 +59,9 @@
 ### 1. Build & Run Locally (Blood `v0.0.25`)
 
 ```bash
+# Fetch locked official Blood packages (verifies BLAKE3 hashes in package.lock)
+blood pkg fetch
+
 # Check, lint, and run all unit/integration/headless-UI tests
 blood check
 blood lint

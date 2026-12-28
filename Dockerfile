@@ -22,6 +22,7 @@ WORKDIR /src
 COPY . .
 
 RUN mkdir -p /out \
+    && blood pkg fetch \
     && blood build --release fabushi_server.main -o /out/fabushi-server \
     && blood build --release fabushi_miniapp_server.main -o /out/fabushi-miniapp-server \
     && blood build --release fabushi_cli.main -o /out/fabushi-cli \
