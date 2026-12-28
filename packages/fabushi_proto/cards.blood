@@ -1,0 +1,262 @@
+/// Interactive message cards: Polls (all 11 flags), Todos, Invoices, and Generative UI cards.
+namespace fabushi_proto
+
+/// Single option inside a `PollCard`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PollOption {
+    pub id: u32,
+    pub text: str,
+    pub voter_count: u32 = 0u32,
+    pub chosen: bool = false,
+    pub correct: bool = false,
+}
+
+/// Interactive poll or quiz card covering all 11 upstream poll flags and metadata.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PollCard {
+    pub id: str,
+    pub question: str,
+    pub options: Vec<PollOption> = [],
+    pub is_anonymous: bool = true,
+    pub allows_multiple_answers: bool = false,
+    pub is_quiz: bool = false,
+    pub is_closed: bool = false,
+    pub public_voters: bool = false,
+    pub allow_revote: bool = true,
+    pub hide_results_until_close: bool = false,
+    pub shuffle_options: bool = false,
+    pub correct_option_id: Option<u32> = .None,
+    pub solution: Option<str> = .None,
+    pub solution_entities: Vec<MessageEntity> = [],
+    pub close_period: Option<u32> = .None,
+    pub close_date: Option<i64> = .None,
+    pub total_voters: u32 = 0u32,
+    pub chosen_option_ids: Vec<u32> = [],
+    pub recent_voter_ids: Vec<u64> = [],
+    pub creator_id: Option<u64> = .None,
+}
+
+/// Returns `true` if the poll is open for voting at `now_ms`.
+pub fn PollCard.is_open_at(p: PollCard, now_ms: i64) -> bool {
+    if p.is_closed { return false }
+    match p.close_date {
+        .Some(close_ms) => now_ms < close_ms,
+        .None => true,
+    }
+}
+
+/// Validates a candidate set of chosen option IDs against poll cardinality and bounds.
+pub fn PollCard.validate_vote(p: PollCard, option_ids: Vec<u32>, now_ms: i64) -> bool {
+    if !p.is_open_at(now_ms) { return false }
+    if option_ids.is_empty() { return p.allow_revote && !p.is_quiz }
+    if !p.allows_multiple_answers && option_ids.len() > 1u64 { return false }
+    if p.is_quiz && option_ids.len() != 1u64 { return false }
+    let n = option_ids.len()
+    for i in 0u64..n {
+        let .Some(oid) = option_ids.get_cloned(i) else { return false }
+        let found: bool = false
+        let m = p.options.len()
+        for j in 0u64..m {
+            match p.options.get_view(j) {
+                .Some(opt) => {
+                    if opt.id == oid { found = true }
+                },
+                .None => {},
+            }
+        }
+        if !found { return false }
+        for k in (i + 1u64)..n {
+            match option_ids.get_cloned(k) {
+                .Some(other) => {
+                    if other == oid { return false }
+                },
+                .None => return false,
+            }
+        }
+    }
+    true
+}
+
+/// Single task entry inside a collaborative `TodoCard`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct TodoItem {
+    pub id: u32,
+    pub title: str,
+    pub completed: bool = false,
+    pub completed_by: Option<u64> = .None,
+    pub completed_at_ms: Option<i64> = .None,
+    pub assignee_id: Option<u64> = .None,
+    pub due_at_ms: Option<i64> = .None,
+}
+
+/// Collaborative checklist card embedded in a chat message.
+@derive(std.Eq, std.Show, std.Json)
+pub struct TodoCard {
+    pub id: str,
+    pub title: str,
+    pub items: Vec<TodoItem> = [],
+    pub others_can_append: bool = false,
+    pub others_can_mark_done: bool = true,
+    pub creator_id: u64 = 0u64,
+    pub updated_at_ms: i64 = 0i64,
+}
+
+/// Counts completed items in a `TodoCard`.
+pub fn TodoCard.completed_count(t: TodoCard) -> u32 {
+    let count: u32 = 0u32
+    let n = t.items.len()
+    for i in 0u64..n {
+        match t.items.get_view(i) {
+            .Some(item) => {
+                if item.completed {
+                    count = (try std.u32.checked_add(count, 1u32)).ok() ?? std.u32.MAX
+                }
+            },
+            .None => {},
+        }
+    }
+    count
+}
+
+/// Returns `true` when the checklist has at least one item and all items are completed.
+pub fn TodoCard.is_all_done(t: TodoCard) -> bool {
+    if t.items.is_empty() { return false }
+    t.completed_count().to_u64() == t.items.len()
+}
+
+/// Line item in a payment `InvoiceCard` denominated in smallest currency units.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PriceLine {
+    pub label: str,
+    pub amount_minor: i64,
+}
+
+/// Lifecycle state of an invoice payment.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum PaymentStatus {
+    Pending,
+    Authorized,
+    Paid,
+    Failed,
+    Refunded,
+    Cancelled,
+    Expired,
+}
+
+pub fn PaymentStatus.is_terminal(s: PaymentStatus) -> bool {
+    match s {
+        .Paid | .Failed | .Refunded | .Cancelled | .Expired => true,
+        .Pending | .Authorized => false,
+    }
+}
+
+/// Payment invoice card embedded in a message.
+@derive(std.Eq, std.Show, std.Json)
+pub struct InvoiceCard {
+    pub invoice_id: str,
+    pub title: str,
+    pub description: str,
+    pub currency: str,
+    pub prices: Vec<PriceLine> = [],
+    pub total_amount_minor: i64 = 0i64,
+    pub status: PaymentStatus = .Pending,
+    pub provider_token: Option<str> = .None,
+    pub payload: str = "",
+    pub photo_url: Option<str> = .None,
+    pub is_test: bool = false,
+    pub need_name: bool = false,
+    pub need_email: bool = false,
+    pub need_shipping_address: bool = false,
+    pub is_flexible: bool = false,
+    pub receipt_msg_id: Option<i64> = .None,
+    pub paid_by_user_id: Option<u64> = .None,
+    pub paid_at_ms: Option<i64> = .None,
+}
+
+/// Sums all `PriceLine` amounts with overflow checking; returns `.None` on `i64` overflow.
+pub fn InvoiceCard.computed_total(inv: InvoiceCard) -> Option<i64> {
+    let sum: i64 = 0i64
+    let n = inv.prices.len()
+    for i in 0u64..n {
+        let .Some(line) = inv.prices.get_view(i) else { return .None }
+        let next = match (try std.i64.checked_add(sum, line.amount_minor)) {
+            .Ok(v) => v,
+            .Err(_) => return .None,
+        }
+        sum = next
+    }
+    .Some(sum)
+}
+
+/// Declarative UI tree node for agent-rendered interactive `GenerativeCard` widgets.
+@derive(std.Eq, std.Show, std.Json)
+pub enum GenerativeComponent {
+    Heading { text: str, level: u8 },
+    Text { text: str, muted: bool },
+    Markdown { markdown: str },
+    Badge { label: str, tone: str },
+    KeyValue { key: str, value: str },
+    Metric { label: str, value: str, delta: Option<str> },
+    Progress { label: str, value: f64, max: f64 },
+    Image { url: str, alt: str, width: Option<u32>, height: Option<u32> },
+    CodeBlock { language: str, code: str },
+    Divider,
+    Button { id: str, label: str, action: str, style: str, disabled: bool },
+    TextInput { id: str, label: str, placeholder: str, value: str, multiline: bool },
+    Toggle { id: str, label: str, checked: bool },
+    Select { id: str, label: str, options: Vec<str>, selected: Option<str> },
+    Table { headers: Vec<str>, rows: Vec<Vec<str>> },
+    Stack { direction: str, gap_px: u16, children: Vec<GenerativeComponent> },
+    Section { title: str, collapsible: bool, collapsed: bool, children: Vec<GenerativeComponent> },
+}
+
+/// Interactive agent-generated UI card with declarative component tree and key/value state.
+@derive(std.Eq, std.Show, std.Json)
+pub struct GenerativeCard {
+    pub card_id: str,
+    pub schema_version: u32 = 1u32,
+    pub title: str,
+    pub subtitle: Option<str> = .None,
+    pub accent_color: Option<str> = .None,
+    pub components: Vec<GenerativeComponent> = [],
+    pub state: Vec<KeyValuePair> = [],
+    pub interactive: bool = true,
+    pub expires_at_ms: Option<i64> = .None,
+    pub source_agent_id: Option<str> = .None,
+}
+
+/// Ordered key-value state entry for deterministic JSON serialization inside `GenerativeCard`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct KeyValuePair {
+    pub key: str,
+    pub value: str,
+}
+
+/// Counts total nodes across a `GenerativeCard` component tree without recursion depth traps.
+pub fn GenerativeCard.component_count(card: GenerativeCard) -> u64 {
+    count_components(card.components, 0u32)
+}
+
+priv fn count_components(nodes: Vec<GenerativeComponent>, depth: u32) -> u64 {
+    if depth >= 32u32 { return 0u64 }
+    let total: u64 = 0u64
+    let n = nodes.len()
+    for i in 0u64..n {
+        match nodes.get_view(i) {
+            .Some(node) => {
+                total += 1u64
+                match node {
+                    .Stack { children, .. } => {
+                        total += count_components(children, depth + 1u32)
+                    },
+                    .Section { children, .. } => {
+                        total += count_components(children, depth + 1u32)
+                    },
+                    _ => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    total
+}

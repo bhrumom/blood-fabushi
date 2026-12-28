@@ -1,0 +1,133 @@
+/// Bitflag structures for chats, messages, privacy, 20 admin rights, and 18 member restrictions.
+namespace fabushi_core
+
+// --- ChatFlags (10 bits) ---
+pub const CHAT_FLAG_GROUP: u32 = 1u32 << 0u32
+pub const CHAT_FLAG_SUPERGROUP: u32 = 1u32 << 1u32
+pub const CHAT_FLAG_CHANNEL: u32 = 1u32 << 2u32
+pub const CHAT_FLAG_FORUM: u32 = 1u32 << 3u32
+pub const CHAT_FLAG_VERIFIED: u32 = 1u32 << 4u32
+pub const CHAT_FLAG_RESTRICTED: u32 = 1u32 << 5u32
+pub const CHAT_FLAG_SCAM: u32 = 1u32 << 6u32
+pub const CHAT_FLAG_FAKE: u32 = 1u32 << 7u32
+pub const CHAT_FLAG_NO_FORWARDS: u32 = 1u32 << 8u32
+pub const CHAT_FLAG_SLOWMODE: u32 = 1u32 << 9u32
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub struct ChatFlags {
+    pub bits: u32 = 0u32,
+}
+
+pub fn ChatFlags.empty() -> ChatFlags { ChatFlags { bits: 0u32 } }
+pub fn ChatFlags.has(f: ChatFlags, mask: u32) -> bool { (f.bits & mask) == mask }
+pub fn ChatFlags.with(f: ChatFlags, mask: u32) -> ChatFlags { ChatFlags { bits: f.bits | mask } }
+pub fn ChatFlags.without(f: ChatFlags, mask: u32) -> ChatFlags { ChatFlags { bits: f.bits & (~mask) } }
+
+// --- MessageFlags (9 bits) ---
+pub const MSG_FLAG_OUT: u32 = 1u32 << 0u32
+pub const MSG_FLAG_PINNED: u32 = 1u32 << 1u32
+pub const MSG_FLAG_SILENT: u32 = 1u32 << 2u32
+pub const MSG_FLAG_EDITED: u32 = 1u32 << 3u32
+pub const MSG_FLAG_SCHEDULED: u32 = 1u32 << 4u32
+pub const MSG_FLAG_MEDIA_UNREAD: u32 = 1u32 << 5u32
+pub const MSG_FLAG_HAS_REACTIONS: u32 = 1u32 << 6u32
+pub const MSG_FLAG_NO_FORWARDS: u32 = 1u32 << 7u32
+pub const MSG_FLAG_FORWARDED: u32 = 1u32 << 8u32
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub struct MessageFlags {
+    pub bits: u32 = 0u32,
+}
+
+pub fn MessageFlags.empty() -> MessageFlags { MessageFlags { bits: 0u32 } }
+pub fn MessageFlags.has(f: MessageFlags, mask: u32) -> bool { (f.bits & mask) == mask }
+pub fn MessageFlags.with(f: MessageFlags, mask: u32) -> MessageFlags { MessageFlags { bits: f.bits | mask } }
+pub fn MessageFlags.without(f: MessageFlags, mask: u32) -> MessageFlags { MessageFlags { bits: f.bits & (~mask) } }
+
+// --- PrivacyFlags (6 bits) ---
+pub const PRIVACY_HIDE_LAST_SEEN: u32 = 1u32 << 0u32
+pub const PRIVACY_HIDE_PHONE: u32 = 1u32 << 1u32
+pub const PRIVACY_CALLS_CONTACTS_ONLY: u32 = 1u32 << 2u32
+pub const PRIVACY_ALLOW_VOICE: u32 = 1u32 << 3u32
+pub const PRIVACY_HIDE_PHOTO: u32 = 1u32 << 4u32
+pub const PRIVACY_NO_FORWARD_LINK: u32 = 1u32 << 5u32
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub struct PrivacyFlags {
+    pub bits: u32 = 0u32,
+}
+
+pub fn PrivacyFlags.empty() -> PrivacyFlags { PrivacyFlags { bits: 0u32 } }
+pub fn PrivacyFlags.has(f: PrivacyFlags, mask: u32) -> bool { (f.bits & mask) == mask }
+pub fn PrivacyFlags.with(f: PrivacyFlags, mask: u32) -> PrivacyFlags { PrivacyFlags { bits: f.bits | mask } }
+
+// --- AdminRights (All 20 upstream tdesktop / TD-F50 flags) ---
+pub const ADMIN_CHANGE_INFO: u32 = 1u32 << 0u32
+pub const ADMIN_POST_MESSAGES: u32 = 1u32 << 1u32
+pub const ADMIN_EDIT_MESSAGES: u32 = 1u32 << 2u32
+pub const ADMIN_DELETE_MESSAGES: u32 = 1u32 << 3u32
+pub const ADMIN_BAN_USERS: u32 = 1u32 << 4u32
+pub const ADMIN_INVITE_USERS: u32 = 1u32 << 5u32
+pub const ADMIN_PIN_MESSAGES: u32 = 1u32 << 6u32
+pub const ADMIN_ADD_ADMINS: u32 = 1u32 << 7u32
+pub const ADMIN_ANONYMOUS: u32 = 1u32 << 8u32
+pub const ADMIN_MANAGE_CALL: u32 = 1u32 << 9u32
+pub const ADMIN_OTHER: u32 = 1u32 << 10u32
+pub const ADMIN_MANAGE_TOPICS: u32 = 1u32 << 11u32
+pub const ADMIN_POST_STORIES: u32 = 1u32 << 12u32
+pub const ADMIN_EDIT_STORIES: u32 = 1u32 << 13u32
+pub const ADMIN_DELETE_STORIES: u32 = 1u32 << 14u32
+pub const ADMIN_MANAGE_DIRECT_MESSAGES: u32 = 1u32 << 15u32
+pub const ADMIN_MANAGE_BOOSTS: u32 = 1u32 << 16u32
+pub const ADMIN_MANAGE_JOIN_REQUESTS: u32 = 1u32 << 17u32
+pub const ADMIN_MANAGE_ADMIN_LOG: u32 = 1u32 << 18u32
+pub const ADMIN_MANAGE_BOTS: u32 = 1u32 << 19u32
+pub const ADMIN_ALL_20: u32 = 0x000F_FFFFu32
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub struct AdminRights {
+    pub bits: u32 = 0u32,
+}
+
+pub fn AdminRights.none() -> AdminRights { AdminRights { bits: 0u32 } }
+pub fn AdminRights.owner() -> AdminRights { AdminRights { bits: ADMIN_ALL_20 } }
+pub fn AdminRights.has(r: AdminRights, mask: u32) -> bool { (r.bits & mask) == mask }
+pub fn AdminRights.with(r: AdminRights, mask: u32) -> AdminRights { AdminRights { bits: (r.bits | mask) & ADMIN_ALL_20 } }
+pub fn AdminRights.without(r: AdminRights, mask: u32) -> AdminRights { AdminRights { bits: r.bits & (~mask) } }
+
+// --- MemberRestrictions / BannedRights (All 18 upstream TD-F51 flags) ---
+pub const BAN_VIEW_MESSAGES: u32 = 1u32 << 0u32
+pub const BAN_SEND_MESSAGES: u32 = 1u32 << 1u32
+pub const BAN_SEND_MEDIA: u32 = 1u32 << 2u32
+pub const BAN_SEND_STICKERS: u32 = 1u32 << 3u32
+pub const BAN_SEND_GIFS: u32 = 1u32 << 4u32
+pub const BAN_SEND_GAMES: u32 = 1u32 << 5u32
+pub const BAN_SEND_INLINE: u32 = 1u32 << 6u32
+pub const BAN_EMBED_LINKS: u32 = 1u32 << 7u32
+pub const BAN_SEND_POLLS: u32 = 1u32 << 8u32
+pub const BAN_CHANGE_INFO: u32 = 1u32 << 9u32
+pub const BAN_INVITE_USERS: u32 = 1u32 << 10u32
+pub const BAN_PIN_MESSAGES: u32 = 1u32 << 11u32
+pub const BAN_MANAGE_TOPICS: u32 = 1u32 << 12u32
+pub const BAN_SEND_PHOTOS: u32 = 1u32 << 13u32
+pub const BAN_SEND_VIDEOS: u32 = 1u32 << 14u32
+pub const BAN_SEND_ROUND_VIDEOS: u32 = 1u32 << 15u32
+pub const BAN_SEND_AUDIOS: u32 = 1u32 << 16u32
+pub const BAN_SEND_VOICES: u32 = 1u32 << 17u32
+pub const BAN_ALL_18: u32 = 0x0003_FFFFu32
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub struct BannedRights {
+    pub bits: u32 = 0u32,
+    pub until_date_ms: i64 = 0i64,
+}
+
+pub fn BannedRights.none() -> BannedRights { BannedRights { bits: 0u32, until_date_ms: 0i64 } }
+pub fn BannedRights.has(b: BannedRights, mask: u32) -> bool { (b.bits & mask) == mask }
+pub fn BannedRights.with(b: BannedRights, mask: u32) -> BannedRights {
+    BannedRights { bits: (b.bits | mask) & BAN_ALL_18, until_date_ms: b.until_date_ms }
+}
+pub fn BannedRights.is_active_at(b: BannedRights, now_ms: i64) -> bool {
+    if b.bits == 0u32 { return false }
+    b.until_date_ms == 0i64 || now_ms < b.until_date_ms
+}

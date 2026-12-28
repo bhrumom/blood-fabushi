@@ -1,0 +1,293 @@
+/// Comprehensive unit tests for fabushi_ui_specs: layout constants, responsive breakpoints,
+/// Simple/Pro UX, starter cards, bilingual error translator, all 11 themes, 11 OKLab chat
+/// colors, 6 procedural backdrops, deterministic avatar eval, Point-and-Chat fencing, and
+/// headless UI probe JSON export.
+namespace fabushi_ui_specs
+
+test "All 16 canonical shell layout constants match R5 gpui-fabushi specifications" {
+    assert NAV_RAIL_WIDTH == 52.0
+    assert OPENBOT_PAGE_RAIL_WIDTH == 52.0
+    assert CHAT_SIDEBAR_DEFAULT_WIDTH == 288.0
+    assert CHAT_SIDEBAR_MIN_WIDTH == 128.0
+    assert CHAT_SIDEBAR_MAX_WIDTH == 400.0
+    assert CHAT_SIDEBAR_COMPACT_WIDTH == 88.0
+    assert ROW_HEIGHT == 62.0
+    assert CONTEXT_INSPECTOR_DRAWER_WIDTH == 320.0
+    assert MSG_MIN_WIDTH == 160.0
+    assert MSG_MAX_WIDTH == 430.0
+    assert SHELL_NARROW_BREAKPOINT_PX == 720.0
+    assert INSPECTOR_RESPONSIVE_THRESHOLD_PX == 1080.0
+    assert OPENBOT_HEADER_HEIGHT == 38.0
+    assert SETTINGS_PANEL_DEFAULT_WIDTH == 360.0
+    assert BROWSER_PANEL_DEFAULT_WIDTH == 440.0
+    assert FEED_PANEL_DEFAULT_WIDTH == 460.0
+    assert panel_default_width("settings") == 360.0
+    assert panel_default_width("browser") == 440.0
+    assert panel_default_width("feed") == 460.0
+    assert panel_default_width("inspector") == 320.0
+}
+
+test "ResponsiveLayoutPlan computes exact narrow, medium, and wide column widths" {
+    // Narrow (< 720px): rail hidden, sidebar hidden, inspector becomes overlay drawer
+    let narrow = compute_layout_plan(600.0, 800.0, true, false)
+    assert narrow.breakpoint == .Narrow
+    assert narrow.nav_rail_width == 0.0
+    assert narrow.sidebar_mode == .Hidden && narrow.sidebar_collapsed
+    assert narrow.sidebar_width == 0.0
+    assert narrow.inspector_placement == .OverlayDrawer
+    assert narrow.inspector_docked_width == 0.0
+    assert narrow.inspector_width == CONTEXT_INSPECTOR_DRAWER_WIDTH
+    assert narrow.main_pane_width == 600.0
+
+    // Medium compact (720..840px): rail visible, sidebar compact (88px), inspector overlays
+    let med_compact = compute_layout_plan(780.0, 700.0, true, false)
+    assert med_compact.breakpoint == .Medium
+    assert med_compact.nav_rail_width == 52.0
+    assert med_compact.sidebar_mode == .Compact && med_compact.sidebar_collapsed
+    assert med_compact.sidebar_width == CHAT_SIDEBAR_COMPACT_WIDTH
+    assert med_compact.inspector_placement == .OverlayDrawer
+    assert med_compact.inspector_docked_width == 0.0
+    assert med_compact.main_pane_width == 640.0
+
+    // Medium expanded (840..<1080px): rail visible, sidebar expanded, inspector still overlays
+    let med_exp = compute_layout_plan(960.0, 720.0, true, false)
+    assert med_exp.breakpoint == .Medium
+    assert med_exp.sidebar_mode == .Expanded && !med_exp.sidebar_collapsed
+    assert med_exp.sidebar_width >= CHAT_SIDEBAR_MIN_WIDTH
+    assert med_exp.sidebar_width <= CHAT_SIDEBAR_DEFAULT_WIDTH
+    assert med_exp.inspector_placement == .OverlayDrawer
+    assert med_exp.nav_rail_width + med_exp.sidebar_width + med_exp.main_pane_width == 960.0
+
+    // Wide (>= 1080px): docked inspector consumes 320px cleanly alongside 52px rail + 288px sidebar
+    let wide = compute_layout_plan(1280.0, 800.0, true, false)
+    assert wide.breakpoint == .Wide
+    assert wide.nav_rail_width == 52.0
+    assert wide.sidebar_mode == .Expanded && !wide.sidebar_collapsed
+    assert wide.sidebar_width == 288.0
+    assert wide.inspector_placement == .DockedRight
+    assert wide.inspector_width == 320.0
+    assert wide.inspector_docked_width == 320.0
+    assert wide.main_pane_width == 620.0
+    assert wide.header_height == OPENBOT_HEADER_HEIGHT
+    assert wide.max_message_width == MSG_MAX_WIDTH
+
+    // Simple mode raises header/target floor to kid-friendly 48px
+    let wide_simple = compute_layout_plan(1280.0, 800.0, false, true)
+    assert wide_simple.simple_mode
+    assert wide_simple.header_height >= MIN_KID_FRIENDLY_TARGET_PX
+    assert wide_simple.min_target_px == MIN_KID_FRIENDLY_TARGET_PX
+    assert wide_simple.main_pane_width == 940.0
+
+    // Untrusted non-finite or negative dimensions never trap
+    let bad = compute_layout_plan(std.f32.NAN, -100.0, true, false)
+    assert bad.window_width == 0.0 && bad.window_height == 0.0 && bad.main_pane_width == 0.0
+    assert clamp_sidebar_width(std.f32.INFINITY) == CHAT_SIDEBAR_DEFAULT_WIDTH
+    assert clamp_sidebar_width(50.0) == CHAT_SIDEBAR_MIN_WIDTH
+    assert clamp_sidebar_width(999.0) == CHAT_SIDEBAR_MAX_WIDTH
+}
+
+test "Simple and Pro UX specs, primary tabs, starter cards, composer, and tr_str" {
+    assert MIN_KID_FRIENDLY_TARGET_PX == 48.0
+    assert FRIENDLY_CARD_RADIUS_PX == 16.0
+    assert SIMPLE_MODE_MAX_PRIMARY_TABS == 4u64
+
+    assert UxComplexityMode.Simple.is_simple() && !UxComplexityMode.Simple.is_pro()
+    assert UxComplexityMode.Simple.toggle() == .Pro
+    assert UxComplexityMode.from_str("PRO") == .Pro
+    assert UxComplexityMode.from_str("simple") == .Simple
+
+    assert tr_str("zh-CN", "你好", "Hello") == "你好"
+    assert tr_str("zh_TW", "你好", "Hello") == "你好"
+    assert tr_str("en-US", "你好", "Hello") == "Hello"
+
+    let tabs = simple_primary_tabs()
+    assert tabs.len() == SIMPLE_MODE_MAX_PRIMARY_TABS
+    assert tabs[0u64].tab == .Chat && tabs[0u64].label("zh") == "聊天" && tabs[0u64].label("en") == "Chat"
+    assert tabs[1u64].tab == .AiHelper && tabs[1u64].label("zh") == "AI 助手"
+    assert tabs[2u64].tab == .Explore && tabs[2u64].label("en") == "Explore"
+    assert tabs[3u64].tab == .Settings && tabs[3u64].min_target_px >= MIN_KID_FRIENDLY_TARGET_PX
+
+    let cards = default_starter_cards()
+    assert cards.len() == 4u64
+    assert cards[0u64].id == "starter_draw" && cards[0u64].icon == "🎨" && cards[0u64].title_zh == "画一张画"
+    assert cards[1u64].id == "starter_story" && cards[1u64].icon == "📖" && cards[1u64].title_zh == "讲个故事"
+    assert cards[2u64].id == "starter_learn" && cards[2u64].icon == "🌟" && cards[2u64].title_zh == "十万个为什么"
+    assert cards[3u64].id == "starter_hello" && cards[3u64].icon == "👋" && cards[3u64].title_zh == "和朋友打招呼"
+    for i in 0u64..cards.len() {
+        assert cards[i].card_radius_px == FRIENDLY_CARD_RADIUS_PX
+        assert cards[i].min_height_px >= MIN_KID_FRIENDLY_TARGET_PX
+        assert !cards[i].prompt("zh").is_empty() && !cards[i].prompt("en").is_empty()
+    }
+
+    let c_simple = composer_spec_for_mode(.Simple)
+    assert c_simple.button_target_px >= MIN_KID_FRIENDLY_TARGET_PX
+    assert c_simple.corner_radius_px == FRIENDLY_CARD_RADIUS_PX
+    assert !c_simple.show_model_picker && !c_simple.show_token_counter && !c_simple.show_slash_command_hints
+
+    let c_pro = composer_spec_for_mode(.Pro)
+    assert c_pro.show_model_picker && c_pro.show_token_counter && c_pro.show_slash_command_hints && c_pro.show_tool_trace_toggle
+}
+
+test "translate_friendly_error maps all 7 error families to calm bilingual notices" {
+    let e_net = translate_friendly_error("dial tcp: i/o timeout connecting to upstream")
+    assert e_net.kind == .NetworkTimeout && e_net.retryable
+    assert !e_net.title("zh").is_empty() && !e_net.message("en").is_empty()
+
+    let e_auth = translate_friendly_error("HTTP 401 Unauthorized: token expired")
+    assert e_auth.kind == .AuthRequired && !e_auth.retryable
+
+    let e_bill = translate_friendly_error("HTTP 402 Payment Required: insufficient credits")
+    assert e_bill.kind == .BillingRequired && !e_bill.retryable
+
+    let e_rate = translate_friendly_error("429 Too Many Requests: rate_limited retry_after=30")
+    assert e_rate.kind == .RateLimited && e_rate.retryable
+
+    let e_srv = translate_friendly_error("503 Service Unavailable from gateway")
+    assert e_srv.kind == .ServerUnavailable && e_srv.retryable
+
+    let e_perm = translate_friendly_error("403 Forbidden: guardrail blocked sandbox escape")
+    assert e_perm.kind == .PermissionSandbox && !e_perm.retryable
+
+    let e_unk = translate_friendly_error("unexpected cosmic ray flip")
+    assert e_unk.kind == .Unknown && e_unk.retryable
+}
+
+test "Theme cycle, all 11 theme presets, 11 OKLab chat colors, and 6 backdrop scenes" {
+    // 4-step Tdesktop theme cycle
+    assert next_theme_cycle(.Night) == .Tinted
+    assert next_theme_cycle(.Tinted) == .Day
+    assert next_theme_cycle(.Day) == .Classic
+    assert next_theme_cycle(.Classic) == .Night
+
+    // Exact 11 named theme presets
+    let presets = all_theme_presets()
+    assert presets.len() == 11u64
+    let expected_names: Vec<str> = [
+        "Fabushi Dark",
+        "Fabushi Light",
+        "Fabushi Midnight",
+        "Fabushi Classic",
+        "Fabushi Obsidian",
+        "Fabushi Paper",
+        "Nord Frost",
+        "Tokyo Night",
+        "Solarized Light",
+        "High Contrast Dark",
+        "High Contrast Light",
+    ]
+    for i in 0u64..expected_names.len() {
+        let found = find_theme_preset(expected_names[i])
+        assert found is .Some(_)
+        if found is .Some(p) {
+            assert p.name == expected_names[i]
+            let ev = evaluate_theme(p.name)
+            assert ev.passes_wcag_aa
+            assert ev.palette.bg.starts_with("#") && ev.palette.bg.len() == 7u64
+            if p.is_high_contrast {
+                assert ev.passes_wcag_aaa
+            }
+        }
+    }
+
+    // All 11 OKLab ChatColorPresets pass WCAG AA contrast on both Fabushi Light and Fabushi Dark
+    let chat_colors = all_chat_color_presets()
+    assert chat_colors.len() == 11u64
+    let expected_color_ids: Vec<str> = [
+        "red", "orange", "yellow", "green", "cyan", "sky",
+        "blue", "indigo", "violet", "magenta", "neutral",
+    ]
+    let dark_surface = resolve_theme_preset("Fabushi Dark").tokens.surface
+    let light_surface = resolve_theme_preset("Fabushi Light").tokens.surface
+    for i in 0u64..expected_color_ids.len() {
+        assert chat_colors[i].id == expected_color_ids[i]
+        assert chat_color_meets_contrast(chat_colors[i].clone(), true, dark_surface)
+        assert chat_color_meets_contrast(chat_colors[i].clone(), false, light_surface)
+    }
+
+    // All 6 procedural animated ChatBackdropScenes
+    let scenes = all_backdrop_scenes()
+    assert scenes.len() == 6u64
+    assert parse_backdrop_scene("pond") == .Some(.Pond)
+    assert parse_backdrop_scene("jellyfish") == .Some(.Jellyfish)
+    assert parse_backdrop_scene("sunset") == .Some(.Sunset)
+    assert parse_backdrop_scene("snowfall") == .Some(.Snowfall)
+    assert parse_backdrop_scene("fireflies") == .Some(.Fireflies)
+    assert parse_backdrop_scene("coast") == .Some(.Coast)
+    for i in 0u64..scenes.len() {
+        assert scenes[i].gradient_stops.len() == 4u64
+        assert scenes[i].particle_count > 0u32 && scenes[i].target_fps == 60u32
+    }
+}
+
+test "Deterministic avatar evaluator, Point-and-Chat clamping, and headless UI probe JSON export" {
+    let a1 = evaluate_avatar(99u64, "Alice Chen", .Plush)
+    let a2 = evaluate_avatar(99u64, "Alice Chen", .Plush)
+    assert a1 == a2
+    assert a1.initials == "AC"
+    assert a1.plush_preset is .Some(_)
+    assert a1.contrast_ratio >= 4.5
+    assert a1.primary_hex.starts_with("#") && a1.primary_hex.len() == 7u64
+
+    let cjk = evaluate_avatar(7u64, "法布施助手", .Shanhaijing)
+    assert cjk.initials == "法"
+    assert cjk.motif_id.starts_with("shanhai_")
+
+    let empty = evaluate_avatar(1u64, "   ", .Monogram)
+    assert empty.initials == "?"
+
+    let styles = all_avatar_styles()
+    assert styles.len() == 5u64
+
+    // Point-and-Chat clamping handles out-of-bounds, inverted drags, and NaN
+    let clamped = clamp_capture_rect(
+        CaptureRect { x: -20.0, y: 50.0, width: 500.0, height: 300.0 },
+        400.0,
+        200.0,
+    )
+    assert clamped.x == 0.0 && clamped.y == 50.0 && clamped.width == 400.0 && clamped.height == 150.0
+
+    let inverted = clamp_capture_rect(
+        CaptureRect { x: 200.0, y: 150.0, width: -100.0, height: -50.0 },
+        800.0,
+        600.0,
+    )
+    assert inverted.x == 100.0 && inverted.y == 100.0 && inverted.width == 100.0 && inverted.height == 50.0
+
+    let nan_rect = clamp_capture_rect(
+        CaptureRect { x: std.f32.NAN, y: 0.0, width: 100.0, height: 100.0 },
+        800.0,
+        600.0,
+    )
+    assert nan_rect.width == 0.0 && nan_rect.height == 0.0
+
+    let pac = build_point_and_chat_spec(
+        CaptureRect { x: 40.0, y: 60.0, width: 200.0, height: 120.0 },
+        1280.0,
+        800.0,
+        5u64,
+        "win-main",
+        "chat-pane",
+    )
+    assert pac.state == .RegionLocked
+    assert pac.fence.redaction_applied && !pac.fence.allow_cross_window_leak
+
+    // Headless UI probe JSON round-trip
+    let report = run_headless_ui_probe(1280.0, 800.0, "Tokyo Night", true)
+    assert report.brand == fabushi_core.BRAND_NAME
+    assert report.version == fabushi_core.APP_VERSION
+    assert report.theme_name == "Tokyo Night"
+    assert report.passes_wcag_aa
+    assert report.primary_tab_count == 4u64
+    assert report.starter_card_count == 4u64
+    assert report.point_and_chat_ready
+    assert report.warnings.is_empty()
+
+    let json = report.to_json()
+    assert json.contains("Tokyo Night")
+    assert json.contains("Fabushi")
+    let decoded = try std.json.decode<UiProbeReport>(json)
+    assert decoded is .Ok(r) && r.theme_id == "tokyo-night" && r.ux_mode == .Simple
+
+    let pretty = report.to_pretty_json()
+    assert pretty.contains("\n")
+}

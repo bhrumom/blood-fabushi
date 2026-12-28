@@ -1,0 +1,199 @@
+/// 1:1 WebRTC Call Engine, Group SFU Room Bridge (`AiMediaTap`), and Full-Duplex
+/// AI Talk Mode Coordinator (`<60ms` VAD barge-in, 320-chunk playback queue cap).
+namespace fabushi_webrtc
+
+pub const MAX_AUDIO_BUFFER_CHUNKS: u64 = 320u64
+pub const VAD_BARGE_IN_THRESHOLD_RMS: f32 = 0.08
+pub const VAD_BARGE_IN_WINDOW_MS: u64 = 60u64
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum CallPhase {
+    Idle,
+    OutgoingRinging,
+    IncomingRinging,
+    Connecting,
+    Active,
+    Ended,
+    Failed,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum CallMediaKind {
+    Voice,
+    Video,
+    ScreenShare,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct CallSession {
+    pub call_id: str,
+    pub chat_id: i64,
+    pub caller_id: u64,
+    pub callee_id: u64,
+    pub kind: CallMediaKind = .Voice,
+    pub phase: CallPhase = .OutgoingRinging,
+    pub local_dtls_fp: str = "",
+    pub remote_dtls_fp: str = "",
+    pub safety_emojis: Vec<str> = [],
+    pub muted: bool = false,
+    pub video_enabled: bool = false,
+    pub started_at_ms: i64 = 0i64,
+    pub rating_stars: Option<u8> = .None,
+}
+
+pub fn CallSession.accept(mut s: CallSession, remote_dtls_fp: str, now_ms: i64) fails { fabushi_core.FabushiError } {
+    if s.phase != .IncomingRinging && s.phase != .OutgoingRinging {
+        fail fabushi_core.FabushiError.Validation { message: "Call cannot be accepted from current phase" }
+    }
+    s.remote_dtls_fp = remote_dtls_fp.clone()
+    s.phase = .Active
+    s.started_at_ms = now_ms
+    s.safety_emojis = fabushi_crypto.compute_safety_number_emojis(
+        std.bytes.of_str(s.local_dtls_fp).view_of(),
+        std.bytes.of_str(remote_dtls_fp).view_of(),
+    )
+}
+
+pub fn CallSession.hangup(mut s: CallSession) {
+    s.phase = .Ended
+}
+
+// --- Group SFU Room Bridge (`TD-F54`) ---
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct GroupParticipant {
+    pub user_id: u64,
+    pub display_name: str,
+    pub muted: bool = true,
+    pub hand_raised: bool = false,
+    pub screen_sharing: bool = false,
+    pub speaking: bool = false,
+}
+
+pub struct SfuRoom {
+    pub room_id: str,
+    pub chat_id: i64,
+    pub participants: Vec<GroupParticipant>,
+    pub screen_sharer_user_id: Option<u64> = .None,
+}
+
+pub fn SfuRoom.new(room_id: str, chat_id: i64) -> SfuRoom {
+    SfuRoom { room_id: room_id.clone(), chat_id, participants: [] }
+}
+
+pub fn SfuRoom.join(mut r: SfuRoom, user_id: u64, display_name: str) {
+    for i in 0u64..r.participants.len() {
+        if r.participants[i].user_id == user_id { return }
+    }
+    r.participants.push(GroupParticipant { user_id, display_name: display_name.clone() })
+}
+
+pub fn SfuRoom.leave(mut r: SfuRoom, user_id: u64) {
+    let next = Vec.with_capacity<GroupParticipant>(r.participants.len())
+    for p in move std.mem.take(mut r.participants) {
+        if p.user_id != user_id { next.push(move p) }
+    }
+    r.participants = move next
+    if r.screen_sharer_user_id == .Some(user_id) { r.screen_sharer_user_id = .None }
+}
+
+pub fn SfuRoom.set_mute(mut r: SfuRoom, user_id: u64, muted: bool) -> bool {
+    for i in 0u64..r.participants.len() {
+        if r.participants[i].user_id == user_id {
+            r.participants[i].muted = muted
+            return true
+        }
+    }
+    false
+}
+
+pub fn SfuRoom.set_hand_raised(mut r: SfuRoom, user_id: u64, raised: bool) -> bool {
+    for i in 0u64..r.participants.len() {
+        if r.participants[i].user_id == user_id {
+            r.participants[i].hand_raised = raised
+            return true
+        }
+    }
+    false
+}
+
+pub fn SfuRoom.set_screen_share(mut r: SfuRoom, user_id: u64, active: bool) -> bool {
+    let found = false
+    for i in 0u64..r.participants.len() {
+        let is_target = r.participants[i].user_id == user_id
+        if is_target { found = true }
+        r.participants[i].screen_sharing = is_target && active
+    }
+    if found {
+        r.screen_sharer_user_id = if active { .Some(user_id) } else { .None }
+    }
+    found
+}
+
+// --- Full-Duplex AI Talk Mode Coordinator (7-State FSM + <60ms VAD Barge-In) ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum TalkState {
+    Idle,
+    Listening,
+    Thinking,
+    Speaking,
+    Interrupted,
+    Reconnecting,
+    Closed,
+}
+
+pub struct TalkCoordinator {
+    pub state: TalkState = .Idle,
+    pub session_generation: u64 = 1u64,
+    pub signal_seq: u64 = 0u64,
+    pub playback_queue_chunks: u64 = 0u64,
+    pub barge_in_count: u64 = 0u64,
+}
+
+pub fn TalkCoordinator.new() -> TalkCoordinator { TalkCoordinator {} }
+
+pub fn TalkCoordinator.start_listening(mut c: TalkCoordinator) fails { fabushi_core.FabushiError } {
+    if c.state == .Closed {
+        fail fabushi_core.FabushiError.Validation { message: "Cannot mutate Closed TalkCoordinator (OCRM-AUDIO-O04)" }
+    }
+    c.state = .Listening
+    c.signal_seq += 1u64
+}
+
+pub fn TalkCoordinator.push_audio_chunk(mut c: TalkCoordinator) -> bool {
+    if c.state == .Closed { return false }
+    if c.playback_queue_chunks >= MAX_AUDIO_BUFFER_CHUNKS { return false }
+    c.playback_queue_chunks += 1u64
+    c.state = .Speaking
+    true
+}
+
+/// Evaluates incoming microphone RMS energy; triggers `<60ms` barge-in flushing all buffered audio.
+pub fn TalkCoordinator.on_mic_energy(mut c: TalkCoordinator, rms: f32) -> bool {
+    if c.state == .Closed { return false }
+    if rms >= VAD_BARGE_IN_THRESHOLD_RMS && (c.state == .Speaking || c.state == .Thinking) {
+        c.playback_queue_chunks = 0u64
+        c.barge_in_count += 1u64
+        c.state = .Interrupted
+        c.signal_seq += 1u64
+        return true
+    }
+    false
+}
+
+pub fn TalkCoordinator.reconnect(mut c: TalkCoordinator) -> u64 fails { fabushi_core.FabushiError } {
+    if c.state == .Closed {
+        fail fabushi_core.FabushiError.Validation { message: "Cannot reconnect Closed TalkCoordinator" }
+    }
+    c.session_generation += 1u64
+    c.playback_queue_chunks = 0u64
+    c.state = .Reconnecting
+    c.signal_seq += 1u64
+    c.session_generation
+}
+
+pub fn TalkCoordinator.close(mut c: TalkCoordinator) {
+    c.playback_queue_chunks = 0u64
+    c.state = .Closed
+}

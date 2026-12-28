@@ -1,0 +1,1279 @@
+/// Pure-Blood Native GPU Desktop Views for Fabushi (`pkg/ui`, `pkg/ui/tokens`, `pkg/motion`):
+/// - 3-Zone Inset Shell honoring `fabushi_ui_specs.compute_layout_plan`
+/// - Zone 1 (`52px` NAV_RAIL_WIDTH): Simple Mode (max 4 >=48px tabs) / Pro Mode (all 13 panels)
+/// - Zone 2 (`288px` CHAT_SIDEBAR_DEFAULT_WIDTH, auto-collapses <720px): `62px` dialog rows + badges
+/// - Zone 3 (Primary Canvas): all 13 workspace panels, live `.fworld` v2 3D canvas, Talk Orb canvas,
+///   Billing/Usage ring canvas, optional `320px` ContextInspector drawer, and active Modal overlay
+/// - Zero-allocation `@inline` hot-frame skeleton `draw_shell_skeleton`
+namespace fabushi_desktop
+
+// --- Palette Mapping from `fabushi_ui_specs.ThemePreset` to `ui.Color` ---
+
+priv struct DesktopPalette {
+    bg: ui.Color,
+    surface: ui.Color,
+    elevated: ui.Color,
+    border: ui.Color,
+    text: ui.Color,
+    muted: ui.Color,
+    accent: ui.Color,
+    bubble_out: ui.Color,
+    bubble_in: ui.Color,
+    danger: ui.Color,
+    success: ui.Color,
+    warning: ui.Color,
+    kit_theme: ui.tokens.Theme,
+}
+
+priv fn rgba_to_ui(c: fabushi_ui_specs.RgbaColor) -> ui.Color {
+    ui.Color.srgb(c.r, c.g, c.b, c.a.to_f32() / 255.0f32)
+}
+
+priv fn palette_from_preset(preset: fabushi_ui_specs.ThemePreset) -> DesktopPalette {
+    let t = preset.tokens
+    DesktopPalette {
+        bg: rgba_to_ui(t.bg),
+        surface: rgba_to_ui(t.surface),
+        elevated: rgba_to_ui(t.surface_elevated),
+        border: rgba_to_ui(t.border),
+        text: rgba_to_ui(t.text),
+        muted: rgba_to_ui(t.text_muted),
+        accent: rgba_to_ui(t.accent),
+        bubble_out: rgba_to_ui(t.bubble_out),
+        bubble_in: rgba_to_ui(t.bubble_in),
+        danger: rgba_to_ui(t.danger),
+        success: rgba_to_ui(t.success),
+        warning: rgba_to_ui(t.warning),
+        kit_theme: if preset.is_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light },
+    }
+}
+
+priv fn agent_mode_label(mode: fabushi_harness.AgentMode) -> str {
+    match mode {
+        .Build => "Build",
+        .Plan => "Plan",
+        .Explore => "Explore",
+    }
+}
+
+priv fn cua_mode_label(mode: fabushi_harness.CuaInteractionMode) -> str {
+    match mode {
+        .DryRun => "DryRun",
+        .Guide => "Guide",
+        .Background => "Background",
+        .Drive => "Drive",
+    }
+}
+
+priv fn sort_mode_label(sort_mode: fabushi_community.FeedSortMode, zh: bool) -> str {
+    match sort_mode {
+        .ForYou => if zh { "为你推荐" } else { "For You" },
+        .Hot => if zh { "热门" } else { "Hot" },
+        .Best => if zh { "精选" } else { "Best" },
+        .Rising => if zh { "上升" } else { "Rising" },
+        .Top => if zh { "榜首" } else { "Top" },
+        .New => if zh { "最新" } else { "New" },
+    }
+}
+
+// --- Reusable Canvas Painters (Stack-Allocated, Zero Heap Allocs) ---
+
+priv fn paint_fworld_viewport(yaw_deg: f32, world_idx: u64, pal: DesktopPalette, mut c: ui.canvas.Ctx) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+    let horizon_y = h * 0.56f32
+    let sky_top = ui.Color.mix_srgb(pal.bg, pal.accent, 0.25f32)
+    let sky_low = ui.Color.mix_srgb(pal.surface, pal.accent, 0.42f32)
+    let ground_a = ui.Color.mix_srgb(pal.surface, pal.success, 0.28f32)
+    let ground_b = ui.Color.mix_srgb(pal.bg, pal.accent, 0.18f32)
+
+    // Sky quad (2 triangles)
+    c.tri(
+        ui.canvas.Pt.new(0.0f32, 0.0f32),
+        ui.canvas.Pt.new(w, 0.0f32),
+        ui.canvas.Pt.new(w, horizon_y),
+        sky_top,
+        sky_top,
+        sky_low,
+        0u32,
+    )
+    c.tri(
+        ui.canvas.Pt.new(0.0f32, 0.0f32),
+        ui.canvas.Pt.new(w, horizon_y),
+        ui.canvas.Pt.new(0.0f32, horizon_y),
+        sky_top,
+        sky_low,
+        sky_low,
+        0u32,
+    )
+    // Terrain plane (2 triangles)
+    c.tri(
+        ui.canvas.Pt.new(0.0f32, horizon_y),
+        ui.canvas.Pt.new(w, horizon_y),
+        ui.canvas.Pt.new(w, h),
+        ground_a,
+        ground_a,
+        ground_b,
+        0u32,
+    )
+    c.tri(
+        ui.canvas.Pt.new(0.0f32, horizon_y),
+        ui.canvas.Pt.new(w, h),
+        ui.canvas.Pt.new(0.0f32, h),
+        ground_a,
+        ground_b,
+        ground_b,
+        0u32,
+    )
+
+    // Projected 3D prism / pyramid landmark rotating with `yaw_deg`
+    let rad = yaw_deg * 0.017453292f32
+    let cx = w * 0.5f32 + std.f32.sin(rad) * 42.0f32
+    let peak_y = horizon_y - 68.0f32 - ((world_idx % 4u64).to_f32() * 6.0f32)
+    let base_y = horizon_y + 24.0f32
+    let spread = 56.0f32 + std.f32.cos(rad) * 14.0f32
+    let lit_face = ui.Color.mix_srgb(pal.accent, pal.warning, 0.35f32)
+    let shaded_face = ui.Color.mix_srgb(pal.elevated, pal.accent, 0.45f32)
+    c.tri_solid(
+        ui.canvas.Pt.new(cx, peak_y),
+        ui.canvas.Pt.new(cx - spread, base_y),
+        ui.canvas.Pt.new(cx + 8.0f32, base_y + 10.0f32),
+        lit_face,
+        0u32,
+    )
+    c.tri_solid(
+        ui.canvas.Pt.new(cx, peak_y),
+        ui.canvas.Pt.new(cx + 8.0f32, base_y + 10.0f32),
+        ui.canvas.Pt.new(cx + spread, base_y),
+        shaded_face,
+        0u32,
+    )
+
+    // Perspective horizon grid & animated sun ring
+    let grid_st = ui.canvas.StrokeStyle { width: 1.0f32, ink: pal.border.with_alpha(0.65f32) }
+    c.line(ui.canvas.Pt.new(0.0f32, horizon_y), ui.canvas.Pt.new(w, horizon_y), grid_st)
+    for gi in 1u64..7u64 {
+        let fx = (gi.to_f32() / 7.0f32) * w
+        c.line(
+            ui.canvas.Pt.new(cx, horizon_y),
+            ui.canvas.Pt.new(fx, h),
+            grid_st,
+        )
+    }
+    let sun_st = ui.canvas.StrokeStyle {
+        width: 2.5f32,
+        ink: pal.warning,
+        caps: ui.CAP_ROUND,
+        drift: ui.canvas.Drift.Breathe { period_ns: 2_400_000_000u64, low: 0.45f32 },
+    }
+    c.arc(ui.canvas.Pt.new(w * 0.82f32, h * 0.24f32), 18.0f32, 0.0f32, 6.283f32, sun_st)
+}
+
+priv fn paint_usage_rings(pct_5h: f32, pct_week: f32, pal: DesktopPalette, mut c: ui.canvas.Ctx) {
+    let cx = c.bounds.w * 0.5f32
+    let cy = c.bounds.h * 0.5f32
+    let track = ui.canvas.StrokeStyle { width: 6.0f32, ink: pal.border, caps: ui.CAP_ROUND }
+    let ring_5h = ui.canvas.StrokeStyle { width: 6.0f32, ink: pal.accent, caps: ui.CAP_ROUND }
+    let ring_wk = ui.canvas.StrokeStyle { width: 5.0f32, ink: pal.success, caps: ui.CAP_ROUND }
+    let p5 = std.f32.clamp(pct_5h, 0.0f32, 1.0f32)
+    let pw = std.f32.clamp(pct_week, 0.0f32, 1.0f32)
+    c.arc(ui.canvas.Pt.new(cx, cy), 44.0f32, -2.356f32, 2.356f32, track)
+    c.ring(ui.canvas.Pt.new(cx, cy), 44.0f32, -2.356f32, 2.356f32, p5, ring_5h)
+    c.arc(ui.canvas.Pt.new(cx, cy), 31.0f32, -2.356f32, 2.356f32, track)
+    c.ring(ui.canvas.Pt.new(cx, cy), 31.0f32, -2.356f32, 2.356f32, pw, ring_wk)
+}
+
+priv fn paint_talk_orb(pal: DesktopPalette, active: bool, mut c: ui.canvas.Ctx) {
+    let cx = c.bounds.w * 0.5f32
+    let cy = c.bounds.h * 0.5f32
+    let outer = ui.canvas.StrokeStyle {
+        width: 3.0f32,
+        ink: if active { pal.success } else { pal.accent },
+        caps: ui.CAP_ROUND,
+        drift: ui.canvas.Drift.Spin { rad_per_s: if active { 2.4f32 } else { 0.8f32 } },
+    }
+    let inner = ui.canvas.StrokeStyle {
+        width: 5.0f32,
+        ink: pal.accent,
+        caps: ui.CAP_ROUND,
+        drift: ui.canvas.Drift.Breathe { period_ns: 1_600_000_000u64, low: 0.35f32 },
+    }
+    c.arc(ui.canvas.Pt.new(cx, cy), 46.0f32, 0.0f32, 4.6f32, outer)
+    c.arc(ui.canvas.Pt.new(cx, cy), 28.0f32, 0.0f32, 6.283f32, inner)
+    let wave = ui.canvas.StrokeStyle {
+        width: 2.5f32,
+        ink: pal.warning,
+        s1: 0.4f32,
+        tail_feather_px: 20.0f32,
+        caps: ui.CAP_ROUND,
+        drift: ui.canvas.Drift.Slide { period_ns: 1_000_000_000u64 },
+    }
+    c.quad_bezier(
+        ui.canvas.Pt.new(16.0f32, cy),
+        ui.canvas.Pt.new(cx, cy - 26.0f32),
+        ui.canvas.Pt.new(c.bounds.w - 16.0f32, cy),
+        wave,
+    )
+}
+
+// --- Zone 1: 52px PageRail (Simple Mode: max 4 >=48px tabs; Pro Mode: all 13 panels) ---
+
+priv fn draw_page_rail(
+    s: DesktopState,
+    plan: fabushi_ui_specs.ResponsiveLayoutPlan,
+    pal: DesktopPalette,
+    mut v: ui.View<DesktopMsg>,
+) {
+    let rail_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border_w: 1.0f32,
+        border: .Some(pal.border),
+        pad: ui.Insets.xy(4.0f32, 8.0f32),
+    })
+    v.col("page_rail", ui.Box {
+        w: .Fixed { pt: plan.nav_rail_width },
+        h: .Fill,
+        gap: 6.0f32,
+        align: .Center,
+        style: rail_st,
+    }) { mut v =>
+        if s.ux_mode is .Simple {
+            let tabs = fabushi_ui_specs.simple_primary_tabs()
+            let cap_count = std.num.min(tabs.len(), fabushi_ui_specs.SIMPLE_MODE_MAX_PRIMARY_TABS)
+            for i in 0u64..cap_count {
+                if tabs.get_view(i) is .Some(spec) {
+                    let active = s.simple_tab == spec.tab
+                    let btn_st = v.style(ui.Style {
+                        bg: .Some(if active { pal.accent } else { pal.elevated }),
+                        hover_bg: .Some(ui.Color.over_srgb(pal.elevated, pal.text, 0.08f32)),
+                        color: .Some(if active { ui.Color.from_rgb(0xFFFFFFu32, 1.0f32) } else { pal.text }),
+                        radius: 12.0f32,
+                        corners: .Squircle,
+                        font: ui.Font.sized(12.0f32, ui.FACE_SEMIBOLD),
+                    })
+                    let target_h = std.f32.max(spec.min_target_px, fabushi_ui_specs.MIN_KID_FRIENDLY_TARGET_PX)
+                    v.button_box(
+                        "simple_tab_${spec.id}",
+                        spec.icon,
+                        .Fixed { pt: 44.0f32 },
+                        .Fixed { pt: target_h },
+                        btn_st,
+                        .SelectSimpleTab(spec.tab),
+                    )
+                }
+            }
+        } else {
+            let panels = all_workspace_panels()
+            for i in 0u64..panels.len() {
+                if panels.get_cloned(i) is .Some(panel) {
+                    let active = s.active_panel == panel
+                    let btn_st = v.style(ui.Style {
+                        bg: .Some(if active { pal.accent } else { pal.elevated }),
+                        hover_bg: .Some(ui.Color.over_srgb(pal.elevated, pal.text, 0.08f32)),
+                        color: .Some(if active { ui.Color.from_rgb(0xFFFFFFu32, 1.0f32) } else { pal.text }),
+                        radius: 8.0f32,
+                        font: ui.Font.sized(11.0f32, ui.FACE_SEMIBOLD),
+                    })
+                    v.button_box(
+                        "pro_panel_${panel.id()}",
+                        panel.short_code(),
+                        .Fixed { pt: 40.0f32 },
+                        .Fixed { pt: 34.0f32 },
+                        btn_st,
+                        .SelectPanel(panel),
+                    )
+                }
+            }
+        }
+
+        v.space()
+
+        let util_st = v.style(ui.Style {
+            bg: .Some(pal.elevated),
+            hover_bg: .Some(ui.Color.over_srgb(pal.elevated, pal.text, 0.10f32)),
+            color: .Some(pal.text),
+            radius: 8.0f32,
+            font: ui.Font.sized(10.0f32, ui.FACE_MEDIUM),
+        })
+        let ux_btn_h: f32 = if s.ux_mode is .Simple { fabushi_ui_specs.MIN_KID_FRIENDLY_TARGET_PX } else { 32.0f32 }
+        v.button_box(
+            "rail_ux_toggle",
+            if s.ux_mode is .Simple { "PRO" } else { "SIM" },
+            .Fixed { pt: 42.0f32 },
+            .Fixed { pt: ux_btn_h },
+            util_st,
+            .ToggleUxMode,
+        )
+        v.button_box("rail_theme", "THM", .Fixed { pt: 42.0f32 }, .Fixed { pt: 30.0f32 }, util_st, .CycleTheme)
+        v.button_box(
+            "rail_locale",
+            if s.locale_zh { "EN" } else { "中" },
+            .Fixed { pt: 42.0f32 },
+            .Fixed { pt: 30.0f32 },
+            util_st,
+            .ToggleLocale,
+        )
+        if s.ux_mode is .Pro {
+            v.button_box("rail_cmdk", "⌘K", .Fixed { pt: 42.0f32 }, .Fixed { pt: 30.0f32 }, util_st, .OpenModal(.CommandPalette))
+        }
+    }
+}
+
+// --- Zone 2: 288px Sidebar (`62px` ROW_HEIGHT dialog rows + unread badges, collapses <720px) ---
+
+priv fn draw_sidebar(
+    s: DesktopState,
+    plan: fabushi_ui_specs.ResponsiveLayoutPlan,
+    pal: DesktopPalette,
+    mut v: ui.View<DesktopMsg>,
+) {
+    let sb_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border_w: 1.0f32,
+        border: .Some(pal.border),
+        pad: ui.Insets.all(10.0f32),
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(pal.text),
+        font: ui.Font.sized(15.0f32, ui.FACE_BOLD),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(pal.muted),
+        font: ui.Font.sized(11.5f32, ui.FACE_MEDIUM),
+    })
+    let unread_total: u64 = 0u64
+    for i in 0u64..s.dialogs.len() {
+        if s.dialogs.get_view(i) is .Some(d) {
+            unread_total += d.unread_count.to_u64()
+        }
+    }
+
+    v.col("chat_sidebar", ui.Box {
+        w: .Fixed { pt: plan.sidebar_width },
+        h: .Fill,
+        gap: 8.0f32,
+        style: sb_st,
+    }) { mut v =>
+        v.row("sidebar_head", ui.Box { align: .Center, gap: 6.0f32 }) { mut v =>
+            v.text(
+                "brand_name",
+                if s.locale_zh { fabushi_core.BRAND_NAME_ZH } else { fabushi_core.BRAND_NAME },
+                title_st,
+            )
+            v.space()
+            ui.kit.badge(mut v, "unread_sum", "${unread_total}", .Accent, pal.kit_theme)
+        }
+        v.text("sidebar_origin", s.server_origin, muted_st)
+        ui.kit.divider_h(mut v, "sb_div", pal.kit_theme)
+
+        v.scroll("dialog_list", ui.Box { w: .Fill, h: .Fill, gap: 6.0f32 }) { mut v =>
+            for i in 0u64..s.dialogs.len() {
+                if s.dialogs.get_view(i) is .Some(dlg) {
+                    let selected = i == s.selected_dialog
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(if selected { pal.elevated } else { pal.surface }),
+                        hover_bg: .Some(ui.Color.over_srgb(pal.elevated, pal.text, 0.06f32)),
+                        border_w: if selected { 1.0f32 } else { 0.0f32 },
+                        border: .Some(pal.accent),
+                        radius: 10.0f32,
+                        pad: ui.Insets.xy(10.0f32, 8.0f32),
+                    })
+                    let dlg_title_st = v.style(ui.Style {
+                        color: .Some(pal.text),
+                        font: ui.Font.sized(13.0f32, ui.FACE_SEMIBOLD),
+                    })
+                    v.row_ix(i, ui.Box {
+                        w: .Fill,
+                        h: .Fixed { pt: fabushi_ui_specs.ROW_HEIGHT },
+                        align: .Center,
+                        gap: 8.0f32,
+                        style: row_st,
+                    }) { mut v =>
+                        v.on_click(.SelectDialog(i))
+                        v.col("dlg_copy", ui.Box { w: .Fill, gap: 3.0f32 }) { mut v =>
+                            v.text("dlg_title", dlg.title, dlg_title_st)
+                            if plan.sidebar_mode == .Expanded {
+                                v.text("dlg_prev", dlg.preview, muted_st)
+                            }
+                        }
+                        if dlg.unread_count > 0u32 {
+                            ui.kit.badge(mut v, "dlg_unread", "${dlg.unread_count}", .Ok, pal.kit_theme)
+                        }
+                    }
+                }
+            }
+        }
+
+        ui.kit.divider_h(mut v, "sb_foot_div", pal.kit_theme)
+        v.row("sidebar_footer", ui.Box { gap: 6.0f32, align: .Center }) { mut v =>
+            ui.kit.button(
+                mut v,
+                "btn_auth",
+                if s.locale_zh { "登录向导" } else { "Sign In" },
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                pal.kit_theme,
+                .OpenModal(.AuthWizard),
+            )
+            ui.kit.button(
+                mut v,
+                "btn_billing",
+                if s.locale_zh { "配额" } else { "Usage" },
+                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+                pal.kit_theme,
+                .OpenModal(.BillingUsage),
+            )
+        }
+    }
+}
+
+// --- Zone 3: Individual Panel Renderers (All 13 Panels) ---
+
+priv fn draw_chats_panel(
+    s: DesktopState,
+    plan: fabushi_ui_specs.ResponsiveLayoutPlan,
+    pal: DesktopPalette,
+    mut v: ui.View<DesktopMsg>,
+) {
+    let lang = s.lang_id()
+    let bd = fabushi_ui_specs.backdrop_spec(s.backdrop_scene)
+    let comp = fabushi_ui_specs.composer_spec_for_mode(s.ux_mode)
+    let muted_st = v.style(ui.Style { color: .Some(pal.muted), font: ui.Font.sized(12.0f32, ui.FACE_MEDIUM) })
+    let body_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(13.5f32, ui.FACE_MEDIUM) })
+    let head_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(14.0f32, ui.FACE_SEMIBOLD) })
+
+    v.col("chats_panel", ui.Box { w: .Fill, h: .Fill, gap: 10.0f32 }) { mut v =>
+        // Backdrop & active conversation strip
+        v.row("chat_strip", ui.Box { align: .Center, gap: 8.0f32 }) { mut v =>
+            let bd_name = fabushi_ui_specs.tr_str(lang, bd.name_zh, bd.name_en)
+            ui.kit.badge(mut v, "backdrop_badge", bd_name, .Link, pal.kit_theme)
+            ui.kit.button(
+                mut v,
+                "btn_cycle_backdrop",
+                if s.locale_zh { "切换动态背景" } else { "Cycle Backdrop" },
+                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+                pal.kit_theme,
+                .CycleBackdrop,
+            )
+            ui.kit.button(
+                mut v,
+                "btn_new_poll",
+                if s.locale_zh { "发起投票" } else { "New Poll" },
+                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+                pal.kit_theme,
+                .OpenModal(.NewPoll),
+            )
+            ui.kit.button(
+                mut v,
+                "btn_point_chat",
+                if s.locale_zh { "框选即聊" } else { "Point & Chat" },
+                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+                pal.kit_theme,
+                .OpenModal(.PointAndChat),
+            )
+        }
+
+        // Message stream with 160..430px canonical bubbles
+        v.scroll("chat_messages", ui.Box { w: .Fill, h: .Fill, gap: 8.0f32 }) { mut v =>
+            for i in 0u64..s.messages.len() {
+                if s.messages.get_view(i) is .Some(m) {
+                    let bub_st = v.style(ui.Style {
+                        bg: .Some(if m.outgoing { pal.bubble_out } else { pal.bubble_in }),
+                        border_w: 1.0f32,
+                        border: .Some(pal.border),
+                        radius: 14.0f32,
+                        corners: .Squircle,
+                        pad: ui.Insets.xy(12.0f32, 8.0f32),
+                    })
+                    v.row_ix(i, ui.Box {
+                        w: .Fill,
+                        justify: if m.outgoing { .End } else { .Start },
+                    }) { mut v =>
+                        v.col("bubble", ui.Box {
+                            w: .Hug,
+                            min_w: fabushi_ui_specs.MSG_MIN_WIDTH,
+                            max_w: std.f32.min(plan.max_message_width, fabushi_ui_specs.MSG_MAX_WIDTH),
+                            gap: 4.0f32,
+                            style: bub_st,
+                        }) { mut v =>
+                            v.text("sender", "${m.sender} · ${m.ts_label}", muted_st)
+                            v.text("body", m.text, body_st)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4 One-Tap Kid-Friendly Starter Cards (>=48px targets, 16px radius)
+        let cards = fabushi_ui_specs.default_starter_cards()
+        v.row("starter_cards", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+            for i in 0u64..cards.len() {
+                if cards.get_view(i) is .Some(card) {
+                    let card_st = v.style(ui.Style {
+                        bg: .Some(pal.elevated),
+                        hover_bg: .Some(ui.Color.over_srgb(pal.elevated, pal.accent, 0.14f32)),
+                        border_w: 1.0f32,
+                        border: .Some(pal.border),
+                        radius: card.card_radius_px,
+                        corners: .Squircle,
+                        pad: ui.Insets.xy(10.0f32, 8.0f32),
+                    })
+                    v.col_ix(i, ui.Box {
+                        w: .Fill,
+                        min_h: card.min_height_px,
+                        gap: 2.0f32,
+                        style: card_st,
+                    }) { mut v =>
+                        v.on_click(.SendStarterCard(i))
+                        v.text("card_title", "${card.icon} ${card.title(lang)}", head_st)
+                        v.text("card_sub", card.subtitle(lang), muted_st)
+                    }
+                }
+            }
+        }
+
+        // Composer Strip honoring SimpleComposerSpec
+        let comp_st = v.style(ui.Style {
+            bg: .Some(pal.surface),
+            border_w: 1.0f32,
+            border: .Some(pal.border),
+            radius: comp.corner_radius_px,
+            pad: ui.Insets.xy(12.0f32, 8.0f32),
+        })
+        v.row("composer_bar", ui.Box {
+            w: .Fill,
+            min_h: comp.min_height_px,
+            align: .Center,
+            gap: 8.0f32,
+            style: comp_st,
+        }) { mut v =>
+            v.text("composer_hint", comp.placeholder(lang), muted_st)
+            v.space()
+            if comp.show_model_picker {
+                ui.kit.badge(mut v, "mode_chip", agent_mode_label(s.agent_mode), .Neutral, pal.kit_theme)
+            }
+            ui.kit.button(
+                mut v,
+                "btn_send_quick",
+                comp.send_label(lang),
+                ui.kit.ButtonStyle { kind: .Primary, size: .Md, radius: comp.corner_radius_px },
+                pal.kit_theme,
+                .SendStarterCard(3u64),
+            )
+        }
+
+        // GlobalAudioPlayerBar
+        let audio_st = v.style(ui.Style {
+            bg: .Some(pal.elevated),
+            border_w: 1.0f32,
+            border: .Some(pal.border),
+            radius: 10.0f32,
+            pad: ui.Insets.xy(12.0f32, 6.0f32),
+        })
+        v.row("global_audio_bar", ui.Box { w: .Fill, align: .Center, gap: 10.0f32, style: audio_st }) { mut v =>
+            let play_label = if s.audio_playing {
+                if s.locale_zh { "暂停广播" } else { "Pause" }
+            } else {
+                if s.locale_zh { "播放共修" } else { "Play" }
+            }
+            ui.kit.button(
+                mut v,
+                "btn_audio_toggle",
+                play_label,
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                pal.kit_theme,
+                .ToggleAudioBar,
+            )
+            v.text("audio_title", s.audio_title, body_st)
+            v.space()
+            ui.kit.badge(
+                mut v,
+                "audio_state",
+                if s.audio_playing { "LIVE" } else { "IDLE" },
+                if s.audio_playing { .Ok } else { .Neutral },
+                pal.kit_theme,
+            )
+        }
+    }
+}
+
+priv fn draw_scenes_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let worlds = fabushi_fworld.builtin_world_catalog()
+    let idx = if worlds.is_empty() { 0u64 } else { s.active_world_idx % worlds.len() }
+    let title_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(16.0f32, ui.FACE_BOLD) })
+    let muted_st = v.style(ui.Style { color: .Some(pal.muted), font: ui.Font.sized(12.0f32, ui.FACE_MEDIUM) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border_w: 1.0f32,
+        border: .Some(pal.border),
+        radius: 12.0f32,
+        pad: ui.Insets.all(12.0f32),
+    })
+
+    v.col("scenes_panel", ui.Box { w: .Fill, h: .Fill, gap: 12.0f32 }) { mut v =>
+        v.text(
+            "scenes_heading",
+            if s.locale_zh { "原生 3D 世界 · .fworld v2 (14 个编译场景)" } else { "Native 3D Worlds · .fworld v2 (14 Compiled Worlds)" },
+            title_st,
+        )
+        v.col("viewport_card", ui.Box { w: .Fill, gap: 10.0f32, style: card_st }) { mut v =>
+            v.canvas("fworld_3d_viewport", ui.Size { w: 460.0f32, h: 200.0f32 }) { mut c, _ =>
+                paint_fworld_viewport(s.world_yaw, idx, pal, mut c)
+            }
+            if worlds.get_view(idx) is .Some(w) {
+                v.text("world_title", "${idx + 1u64}/${worlds.len()} · ${w.title} (${w.slug})", title_st)
+                v.text(
+                    "world_stats",
+                    "Triangles: ${w.world_tris} | Meshes: ${w.mesh_count} | Keys: ${w.camera_keys} | Tour: ${w.tour_duration_sec}s | Yaw: ${s.world_yaw.to_i32()}°",
+                    muted_st,
+                )
+            }
+            v.row("world_controls", ui.Box { gap: 8.0f32, align: .Center }) { mut v =>
+                ui.kit.button(mut v, "btn_prev_world", if s.locale_zh { "上一世界" } else { "Prev World" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, pal.kit_theme, .PrevWorld)
+                ui.kit.button(mut v, "btn_next_world", if s.locale_zh { "下一世界" } else { "Next World" }, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, pal.kit_theme, .NextWorld)
+                ui.kit.button(mut v, "btn_yaw_l", "⟲ -15°", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, pal.kit_theme, .SwipeWorldYaw(-15i32))
+                ui.kit.button(mut v, "btn_yaw_r", "⟳ +15°", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, pal.kit_theme, .SwipeWorldYaw(15i32))
+            }
+        }
+    }
+}
+
+priv fn draw_agents_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let presets = fabushi_harness.builtin_provider_presets()
+    let drivers = fabushi_harness.builtin_link_subscription_drivers()
+    let idx = if presets.is_empty() { 0u64 } else { s.provider_idx % presets.len() }
+    let title_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(16.0f32, ui.FACE_BOLD) })
+    let body_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(13.0f32, ui.FACE_MEDIUM) })
+    let muted_st = v.style(ui.Style { color: .Some(pal.muted), font: ui.Font.sized(12.0f32, ui.FACE_MEDIUM) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border_w: 1.0f32,
+        border: .Some(pal.border),
+        radius: 12.0f32,
+        pad: ui.Insets.all(14.0f32),
+    })
+
+    v.col("agents_panel", ui.Box { w: .Fill, h: .Fill, gap: 12.0f32 }) { mut v =>
+        v.text(
+            "agents_heading",
+            if s.locale_zh { "AI 智能体与 51 家模型网关" } else { "AI Agents & 51 Provider Presets" },
+            title_st,
+        )
+        v.col("provider_card", ui.Box { w: .Fill, gap: 8.0f32, style: card_st }) { mut v =>
+            v.row("agent_mode_row", ui.Box { align: .Center, gap: 8.0f32 }) { mut v =>
+                ui.kit.badge(mut v, "agent_mode_badge", agent_mode_label(s.agent_mode), .Accent, pal.kit_theme)
+                ui.kit.button(
+                    mut v,
+                    "btn_cycle_agent",
+                    if s.locale_zh { "切换 Build / Plan / Explore" } else { "Cycle Build / Plan / Explore" },
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                    pal.kit_theme,
+                    .CycleAgentMode,
+                )
+                ui.kit.button(
+                    mut v,
+                    "btn_connect_prov",
+                    if s.locale_zh { "关联订阅" } else { "Link Subscription" },
+                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
+                    pal.kit_theme,
+                    .OpenModal(.ConnectProvider),
+                )
+            }
+            if presets.get_view(idx) is .Some(p) {
+                v.text("prov_name", "(${idx + 1u64}/${presets.len()}) ${p.display_name} [${p.id}]", body_st)
+                v.text("prov_model", "Default Model: ${p.default_model} | Base: ${p.base_url}", muted_st)
+            }
+            v.row("prov_nav", ui.Box { gap: 8.0f32 }) { mut v =>
+                ui.kit.button(mut v, "btn_prev_prov", if s.locale_zh { "上一厂商" } else { "Prev Provider" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, pal.kit_theme, .PrevProvider)
+                ui.kit.button(mut v, "btn_next_prov", if s.locale_zh { "下一厂商" } else { "Next Provider" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, pal.kit_theme, .NextProvider)
+            }
+            v.text("drivers_count", "OAuth/PKCE/DPoP Link-Subscription Drivers: ${drivers.len()}", muted_st)
+        }
+    }
+}
+
+priv fn draw_community_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let sutras = fabushi_harness.flagship_dharma_sutras()
+    let s_idx = if sutras.is_empty() { 0u64 } else { s.dharma_sutra_idx % sutras.len() }
+    let title_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(16.0f32, ui.FACE_BOLD) })
+    let body_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(13.0f32, ui.FACE_MEDIUM) })
+    let muted_st = v.style(ui.Style { color: .Some(pal.muted), font: ui.Font.sized(12.0f32, ui.FACE_MEDIUM) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border_w: 1.0f32,
+        border: .Some(pal.border),
+        radius: 12.0f32,
+        pad: ui.Insets.all(12.0f32),
+    })
+
+    v.col("community_panel", ui.Box { w: .Fill, h: .Fill, gap: 10.0f32 }) { mut v =>
+        v.row("comm_head", ui.Box { align: .Center, gap: 8.0f32 }) { mut v =>
+            v.text("comm_title", if s.locale_zh { "社区动态与全球法布施" } else { "Community & Global Dharma" }, title_st)
+            v.space()
+            ui.kit.badge(mut v, "sort_badge", sort_mode_label(s.community_sort, s.locale_zh), .Link, pal.kit_theme)
+        }
+        v.row("sort_bar", ui.Box { gap: 6.0f32 }) { mut v =>
+            ui.kit.button(mut v, "sort_fy", sort_mode_label(.ForYou, s.locale_zh), ui.kit.ButtonStyle { kind: if s.community_sort == .ForYou { .Primary } else { .Ghost }, size: .Sm }, pal.kit_theme, .SetCommunitySort(.ForYou))
+            ui.kit.button(mut v, "sort_hot", sort_mode_label(.Hot, s.locale_zh), ui.kit.ButtonStyle { kind: if s.community_sort == .Hot { .Primary } else { .Ghost }, size: .Sm }, pal.kit_theme, .SetCommunitySort(.Hot))
+            ui.kit.button(mut v, "sort_new", sort_mode_label(.New, s.locale_zh), ui.kit.ButtonStyle { kind: if s.community_sort == .New { .Primary } else { .Ghost }, size: .Sm }, pal.kit_theme, .SetCommunitySort(.New))
+        }
+        // Global Dharma Flagship Strip
+        v.col("dharma_banner", ui.Box { w: .Fill, gap: 6.0f32, style: card_st }) { mut v =>
+            v.text("dharma_app", "${fabushi_harness.FLAGSHIP_DHARMA_APP_ID} v${fabushi_harness.FLAGSHIP_DHARMA_VERSION}", muted_st)
+            if sutras.get_view(s_idx) is .Some(su) {
+                let s_name = if s.locale_zh { su.title_zh } else { su.title_en }
+                v.text("dharma_sutra", "${s_idx + 1u64}/${sutras.len()} · ${s_name} (${su.chapters} ch)", body_st)
+            }
+            v.row("dharma_actions", ui.Box { gap: 8.0f32 }) { mut v =>
+                ui.kit.button(mut v, "btn_next_sutra", if s.locale_zh { "下一部经典" } else { "Next Sutra" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, pal.kit_theme, .NextDharmaSutra)
+                ui.kit.button(mut v, "btn_open_miniapp", if s.locale_zh { "打开禅房 MiniApp" } else { "Launch MiniApp" }, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, pal.kit_theme, .OpenModal(.MiniAppHost))
+            }
+        }
+        for i in 0u64..s.community_posts.len() {
+            if s.community_posts.get_view(i) is .Some(post) {
+                v.col_ix(i, ui.Box { w: .Fill, gap: 4.0f32, style: card_st }) { mut v =>
+                    v.text("post_title", post.title, body_st)
+                    v.text("post_body", post.body, muted_st)
+                    v.text("post_meta", "r/${post.community_slug} · ▲ ${post.net_votes()} · ❤ ${post.likes}", muted_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_settings_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let sections = all_settings_sections()
+    let presets = fabushi_ui_specs.all_theme_presets()
+    let active_theme = s.active_theme()
+    let title_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(16.0f32, ui.FACE_BOLD) })
+    let body_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(13.0f32, ui.FACE_MEDIUM) })
+    let muted_st = v.style(ui.Style { color: .Some(pal.muted), font: ui.Font.sized(12.0f32, ui.FACE_MEDIUM) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border_w: 1.0f32,
+        border: .Some(pal.border),
+        radius: 12.0f32,
+        pad: ui.Insets.all(12.0f32),
+    })
+
+    v.row("settings_panel", ui.Box { w: .Fill, h: .Fill, gap: 12.0f32 }) { mut v =>
+        v.scroll("settings_nav", ui.Box { w: .Fixed { pt: 220.0f32 }, h: .Fill, gap: 4.0f32, style: card_st }) { mut v =>
+            v.text("settings_count", if s.locale_zh { "全部 29 项设置" } else { "All 29 Settings" }, muted_st)
+            for i in 0u64..sections.len() {
+                if sections.get_cloned(i) is .Some(sec) {
+                    let is_sel = s.settings_section == sec
+                    ui.kit.button(
+                        mut v,
+                        "sec_${sec.id()}",
+                        sec.label(s.locale_zh),
+                        ui.kit.ButtonStyle { kind: if is_sel { .Primary } else { .Ghost }, size: .Sm, fill: true },
+                        pal.kit_theme,
+                        .SelectSettingsSection(sec),
+                    )
+                }
+            }
+        }
+        v.col("settings_detail", ui.Box { w: .Fill, h: .Fill, gap: 10.0f32, style: card_st }) { mut v =>
+            v.text("sec_heading", s.settings_section.label(s.locale_zh), title_st)
+            v.text("sec_summary", s.settings_section.summary(s.locale_zh), muted_st)
+            ui.kit.divider_h(mut v, "sec_div", pal.kit_theme)
+            v.text("active_theme_line", "Theme (${s.theme_preset_idx + 1u64}/${presets.len()}): ${active_theme.name}", body_st)
+            v.row("settings_quick_btns", ui.Box { gap: 8.0f32 }) { mut v =>
+                ui.kit.button(mut v, "set_mode", s.ux_mode.label(s.lang_id()), ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, pal.kit_theme, .ToggleUxMode)
+                ui.kit.button(mut v, "set_theme", if s.locale_zh { "切换主题 (11)" } else { "Cycle Theme (11)" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, pal.kit_theme, .CycleTheme)
+                ui.kit.button(mut v, "set_locale", if s.locale_zh { "English" } else { "简体中文" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, pal.kit_theme, .ToggleLocale)
+                ui.kit.button(mut v, "set_billing", if s.locale_zh { "订阅配额" } else { "Billing" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, pal.kit_theme, .OpenModal(.BillingUsage))
+            }
+            v.row("settings_sec_btns", ui.Box { gap: 8.0f32 }) { mut v =>
+                ui.kit.button(mut v, "set_auth", if s.locale_zh { "登录向导 (7)" } else { "Auth Wizard (7)" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, pal.kit_theme, .OpenModal(.AuthWizard))
+                ui.kit.button(mut v, "set_cua", if s.locale_zh { "CUA 监护窗" } else { "CUA PiP" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, pal.kit_theme, .OpenModal(.CuaPip))
+                ui.kit.button(mut v, "set_err", if s.locale_zh { "测试温和提示" } else { "Test Calm Error" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, pal.kit_theme, .TriggerSampleError)
+            }
+        }
+    }
+}
+
+priv fn draw_content_hub_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let tabs = all_content_hub_tabs()
+    let caps = fabushi_harness.canonical_app_capabilities()
+    let title_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(16.0f32, ui.FACE_BOLD) })
+    let body_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(13.0f32, ui.FACE_MEDIUM) })
+    let muted_st = v.style(ui.Style { color: .Some(pal.muted), font: ui.Font.sized(12.0f32, ui.FACE_MEDIUM) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border_w: 1.0f32,
+        border: .Some(pal.border),
+        radius: 12.0f32,
+        pad: ui.Insets.all(12.0f32),
+    })
+
+    v.col("content_hub_panel", ui.Box { w: .Fill, h: .Fill, gap: 10.0f32 }) { mut v =>
+        v.text("hub_title", if s.locale_zh { "内容中心 (6 大频道)" } else { "Content Hub (6 Channels)" }, title_st)
+        v.row("hub_tabs", ui.Box { gap: 6.0f32 }) { mut v =>
+            for i in 0u64..tabs.len() {
+                if tabs.get_cloned(i) is .Some(tab) {
+                    ui.kit.button(
+                        mut v,
+                        "hub_${tab.id()}",
+                        tab.label(s.locale_zh),
+                        ui.kit.ButtonStyle { kind: if s.content_hub_tab == tab { .Primary } else { .Ghost }, size: .Sm },
+                        pal.kit_theme,
+                        .SelectContentHubTab(tab),
+                    )
+                }
+            }
+        }
+        v.col("hub_body", ui.Box { w: .Fill, gap: 8.0f32, style: card_st }) { mut v =>
+            v.text("hub_active", s.content_hub_tab.label(s.locale_zh), body_st)
+            v.text("hub_caps", "Deny-by-default .fapp capabilities: ${caps.len()} | Flagship: ${fabushi_harness.FLAGSHIP_DHARMA_APP_ID}", muted_st)
+            v.row("hub_actions", ui.Box { gap: 8.0f32 }) { mut v =>
+                ui.kit.button(mut v, "hub_launch", if s.locale_zh { "启动全球法布施" } else { "Open Global Dharma" }, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, pal.kit_theme, .OpenModal(.MiniAppHost))
+                ui.kit.button(mut v, "hub_diff", if s.locale_zh { "权限升级审查" } else { "Permission Diff" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, pal.kit_theme, .OpenModal(.PermissionDiff))
+            }
+        }
+    }
+}
+
+priv fn draw_calls_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let title_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(16.0f32, ui.FACE_BOLD) })
+    let muted_st = v.style(ui.Style { color: .Some(pal.muted), font: ui.Font.sized(12.0f32, ui.FACE_MEDIUM) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border_w: 1.0f32,
+        border: .Some(pal.border),
+        radius: 12.0f32,
+        pad: ui.Insets.all(14.0f32),
+    })
+
+    v.col("calls_panel", ui.Box { w: .Fill, h: .Fill, gap: 12.0f32 }) { mut v =>
+        v.text("calls_title", if s.locale_zh { "WebRTC 音视频通话 & Talk Orb" } else { "WebRTC Calls & Live Talk Orb" }, title_st)
+        v.col("orb_card", ui.Box { w: .Fill, gap: 10.0f32, align: .Center, style: card_st }) { mut v =>
+            v.canvas("talk_orb_canvas", ui.Size { w: 260.0f32, h: 130.0f32 }) { mut c, _ =>
+                paint_talk_orb(pal, s.audio_playing, mut c)
+            }
+            v.text("orb_hint", if s.locale_zh { "端到端 WebRTC SFU 媒体通道就绪 · 零第三方中转" } else { "Self-hosted WebRTC SFU voice channel ready" }, muted_st)
+            v.row("call_btns", ui.Box { gap: 8.0f32 }) { mut v =>
+                ui.kit.button(mut v, "btn_call_overlay", if s.locale_zh { "打开通话面板" } else { "Call Overlay" }, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, pal.kit_theme, .OpenModal(.CallOverlay))
+                ui.kit.button(mut v, "btn_talk_orb", "Talk Orb", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, pal.kit_theme, .OpenModal(.TalkOrb))
+            }
+        }
+    }
+}
+
+priv fn draw_remote_computers_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let title_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(16.0f32, ui.FACE_BOLD) })
+    let body_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(13.0f32, ui.FACE_MEDIUM) })
+    let muted_st = v.style(ui.Style { color: .Some(pal.muted), font: ui.Font.sized(12.0f32, ui.FACE_MEDIUM) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border_w: 1.0f32,
+        border: .Some(if s.cua_kill_switch { pal.danger } else { pal.border }),
+        radius: 12.0f32,
+        pad: ui.Insets.all(14.0f32),
+    })
+
+    v.col("remote_panel", ui.Box { w: .Fill, h: .Fill, gap: 12.0f32 }) { mut v =>
+        v.text("remote_title", if s.locale_zh { "远程电脑与 CUA 3.0 安全监护" } else { "Remote Computers & CUA 3.0 Guard" }, title_st)
+        v.col("cua_card", ui.Box { w: .Fill, gap: 8.0f32, style: card_st }) { mut v =>
+            v.text("cua_status", "CUA Mode: ${cua_mode_label(s.cua_mode)} | KillSwitch: ${if s.cua_kill_switch { "ENGAGED" } else { "ARMED" }}", body_st)
+            v.text("cua_policy", "64 MP zoom bomb guard · 12-language stop phrases · NOCA optimistic epoch fencing", muted_st)
+            v.row("cua_actions", ui.Box { gap: 8.0f32 }) { mut v =>
+                ui.kit.button(mut v, "btn_cua_mode", if s.locale_zh { "切换接管模式" } else { "Cycle CUA Mode" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, pal.kit_theme, .CycleCuaMode)
+                ui.kit.button(mut v, "btn_cua_pip", if s.locale_zh { "打开 PiP 监护窗" } else { "Open CUA PiP" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, pal.kit_theme, .OpenModal(.CuaPip))
+                if s.cua_kill_switch {
+                    ui.kit.button(mut v, "btn_cua_reset", if s.locale_zh { "解除急停" } else { "Reset KillSwitch" }, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, pal.kit_theme, .ResetCuaKillSwitch)
+                } else {
+                    ui.kit.button(mut v, "btn_cua_kill", if s.locale_zh { "紧急急停" } else { "Engage KillSwitch" }, ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, pal.kit_theme, .EngageCuaKillSwitch)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_specialized_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let title_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(16.0f32, ui.FACE_BOLD) })
+    let body_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(13.0f32, ui.FACE_MEDIUM) })
+    let muted_st = v.style(ui.Style { color: .Some(pal.muted), font: ui.Font.sized(12.0f32, ui.FACE_MEDIUM) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border_w: 1.0f32,
+        border: .Some(pal.border),
+        radius: 12.0f32,
+        pad: ui.Insets.all(14.0f32),
+    })
+
+    v.col("spec_panel_${s.active_panel.id()}", ui.Box { w: .Fill, h: .Fill, gap: 10.0f32 }) { mut v =>
+        v.text("spec_heading", s.active_panel.label(s.locale_zh), title_st)
+        v.col("spec_card", ui.Box { w: .Fill, gap: 8.0f32, style: card_st }) { mut v =>
+            match s.active_panel {
+                .TaskCenter => {
+                    v.text("todo_title", s.sample_todo.title, body_st)
+                    for i in 0u64..s.sample_todo.items.len() {
+                        if s.sample_todo.items.get_view(i) is .Some(item) {
+                            let mark = if item.completed { "[x]" } else { "[ ]" }
+                            v.text("todo_${i}", "${mark} ${item.title}", muted_st)
+                        }
+                    }
+                    v.text("butler_line", "Proactive Butler: Horvitz EU + GUM 4-way gate + 14-op Zero-Token Workflows", muted_st)
+                },
+                .McpTools => {
+                    v.text("mcp_line1", "At-Most-Once MCP Dispatch Ledger · Strict JSON depth <= ${fabushi_harness.MCP_MAX_JSON_DEPTH}", body_st)
+                    v.text("mcp_line2", "BM25F 2-Tier Progressive Tool Discovery · Value-Bound ApproveOnce SHA-256", muted_st)
+                    ui.kit.button(mut v, "btn_mcp_diff", if s.locale_zh { "查看权限差异" } else { "Inspect Permission Diff" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, pal.kit_theme, .OpenModal(.PermissionDiff))
+                },
+                .Browser => {
+                    v.text("br_line1", "Fail-Closed SSRF & CDP Browser Sandbox · Zero Telegram DC Purity", body_st)
+                    v.text("br_line2", "Default Origin: ${s.server_origin}", muted_st)
+                    ui.kit.button(mut v, "btn_br_pac", if s.locale_zh { "启动框选即聊" } else { "Launch Point-and-Chat" }, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, pal.kit_theme, .OpenModal(.PointAndChat))
+                },
+                .WorkspaceIde => {
+                    let binds = fabushi_opencode.default_keymap()
+                    v.text("ide_line1", "OpenCode IDE · AgentMode: ${agent_mode_label(s.agent_mode)} · /goal max ${fabushi_harness.GOAL_MAX_ROUNDS} rounds", body_st)
+                    v.text("ide_line2", "Active Cross-OS Keymap Chords: ${binds.len()} (Mod+K, Mod+O, Tab, Ctrl+C)", muted_st)
+                    ui.kit.button(mut v, "btn_ide_mode", if s.locale_zh { "切换 Build/Plan/Explore" } else { "Cycle Agent Mode" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, pal.kit_theme, .CycleAgentMode)
+                },
+                .OpenBot => {
+                    v.text("ob_line1", "Site-as-a-Bot Federation (fabushi.site/v1 Tier 0-3) · Max Loop Hops: ${fabushi_harness.DEFAULT_MAX_LOOP_HOPS}", body_st)
+                    v.text("ob_line2", "Canonical API Prefix: ${fabushi_core.CANONICAL_API_PREFIX}", muted_st)
+                    ui.kit.button(mut v, "btn_ob_about", if s.locale_zh { "关于 Fabushi" } else { "About Fabushi" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, pal.kit_theme, .OpenModal(.AboutFabushi))
+                },
+                _ => {
+                    v.text("fallback_line", s.active_panel.label(s.locale_zh), body_st)
+                },
+            }
+        }
+    }
+}
+
+// --- Optional 320px ContextInspector Drawer ---
+
+priv fn draw_inspector_drawer(
+    s: DesktopState,
+    plan: fabushi_ui_specs.ResponsiveLayoutPlan,
+    pal: DesktopPalette,
+    mut v: ui.View<DesktopMsg>,
+) {
+    let spec = s.active_plan_spec()
+    let theme = s.active_theme()
+    let is_overlay = plan.inspector_placement == .OverlayDrawer
+    let drawer_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border_w: 1.0f32,
+        border: .Some(pal.border),
+        pad: ui.Insets.all(12.0f32),
+        overlay: is_overlay,
+        blocks_input: false,
+        transition: .Curve(motion.GLIDE.enter),
+    })
+    let title_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(14.0f32, ui.FACE_BOLD) })
+    let muted_st = v.style(ui.Style { color: .Some(pal.muted), font: ui.Font.sized(11.5f32, ui.FACE_MEDIUM) })
+
+    v.col("context_inspector", ui.Box {
+        w: .Fixed { pt: plan.inspector_width },
+        h: .Fill,
+        gap: 10.0f32,
+        style: drawer_st,
+    }) { mut v =>
+        v.row("insp_head", ui.Box { align: .Center }) { mut v =>
+            v.text("insp_title", if s.locale_zh { "上下文检视器" } else { "Context Inspector" }, title_st)
+            v.space()
+            ui.kit.button(mut v, "insp_close", "×", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, pal.kit_theme, .ToggleInspector)
+        }
+        v.canvas("usage_ring_canvas", ui.Size { w: 140.0f32, h: 110.0f32 }) { mut c, _ =>
+            paint_usage_rings(s.usage_5h_pct, s.usage_weekly_pct, pal, mut c)
+        }
+        v.text("insp_plan", "Plan: ${spec.display_name}", muted_st)
+        v.text("insp_pcts", "5h: ${(s.usage_5h_pct * 100.0f32).to_i32()}% | Weekly: ${(s.usage_weekly_pct * 100.0f32).to_i32()}%", muted_st)
+        v.text("insp_theme", "Theme: ${theme.name}", muted_st)
+        v.text("insp_bp", "Layout: ${plan.breakpoint.as_str()} (${plan.main_pane_width.to_i32()}px main)", muted_st)
+        ui.kit.button(
+            mut v,
+            "insp_upgrade",
+            if s.locale_zh { "切换套餐档位" } else { "Cycle Plan Tier" },
+            ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true },
+            pal.kit_theme,
+            .UpgradePlanTier,
+        )
+    }
+}
+
+// --- Modal Overlay Renderer (All 18 ModalDialogKinds) ---
+
+priv fn draw_modal_overlay(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.52f32)),
+        overlay: true,
+        blocks_input: true,
+        pad: ui.Insets.all(24.0f32),
+    })
+    let dialog_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border_w: 1.0f32,
+        border: .Some(pal.accent),
+        radius: 14.0f32,
+        corners: .Squircle,
+        pad: ui.Insets.all(16.0f32),
+        shadow_blur: 20.0f32,
+        shadow_alpha: 0.35f32,
+        transition: .Curve(motion.SETTLE.enter),
+    })
+    let title_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(16.0f32, ui.FACE_BOLD) })
+    let body_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(13.0f32, ui.FACE_MEDIUM) })
+    let muted_st = v.style(ui.Style { color: .Some(pal.muted), font: ui.Font.sized(12.0f32, ui.FACE_MEDIUM) })
+
+    v.col("modal_overlay", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+        style: backdrop_st,
+    }) { mut v =>
+        v.col("modal_card", ui.Box {
+            w: .Fixed { pt: 560.0f32 },
+            gap: 12.0f32,
+            style: dialog_st,
+        }) { mut v =>
+            v.row("modal_head", ui.Box { align: .Center, gap: 8.0f32 }) { mut v =>
+                v.text("modal_title", s.active_modal.title(s.locale_zh), title_st)
+                v.space()
+                ui.kit.badge(mut v, "modal_depth", "Stack ${s.modal_stack.len()}", .Neutral, pal.kit_theme)
+                ui.kit.button(mut v, "modal_close", if s.locale_zh { "关闭 (Esc)" } else { "Close (Esc)" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, pal.kit_theme, .CloseModal)
+            }
+            ui.kit.divider_h(mut v, "modal_div", pal.kit_theme)
+
+            match s.active_modal {
+                .CommandPalette => {
+                    v.text("cmdk_hint", if s.locale_zh { "快速跳转工作台、切换模式或打开安全向导" } else { "Jump to panels, switch UX mode, or open wizards" }, muted_st)
+                    v.row("cmdk_row1", ui.Box { gap: 8.0f32 }) { mut v =>
+                        ui.kit.button(mut v, "cmdk_scenes", if s.locale_zh { "3D 世界" } else { "3D Scenes" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, pal.kit_theme, .SelectPanel(.Scenes))
+                        ui.kit.button(mut v, "cmdk_agents", if s.locale_zh { "AI 伙伴" } else { "AI Agents" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, pal.kit_theme, .SelectPanel(.Agents))
+                        ui.kit.button(mut v, "cmdk_auth", if s.locale_zh { "登录向导" } else { "Auth Wizard" }, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, pal.kit_theme, .OpenModal(.AuthWizard))
+                        ui.kit.button(mut v, "cmdk_bill", if s.locale_zh { "订阅配额" } else { "Billing" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, pal.kit_theme, .OpenModal(.BillingUsage))
+                    }
+                },
+                .AuthWizard => {
+                    let auth_tabs = all_auth_wizard_tabs()
+                    v.row("auth_tabs_row", ui.Box { gap: 4.0f32 }) { mut v =>
+                        for i in 0u64..auth_tabs.len() {
+                            if auth_tabs.get_cloned(i) is .Some(tab) {
+                                ui.kit.button(
+                                    mut v,
+                                    "auth_tab_${tab.id()}",
+                                    tab.label(s.locale_zh),
+                                    ui.kit.ButtonStyle { kind: if s.auth_tab == tab { .Primary } else { .Ghost }, size: .Sm },
+                                    pal.kit_theme,
+                                    .SelectAuthTab(tab),
+                                )
+                            }
+                        }
+                    }
+                    v.text("auth_active", s.auth_tab.label(s.locale_zh), body_st)
+                    v.text("auth_hint", s.auth_tab.hint(s.locale_zh), muted_st)
+                },
+                .BillingUsage => {
+                    let spec = s.active_plan_spec()
+                    v.row("bill_body", ui.Box { gap: 14.0f32, align: .Center }) { mut v =>
+                        v.canvas("billing_usage_ring", ui.Size { w: 140.0f32, h: 110.0f32 }) { mut c, _ =>
+                            paint_usage_rings(s.usage_5h_pct, s.usage_weekly_pct, pal, mut c)
+                        }
+                        v.col("bill_meta", ui.Box { gap: 6.0f32 }) { mut v =>
+                            v.text("bill_plan", "${spec.display_name} (${spec.code})", body_st)
+                            v.text("bill_5h", "5h Window (20% cap): ${(s.usage_5h_pct * 100.0f32).to_i32()}%", muted_st)
+                            v.text("bill_wk", "Weekly Window (50% cap): ${(s.usage_weekly_pct * 100.0f32).to_i32()}%", muted_st)
+                            ui.kit.button(mut v, "bill_upgrade", if s.locale_zh { "升级/切换套餐" } else { "Switch Plan Tier" }, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, pal.kit_theme, .UpgradePlanTier)
+                        }
+                    }
+                },
+                .CuaPip => {
+                    v.text("pip_mode", "CUA 3.0 PiP · Mode: ${cua_mode_label(s.cua_mode)}", body_st)
+                    v.text("pip_kill", "KillSwitch: ${if s.cua_kill_switch { "ENGAGED (HALTED)" } else { "ARMED" }}", muted_st)
+                    v.row("pip_btns", ui.Box { gap: 8.0f32 }) { mut v =>
+                        ui.kit.button(mut v, "pip_halt", if s.locale_zh { "立即急停" } else { "Halt Now" }, ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, pal.kit_theme, .EngageCuaKillSwitch)
+                        ui.kit.button(mut v, "pip_reset", if s.locale_zh { "恢复就绪" } else { "Reset" }, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, pal.kit_theme, .ResetCuaKillSwitch)
+                    }
+                },
+                .PointAndChat => {
+                    v.text("pac_line1", "Min Selection: ${fabushi_ui_specs.POINT_AND_CHAT_MIN_SELECTION_PX.to_i32()}px · Max Attachment: 10 MiB", body_st)
+                    v.text("pac_line2", if s.locale_zh { "框选屏幕区域后自动附带安全上下文围栏发送给 AI 伙伴。" } else { "Select a screen region to attach a fenced visual context snippet." }, muted_st)
+                },
+                .NewPoll => {
+                    v.text("poll_q", s.sample_poll.question, body_st)
+                    for i in 0u64..s.sample_poll.options.len() {
+                        if s.sample_poll.options.get_view(i) is .Some(opt) {
+                            v.text("poll_opt_${i}", "• ${opt.text} (${opt.voter_count})", muted_st)
+                        }
+                    }
+                },
+                .PermissionDiff => {
+                    let diff = fabushi_harness.compute_permission_diff(["storage.local", "media.audio"], ["storage.local", "media.audio", "payments", "chat.sendMessage"])
+                    v.text("diff_line", "Added capabilities: ${diff.added.len()} | High-risk re-consent: ${diff.requires_reconsent}", body_st)
+                },
+                .TalkOrb => {
+                    v.canvas("modal_talk_orb", ui.Size { w: 220.0f32, h: 120.0f32 }) { mut c, _ =>
+                        paint_talk_orb(pal, true, mut c)
+                    }
+                },
+                .AboutFabushi => {
+                    v.text("about_ver", "${fabushi_core.BRAND_NAME} (${fabushi_core.BRAND_NAME_ZH}) v${fabushi_core.APP_VERSION}", body_st)
+                    v.text("about_arch", "100% Pure-Blood Native GPU Desktop · Zero unsafe · Zero Telegram DC", muted_st)
+                },
+                _ => {
+                    v.text("modal_generic", s.active_modal.title(s.locale_zh), body_st)
+                    v.text("modal_origin", "Server: ${s.server_origin}", muted_st)
+                },
+            }
+        }
+    }
+}
+
+// --- Primary Entry Draw Function ---
+
+/// Draws the full Fabushi 3-Zone Inset Shell + active panel + optional ContextInspector + Modal overlay.
+pub fn draw_desktop(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let plan = s.layout_plan()
+    let preset = s.active_theme()
+    let pal = palette_from_preset(preset)
+    let lang = s.lang_id()
+
+    // Global keyboard bindings
+    v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, .OpenModal(.CommandPalette))
+    v.key(ui.KeyIn.Char { ch: 44u32 }, ui.Mods { cmd: true }, .SelectPanel(.Settings))
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseModal)
+
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg) })
+    let header_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border_w: 1.0f32,
+        border: .Some(pal.border),
+        pad: ui.Insets.xy(12.0f32, 6.0f32),
+    })
+    let h_title_st = v.style(ui.Style {
+        color: .Some(pal.text),
+        font: ui.Font.sized(14.0f32, ui.FACE_BOLD),
+    })
+
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.row("shell_zones", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            // Zone 1: PageRail (52px on Medium/Wide, hidden on Narrow)
+            if plan.nav_rail_width > 0.0f32 {
+                draw_page_rail(s, plan, pal, mut v)
+            }
+
+            // Zone 2: Sidebar (288px default on Wide, compact on Medium, auto-collapsed on Narrow <720px)
+            if plan.sidebar_width > 0.0f32 {
+                draw_sidebar(s, plan, pal, mut v)
+            }
+
+            // Zone 3: Primary Canvas
+            v.col("primary_canvas", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.row("workspace_header", ui.Box {
+                    w: .Fill,
+                    h: .Fixed { pt: plan.header_height },
+                    align: .Center,
+                    gap: 8.0f32,
+                    style: header_st,
+                }) { mut v =>
+                    v.text("active_panel_title", s.active_panel.label(s.locale_zh), h_title_st)
+                    ui.kit.badge(mut v, "ux_badge", s.ux_mode.label(lang), if s.ux_mode is .Simple { .Ok } else { .Accent }, pal.kit_theme)
+                    ui.kit.badge(mut v, "theme_badge", preset.name, .Neutral, pal.kit_theme)
+                    v.space()
+                    if plan.breakpoint == .Narrow {
+                        ui.kit.button(mut v, "narrow_mode", if s.ux_mode is .Simple { "Pro" } else { "Simple" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, pal.kit_theme, .ToggleUxMode)
+                    }
+                    ui.kit.button(mut v, "hdr_cmdk", "Cmd+K", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, pal.kit_theme, .OpenModal(.CommandPalette))
+                    ui.kit.button(
+                        mut v,
+                        "hdr_inspector",
+                        if s.locale_zh { "检视" } else { "Inspector" },
+                        ui.kit.ButtonStyle { kind: if s.inspector_open { .Primary } else { .Secondary }, size: .Sm },
+                        pal.kit_theme,
+                        .ToggleInspector,
+                    )
+                }
+
+                // Calm bilingual error banner when present
+                if s.friendly_error is .Some(err) {
+                    let err_st = v.style(ui.Style {
+                        bg: .Some(pal.warning.with_alpha(0.16f32)),
+                        border_w: 1.0f32,
+                        border: .Some(pal.warning),
+                        pad: ui.Insets.xy(12.0f32, 8.0f32),
+                    })
+                    let err_txt_st = v.style(ui.Style { color: .Some(pal.text), font: ui.Font.sized(12.5f32, ui.FACE_MEDIUM) })
+                    v.row("friendly_error_banner", ui.Box { w: .Fill, align: .Center, gap: 8.0f32, style: err_st }) { mut v =>
+                        v.text("err_msg", "${err.title(lang)}: ${err.message(lang)}", err_txt_st)
+                        v.space()
+                        ui.kit.button(mut v, "btn_dismiss_err", if s.locale_zh { "知道了" } else { "Dismiss" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, pal.kit_theme, .DismissError)
+                    }
+                }
+
+                let body_st = v.style(ui.Style { pad: ui.Insets.all(14.0f32) })
+                v.col("panel_body", ui.Box { w: .Fill, h: .Fill, style: body_st }) { mut v =>
+                    match s.active_panel {
+                        .Chats => draw_chats_panel(s, plan, pal, mut v),
+                        .Scenes => draw_scenes_panel(s, pal, mut v),
+                        .Agents => draw_agents_panel(s, pal, mut v),
+                        .Community => draw_community_panel(s, pal, mut v),
+                        .Settings => draw_settings_panel(s, pal, mut v),
+                        .ContentHub => draw_content_hub_panel(s, pal, mut v),
+                        .Calls => draw_calls_panel(s, pal, mut v),
+                        .RemoteComputers => draw_remote_computers_panel(s, pal, mut v),
+                        _ => draw_specialized_panel(s, pal, mut v),
+                    }
+                }
+            }
+
+            // Optional ContextInspector docked on Wide screens
+            if plan.inspector_placement == .DockedRight {
+                draw_inspector_drawer(s, plan, pal, mut v)
+            }
+        }
+
+        // Overlay ContextInspector on Medium/Narrow screens
+        if plan.inspector_placement == .OverlayDrawer {
+            v.row("inspector_overlay_wrap", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+                draw_inspector_drawer(s, plan, pal, mut v)
+            }
+        }
+
+        // Modal Overlay Stack
+        if s.active_modal.is_open() {
+            draw_modal_overlay(s, pal, mut v)
+        }
+    }
+}
+
+// --- Zero-Allocation Hot-Frame Shell Skeleton ---
+
+/// Strictly zero-allocation `@inline` 3-Zone Inset Shell skeleton for warm-frame
+/// 120Hz budget verification (`std.perf.heap_allocs() == before`).
+@inline
+pub fn draw_shell_skeleton(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let plan = s.layout_plan()
+    let t = ui.Theme.dark()
+    let bg_st = v.style(ui.Style { bg: .Some(t.bg) })
+    let rail_st = v.style(ui.Style { bg: .Some(t.surface), border_w: 1.0f32, border: .Some(t.border) })
+    let card_st = v.style(ui.Style { bg: .Some(t.surface), radius: 12.0f32, pad: ui.Insets.all(8.0f32) })
+    let txt_st = v.style(ui.Style { color: .Some(t.text) })
+
+    v.row("sk_root", ui.Box { w: .Fill, h: .Fill, style: bg_st }) { mut v =>
+        if plan.nav_rail_width > 0.0f32 {
+            v.col("sk_rail", ui.Box { w: .Fixed { pt: plan.nav_rail_width }, h: .Fill, gap: 6.0f32, style: rail_st }) { mut v =>
+                v.button_box("sk_t0", "Chat", .Fixed { pt: 44.0f32 }, .Fixed { pt: 48.0f32 }, card_st, .SelectSimpleTab(.Chat))
+                v.button_box("sk_t1", "AI", .Fixed { pt: 44.0f32 }, .Fixed { pt: 48.0f32 }, card_st, .SelectSimpleTab(.AiHelper))
+                v.button_box("sk_t2", "Find", .Fixed { pt: 44.0f32 }, .Fixed { pt: 48.0f32 }, card_st, .SelectSimpleTab(.Explore))
+                v.button_box("sk_t3", "Cfg", .Fixed { pt: 44.0f32 }, .Fixed { pt: 48.0f32 }, card_st, .SelectSimpleTab(.Settings))
+            }
+        }
+        if plan.sidebar_width > 0.0f32 {
+            v.col("sk_sidebar", ui.Box { w: .Fixed { pt: plan.sidebar_width }, h: .Fill, gap: 4.0f32, style: rail_st }) { mut v =>
+                v.text("sk_sb_hd", "Fabushi", txt_st)
+                v.rect("sk_row0", ui.Box { w: .Fill, h: .Fixed { pt: fabushi_ui_specs.ROW_HEIGHT }, style: card_st })
+                v.rect("sk_row1", ui.Box { w: .Fill, h: .Fixed { pt: fabushi_ui_specs.ROW_HEIGHT }, style: card_st })
+            }
+        }
+        v.col("sk_canvas", ui.Box { w: .Fill, h: .Fill, gap: 8.0f32, style: card_st }) { mut v =>
+            v.text("sk_title", "Fabushi Desktop", txt_st)
+            v.rect("sk_msg0", ui.Box { w: .Fixed { pt: fabushi_ui_specs.MSG_MAX_WIDTH }, h: .Fixed { pt: 44.0f32 }, style: rail_st })
+        }
+    }
+}

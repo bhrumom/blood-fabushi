@@ -1,0 +1,27 @@
+/// Fabushi Native GPU Desktop GUI (`fabushi-desktop`):
+/// Pure-Blood native GPU desktop shell built on Blood `pkg/ui`, `pkg/ui/app`,
+/// `pkg/ui/tokens`, and `pkg/motion` with 3-Zone Inset Shell, Simple/Pro UX,
+/// 13 workspace panels, 29 settings sections, 18 modal flows, 11 theme presets,
+/// 6 animated chat backdrops, 14 `.fworld` v2 3D worlds, 51 AI provider presets,
+/// 全球法布施 flagship MiniApp, and zero-allocation warm-frame layout skeleton.
+Package {
+    name: "fabushi_desktop"
+    version: "4.0.0-beta.1"
+    src: "."
+    entry: "fabushi_desktop.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "fabushi_core", source: .Path { path: "../fabushi_core" } },
+        Dep { name: "fabushi_opencode", source: .Path { path: "../fabushi_opencode" } },
+        Dep { name: "fabushi_proto", source: .Path { path: "../fabushi_proto" } },
+        Dep { name: "fabushi_ui_specs", source: .Path { path: "../fabushi_ui_specs" } },
+        Dep { name: "fabushi_subscription", source: .Path { path: "../fabushi_subscription" } },
+        Dep { name: "fabushi_fworld", source: .Path { path: "../fabushi_fworld" } },
+        Dep { name: "fabushi_community", source: .Path { path: "../fabushi_community" } },
+        Dep { name: "fabushi_harness", source: .Path { path: "../fabushi_harness" }, caps: [.Clock, .Fs, .Random] },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "motion", source: .Blood },
+    ]
+}

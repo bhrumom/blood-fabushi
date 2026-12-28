@@ -1,0 +1,66 @@
+/// Unit tests for fabushi_client: AccountScopeKey, PTS gap buffering & diff replay,
+/// optimistic outbox staging/retry/recovery, WS reconnect jitter, and Stub HTTP transport.
+namespace fabushi_client
+
+test "AccountScopeKey isolates accounts across servers and users" {
+    let k1 = account_scope_key("https://connect.ombhrum.com", 42u64)
+    let k2 = account_scope_key("https://connect.ombhrum.com", 43u64)
+    let k3 = account_scope_key("https://other.example.com", 42u64)
+    assert k1 != k2 && k1 != k3 && k1.ends_with("_u42")
+}
+
+test "ClientSyncCoordinator buffers out-of-order gaps and replays in order after get_difference" {
+    let sync = ClientSyncCoordinator.new()
+    let u1 = fabushi_proto.PtsUpdate {
+        chat_id: 10i64,
+        pts: 1u64,
+        pts_count: 1u64,
+        timestamp_ms: 1000i64,
+        event: fabushi_proto.UpdateEvent.ReadHistoryOut { chat_id: 10i64, max_id: 1i64 },
+    }
+    assert sync.ingest(move u1) is .Contiguous { .. }
+    assert sync.pts_of(10i64) == 1u64
+
+    // Receive pts=3 before pts=2 -> gap detected and pts=3 buffered
+    let u3 = fabushi_proto.PtsUpdate {
+        chat_id: 10i64,
+        pts: 3u64,
+        pts_count: 1u64,
+        timestamp_ms: 3000i64,
+        event: fabushi_proto.UpdateEvent.ReadHistoryOut { chat_id: 10i64, max_id: 3i64 },
+    }
+    let res = sync.ingest(move u3)
+    assert res is .GapDetected { expected_from_pts: 2u64, received_pts: 3u64, .. }
+
+    // Fetch missing pts=2 -> applies pts=2 AND automatically drains buffered pts=3
+    let u2 = fabushi_proto.PtsUpdate {
+        chat_id: 10i64,
+        pts: 2u64,
+        pts_count: 1u64,
+        timestamp_ms: 2000i64,
+        event: fabushi_proto.UpdateEvent.ReadHistoryOut { chat_id: 10i64, max_id: 2i64 },
+    }
+    let replayed = sync.apply_difference(10i64, [move u2])
+    assert replayed.len() == 2u64 && sync.pts_of(10i64) == 3u64
+}
+
+test "LocalStore stages optimistic messages, recovers crashed InFlight outbox, and classifies errors" {
+    let store = LocalStore.new()
+    let prov_id = store.stage_optimistic_text(10i64, 1u64, "nonce-1", "Hello Blood!", 1000i64)
+    assert prov_id < 0i64
+    store.outbox[0u64].status = .InFlight
+    assert store.recover_in_flight_outbox() == 1u64
+    assert store.outbox[0u64].status == .Pending
+
+    assert store.record_outbox_http_failure("nonce-1", 503u16, "unavailable", 2000i64) == .Pending
+    assert store.outbox[0u64].retry_count == 1u32
+    assert store.record_outbox_http_failure("nonce-1", 403u16, "forbidden", 3000i64) == .FailedPermanent
+}
+
+test "HTTP transport executes against http.Client.Stub with zero network" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/v1/status", 200u16, r#"{"version":"4.0.0-beta.1","brand":"Fabushi"}"#)
+        let (status, body) = http_get_json(ClientConfig {}, "/api/v1/status", .None)?
+        assert status == 200u16 && body.contains("4.0.0-beta.1")
+    }
+}

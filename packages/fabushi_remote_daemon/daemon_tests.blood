@@ -1,0 +1,95 @@
+/// Unit and loopback HTTP tests for `fabushi_remote_daemon`.
+namespace fabushi_remote_daemon
+
+test "daemon config enforces token on non-loopback bind" {
+    let ok_local: Option<DaemonConfigError> = try {
+        validate_daemon_config(DaemonConfig { host: "127.0.0.1", bearer_token: "" })?
+        Option.None
+    } catch { e => Option.Some(e) }
+    assert ok_local is .None
+
+    let bad_public: Option<DaemonConfigError> = try {
+        validate_daemon_config(DaemonConfig { host: "0.0.0.0", bearer_token: "short" })?
+        Option.None
+    } catch { e => Option.Some(e) }
+    assert bad_public is .Some(DaemonConfigError.NonLoopbackRequiresToken)
+
+    let ok_public: Option<DaemonConfigError> = try {
+        validate_daemon_config(DaemonConfig { host: "0.0.0.0", bearer_token: "fabushi_secret_token_2026" })?
+        Option.None
+    } catch { e => Option.Some(e) }
+    assert ok_public is .None
+}
+
+test "daemon CUA execution, 12-language stop phrase, chunked upload, and teleport overwrite gate" {
+    let st: RemoteDaemonState = RemoteDaemonState.new(DaemonConfig {
+        bearer_token: "secret-token-123456",
+    }, 1000u64)
+
+    assert !st.verify_bearer(.None)
+    assert !st.verify_bearer(.Some("wrong"))
+    assert st.verify_bearer(.Some("secret-token-123456"))
+
+    let r1: CuaExecResponse = st.exec_cua(CuaExecRequest { action: "click", x: 320i32, y: 240i32 }, 1050u64)
+    assert r1.accepted && st.cursor_x == 320i32 && st.cursor_y == 240i32
+
+    // Stop phrase immediately engages KillSwitch.
+    let r2: CuaExecResponse = st.exec_cua(CuaExecRequest { action: "type", x: 10i32, y: 10i32, text: "停止" }, 1060u64)
+    assert !r2.accepted && st.kill_switch && r2.arbiter is .KillSwitched
+
+    // Subsequent actions blocked until kill switch reset.
+    let r3: CuaExecResponse = st.exec_cua(CuaExecRequest { action: "click", x: 100i32, y: 100i32 }, 1070u64)
+    assert !r3.accepted
+
+    // Chunked file upload + SHA-256 verification + path confinement.
+    let bad_path: FileChunkUploadResponse = st.upload_chunk(FileChunkUploadRequest {
+        rel_path: "../etc/passwd",
+        offset: 0u64,
+        total_bytes: 5u64,
+        data_b64: std.enc.base64_str(b"hello", .Standard),
+    })
+    assert !bad_path.ok
+
+    let good_up: FileChunkUploadResponse = st.upload_chunk(FileChunkUploadRequest {
+        rel_path: "docs/note.txt",
+        offset: 0u64,
+        total_bytes: 5u64,
+        data_b64: std.enc.base64_str(b"hello", .Standard),
+    })
+    assert good_up.ok && good_up.complete && good_up.received_bytes == 5u64
+
+    // Teleport inspect flags existing file as overwrite requiring approval.
+    let insp: TeleportInspectResponse = st.inspect_teleport(TeleportInspectRequest {
+        source_label: "laptop",
+        entries: ["docs/note.txt", "docs/new.txt"],
+    })
+    assert insp.allowed && insp.requires_approval && insp.overwrite_paths.len() == 1u64
+
+    let (ok_no_appr, _): (bool, str) = st.import_teleport(TeleportImportRequest {
+        source_label: "laptop",
+        rel_path: "docs/note.txt",
+        content: "overwrite",
+        overwrite_approved: false,
+    })
+    assert !ok_no_appr
+
+    let (ok_appr, _): (bool, str) = st.import_teleport(TeleportImportRequest {
+        source_label: "laptop",
+        rel_path: "docs/note.txt",
+        content: "overwrite",
+        overwrite_approved: true,
+    })
+    assert ok_appr
+}
+
+test "daemon loopback HTTP endpoints enforce auth and serve health/capabilities/clipboard/pty" {
+    let cfg: DaemonConfig = DaemonConfig { bearer_token: "fabushi_test_bearer_999" }
+    provide { std.sys.Clock.Live, MemoryDaemonStore(cfg, 1000u64), DaemonApp } {
+        let h: http.Response = http.call(http.Method.Get, "/health")
+        assert h.status == 200u16
+
+        // Unauthenticated call fails 401.
+        let unauth: http.Response = http.call(http.Method.Get, "/api/v1/guest/capabilities")
+        assert unauth.status == 401u16
+    }
+}

@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    name: Check, Lint, Test & Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    env:
+      BLOOD_VERSION: "0.0.25"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            ASSET="blood-v${BLOOD_VERSION}-aarch64-darwin.tar.gz"
+          else
+            ASSET="blood-v${BLOOD_VERSION}-x86_64-linux.tar.gz"
+          fi
+          mkdir -p "$HOME/.local/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ASSET}" \
+            | tar -xz -C "$HOME/.local/blood" --strip-components=1
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Blood Check
+        run: blood check
+
+      - name: Blood Lint
+        run: blood lint
+
+      - name: Blood Test (all workspace packages)
+        run: blood test
+
+      - name: Run Guardrail & Benchmark Suite
+        run: blood run fabushi_verify.main
+
+      - name: Build Release Binaries
+        run: |
+          mkdir -p dist
+          blood build --release fabushi_server.main -o dist/fabushi-server
+          blood build --release fabushi_miniapp_server.main -o dist/fabushi-miniapp-server
+          blood build --release fabushi_cli.main -o dist/fabushi-cli
+          blood build --release fabushi_remote_daemon.main -o dist/fabushi-remote-daemon
+          blood build --release fabushi_tui.main -o dist/fabushi-tui
+          blood build --release fabushi_desktop.main -o dist/fabushi-desktop
+          blood build --release fabushi_verify.main -o dist/fabushi-verify
+          ./dist/fabushi-verify
+          ./dist/fabushi-cli version

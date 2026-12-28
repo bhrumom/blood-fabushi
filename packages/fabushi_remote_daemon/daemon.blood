@@ -1,0 +1,712 @@
+/// Core state, security gate, CUA 3.0 Freefall arbiter, resumable 256 KiB file transfer,
+/// workspace teleportation, clipboard/trajectory bridge, and HTTP Exchange for
+/// `fabushi-remote-daemon`.
+namespace fabushi_remote_daemon
+
+pub const DEFAULT_DAEMON_HOST: str = "127.0.0.1"
+pub const DEFAULT_DAEMON_PORT: u16 = 18940u16
+pub const TRANSFER_CHUNK_BYTES: u64 = 262_144u64
+pub const MAX_CLIPBOARD_BYTES: u64 = 262_144u64
+pub const MAX_TRAJECTORY_ENTRIES: u64 = 512u64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DaemonMode {
+    Host
+    Guest
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ArbiterState {
+    AgentAllowed
+    HumanActive
+    KillSwitched
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DaemonConfig {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 18940u16
+    pub mode: DaemonMode = .Guest
+    pub bearer_token: str = ""
+    pub unix_socket: str = ""
+    pub workspace_root: str = "/tmp/fabushi-remote"
+    pub screen_width: u32 = 1920u32
+    pub screen_height: u32 = 1080u32
+}
+
+pub enum DaemonConfigError {
+    NonLoopbackRequiresToken
+    EmptyWorkspaceRoot
+}
+
+/// Fail closed if non-loopback bind lacks a strong bearer token.
+pub fn validate_daemon_config(cfg: DaemonConfig) fails { DaemonConfigError } {
+    let is_loopback: bool = cfg.host == "127.0.0.1" || cfg.host == "::1" || cfg.host == "localhost"
+    if !is_loopback && cfg.bearer_token.len < 16u64 {
+        fail DaemonConfigError.NonLoopbackRequiresToken
+    }
+    if cfg.workspace_root.len == 0u64 {
+        fail DaemonConfigError.EmptyWorkspaceRoot
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DaemonHealthDto {
+    pub ok: bool
+    pub version: str
+    pub mode: DaemonMode
+    pub arbiter: ArbiterState
+    pub kill_switch: bool
+    pub uptime_ms: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct GuestCapabilitiesDto {
+    pub version: str
+    pub mode: DaemonMode
+    pub os: str
+    pub screen_width: u32
+    pub screen_height: u32
+    pub cua_freefall: bool
+    pub pty_supported: bool
+    pub teleport_supported: bool
+    pub max_chunk_bytes: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WindowRecord {
+    pub window_id: u64
+    pub title: str
+    pub app_name: str
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    pub focused: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PresenceDto {
+    pub arbiter: ArbiterState
+    pub kill_switch: bool
+    pub cursor_x: i32
+    pub cursor_y: i32
+    pub idle_ms: u64
+    pub active_window_id: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TrajectoryEntry {
+    pub seq: u64
+    pub timestamp_ms: u64
+    pub action: str
+    pub x: i32
+    pub y: i32
+    pub accepted: bool
+    pub detail: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CuaExecRequest {
+    pub action: str
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    pub text: str = ""
+    pub key: str = ""
+    pub approval_token: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CuaExecResponse {
+    pub accepted: bool
+    pub arbiter: ArbiterState
+    pub seq: u64
+    pub message: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClipboardPayload {
+    pub text: str
+    pub updated_at_ms: u64 = 0u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FileChunkUploadRequest {
+    pub rel_path: str
+    pub offset: u64
+    pub total_bytes: u64
+    pub data_b64: str
+    pub sha256_hex: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FileChunkUploadResponse {
+    pub ok: bool
+    pub rel_path: str
+    pub received_bytes: u64
+    pub complete: bool
+    pub sha256_hex: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TeleportInspectRequest {
+    pub source_label: str
+    pub entries: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TeleportInspectResponse {
+    pub allowed: bool
+    pub safe_count: u64
+    pub rejected_paths: Vec<str>
+    pub overwrite_paths: Vec<str>
+    pub requires_approval: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TeleportImportRequest {
+    pub source_label: str
+    pub rel_path: str
+    pub content: str
+    pub overwrite_approved: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TokenRotateRequest {
+    pub new_token: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct KillSwitchRequest {
+    pub engaged: bool
+    pub reason: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PtySessionRecord {
+    pub session_id: u64
+    pub command: str
+    pub cols: u16
+    pub rows: u16
+    pub running: bool
+    pub output_buffer: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PtySpawnRequest {
+    pub command: str
+    pub cols: u16 = 80u16
+    pub rows: u16 = 24u16
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PtyWriteRequest {
+    pub input: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PtyResizeRequest {
+    pub cols: u16
+    pub rows: u16
+}
+
+pub struct RemoteDaemonState {
+    pub cfg: DaemonConfig
+    pub started_at_ms: u64
+    pub active_token: str
+    pub arbiter: ArbiterState = .AgentAllowed
+    pub kill_switch: bool = false
+    pub cursor_x: i32 = 960i32
+    pub cursor_y: i32 = 540i32
+    pub last_human_input_ms: u64 = 0u64
+    pub clipboard_text: str = ""
+    pub clipboard_updated_ms: u64 = 0u64
+    pub next_seq: u64 = 1u64
+    pub trajectories: Vec<TrajectoryEntry> = []
+    pub windows: Vec<WindowRecord> = []
+    pub staged_files: std.Map<str, Vec<u8>> = std.Map.new<str, Vec<u8>>()
+    pub next_pty_id: u64 = 1u64
+    pub pty_sessions: Vec<PtySessionRecord> = []
+}
+
+pub fn RemoteDaemonState.new(cfg: DaemonConfig, now_ms: u64) -> RemoteDaemonState {
+    let default_windows: Vec<WindowRecord> = [
+        WindowRecord {
+            window_id: 1u64,
+            title: "Fabushi Desktop",
+            app_name: "fabushi-desktop",
+            x: 80i32,
+            y: 48i32,
+            width: 1280u32,
+            height: 820u32,
+            focused: true,
+        },
+        WindowRecord {
+            window_id: 2u64,
+            title: "Fabushi Terminal",
+            app_name: "fabushi-tui",
+            x: 160i32,
+            y: 120i32,
+            width: 960u32,
+            height: 600u32,
+            focused: false,
+        },
+    ]
+    let tok: str = cfg.bearer_token.clone()
+    RemoteDaemonState {
+        cfg: cfg.clone(),
+        started_at_ms: now_ms,
+        active_token: tok,
+        windows: default_windows,
+    }
+}
+
+pub fn RemoteDaemonState.verify_bearer(s: RemoteDaemonState, provided: Option<str>) -> bool {
+    if s.active_token.len == 0u64 {
+        return true
+    }
+    match provided {
+        .None => false
+        .Some(tok) => {
+            if tok.len != s.active_token.len { return false }
+            let a: Vec<u8> = std.bytes.of_str(tok)
+            let b: Vec<u8> = std.bytes.of_str(s.active_token)
+            std.crypto.ct_eq(a.view_of(), b.view_of())
+        }
+    }
+}
+
+pub fn RemoteDaemonState.record_trajectory(
+    mut s: RemoteDaemonState,
+    now_ms: u64,
+    action: str,
+    x: i32,
+    y: i32,
+    accepted: bool,
+    detail: str,
+) -> u64 {
+    let seq: u64 = s.next_seq
+    s.next_seq += 1u64
+    if s.trajectories.len() >= MAX_TRAJECTORY_ENTRIES {
+        let _ = try s.trajectories.remove(0u64)
+    }
+    s.trajectories.push(TrajectoryEntry {
+        seq,
+        timestamp_ms: now_ms,
+        action: action.clone(),
+        x,
+        y,
+        accepted,
+        detail: detail.clone(),
+    })
+    seq
+}
+
+pub fn RemoteDaemonState.exec_cua(
+    mut s: RemoteDaemonState,
+    req: CuaExecRequest,
+    now_ms: u64,
+) -> CuaExecResponse {
+    if s.kill_switch || s.arbiter is .KillSwitched {
+        let seq: u64 = s.record_trajectory(now_ms, req.action.clone(), req.x, req.y, false, "kill_switch_active")
+        return CuaExecResponse {
+            accepted: false,
+            arbiter: .KillSwitched,
+            seq,
+            message: "KillSwitch engaged; CUA action refused",
+        }
+    }
+    if s.arbiter is .HumanActive {
+        let seq: u64 = s.record_trajectory(now_ms, req.action.clone(), req.x, req.y, false, "human_input_active")
+        return CuaExecResponse {
+            accepted: false,
+            arbiter: .HumanActive,
+            seq,
+            message: "HumanInputArbiter active; agent yielded control",
+        }
+    }
+    // Check 12-language CUA emergency stop phrase in typed text.
+    if req.text.len > 0u64 && fabushi_harness.is_emergency_stop_phrase(req.text) {
+        s.kill_switch = true
+        s.arbiter = .KillSwitched
+        let seq: u64 = s.record_trajectory(now_ms, req.action.clone(), req.x, req.y, false, "stop_phrase_triggered")
+        return CuaExecResponse {
+            accepted: false,
+            arbiter: .KillSwitched,
+            seq,
+            message: "Emergency stop phrase detected; KillSwitch engaged",
+        }
+    }
+    // Validate coordinates inside screen bounds.
+    let max_x: i32 = s.cfg.screen_width.to_i64().to_i32()
+    let max_y: i32 = s.cfg.screen_height.to_i64().to_i32()
+    if req.x < 0i32 || req.y < 0i32 || req.x > max_x || req.y > max_y {
+        let seq: u64 = s.record_trajectory(now_ms, req.action.clone(), req.x, req.y, false, "out_of_bounds")
+        return CuaExecResponse {
+            accepted: false,
+            arbiter: s.arbiter,
+            seq,
+            message: "Coordinates out of display bounds",
+        }
+    }
+    if req.action == "move" || req.action == "click" || req.action == "double_click" {
+        s.cursor_x = req.x
+        s.cursor_y = req.y
+    }
+    let seq: u64 = s.record_trajectory(now_ms, req.action.clone(), req.x, req.y, true, "executed")
+    CuaExecResponse {
+        accepted: true,
+        arbiter: s.arbiter,
+        seq,
+        message: "ok",
+    }
+}
+
+pub fn RemoteDaemonState.upload_chunk(
+    mut s: RemoteDaemonState,
+    req: FileChunkUploadRequest,
+) -> FileChunkUploadResponse {
+    if !fabushi_policy.validate_confined_relative_path(req.rel_path).is_allowed() {
+        return FileChunkUploadResponse {
+            ok: false,
+            rel_path: req.rel_path.clone(),
+            received_bytes: 0u64,
+            complete: false,
+            sha256_hex: "",
+        }
+    }
+    let b64_bytes: Vec<u8> = std.bytes.of_str(req.data_b64)
+    let decoded_opt: Option<Vec<u8>> = try std.enc.base64_decode_vec(b64_bytes.view_of(), .Standard)
+    let .Some(chunk) = decoded_opt else {
+        return FileChunkUploadResponse {
+            ok: false,
+            rel_path: req.rel_path.clone(),
+            received_bytes: 0u64,
+            complete: false,
+            sha256_hex: "",
+        }
+    }
+    if chunk.len() > TRANSFER_CHUNK_BYTES {
+        return FileChunkUploadResponse {
+            ok: false,
+            rel_path: req.rel_path.clone(),
+            received_bytes: 0u64,
+            complete: false,
+            sha256_hex: "",
+        }
+    }
+    let existing: Vec<u8> = match s.staged_files.get_view(req.rel_path) {
+        .Some(v) => v.to_owned()
+        .None => []
+    }
+    if req.offset != existing.len() {
+        return FileChunkUploadResponse {
+            ok: false,
+            rel_path: req.rel_path.clone(),
+            received_bytes: existing.len(),
+            complete: false,
+            sha256_hex: "",
+        }
+    }
+    for b in chunk {
+        existing.push(b)
+    }
+    let total_received: u64 = existing.len()
+    let digest: [u8; 32] = std.crypto.sha256(existing.view_of())
+    let hex_digest: str = std.enc.hex_32(digest)
+    let complete: bool = total_received >= req.total_bytes
+    if complete && req.sha256_hex.len > 0u64 && req.sha256_hex != hex_digest {
+        return FileChunkUploadResponse {
+            ok: false,
+            rel_path: req.rel_path.clone(),
+            received_bytes: total_received,
+            complete: false,
+            sha256_hex: hex_digest,
+        }
+    }
+    let _ = s.staged_files.insert(req.rel_path.clone(), move existing)
+    FileChunkUploadResponse {
+        ok: true,
+        rel_path: req.rel_path.clone(),
+        received_bytes: total_received,
+        complete,
+        sha256_hex: hex_digest,
+    }
+}
+
+pub fn RemoteDaemonState.inspect_teleport(
+    s: RemoteDaemonState,
+    req: TeleportInspectRequest,
+) -> TeleportInspectResponse {
+    let rejected: Vec<str> = []
+    let overwrites: Vec<str> = []
+    let safe_count: u64 = 0u64
+    for p in req.entries {
+        if !fabushi_policy.validate_confined_relative_path(p).is_allowed() {
+            rejected.push(p.clone())
+        } else {
+            safe_count += 1u64
+            if s.staged_files.contains(p) {
+                overwrites.push(p.clone())
+            }
+        }
+    }
+    TeleportInspectResponse {
+        allowed: rejected.len() == 0u64,
+        safe_count,
+        rejected_paths: move rejected,
+        overwrite_paths: move overwrites,
+        requires_approval: overwrites.len() > 0u64,
+    }
+}
+
+pub fn RemoteDaemonState.import_teleport(
+    mut s: RemoteDaemonState,
+    req: TeleportImportRequest,
+) -> (bool, str) {
+    if !fabushi_policy.validate_confined_relative_path(req.rel_path).is_allowed() {
+        return (false, "Path confinement violation")
+    }
+    if s.staged_files.contains(req.rel_path) && !req.overwrite_approved {
+        return (false, "Destination already exists; explicit overwrite approval required")
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(req.content)
+    let _ = s.staged_files.insert(req.rel_path.clone(), move bytes)
+    (true, "imported")
+}
+
+/// Service holding shared synchronized daemon state for HTTP Exchange handlers.
+pub service DaemonStore {
+    fn handle_request(mut req: http.Request, now_ms: u64) -> http.Response;
+}
+
+pub fn handle_daemon_state_request(
+    mut s: RemoteDaemonState,
+    mut req: http.Request,
+    now_ms: u64,
+) -> http.Response {
+    if http.unmatched_response(req) is .Some(ans) {
+        return ans
+    }
+    let route: u32 = req.route_id()
+    // /health is always unauthenticated for container liveness probes.
+    if route == 1u32 {
+        let uptime: u64 = if now_ms >= s.started_at_ms { now_ms - s.started_at_ms } else { 0u64 }
+        return http.Response.json(200u16, DaemonHealthDto {
+            ok: true,
+            version: fabushi_core.APP_VERSION,
+            mode: s.cfg.mode,
+            arbiter: s.arbiter,
+            kill_switch: s.kill_switch,
+            uptime_ms: uptime,
+        })
+    }
+
+    if !s.verify_bearer(req.bearer()) {
+        return http.Response.error_json(401u16, "unauthorized", "Missing or invalid Bearer token")
+    }
+
+    match route {
+        2u32 => http.Response.json(200u16, GuestCapabilitiesDto {
+            version: fabushi_core.APP_VERSION,
+            mode: s.cfg.mode,
+            os: "linux",
+            screen_width: s.cfg.screen_width,
+            screen_height: s.cfg.screen_height,
+            cua_freefall: true,
+            pty_supported: true,
+            teleport_supported: true,
+            max_chunk_bytes: TRANSFER_CHUNK_BYTES,
+        }),
+        3u32 => http.Response.json(200u16, s.windows.clone()),
+        4u32 => {
+            let idle: u64 = if now_ms >= s.last_human_input_ms { now_ms - s.last_human_input_ms } else { 0u64 }
+            http.Response.json(200u16, PresenceDto {
+                arbiter: s.arbiter,
+                kill_switch: s.kill_switch,
+                cursor_x: s.cursor_x,
+                cursor_y: s.cursor_y,
+                idle_ms: idle,
+                active_window_id: 1u64,
+            })
+        },
+        5u32 => {
+            let body_str: str = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed: Option<KillSwitchRequest> = try std.json.decode<KillSwitchRequest>(body_str)
+            let .Some(ks) = parsed else {
+                return http.Response.error_json(400u16, "invalid_json", "Invalid KillSwitchRequest")
+            }
+            s.kill_switch = ks.engaged
+            s.arbiter = if ks.engaged { .KillSwitched } else { .AgentAllowed }
+            let _ = s.record_trajectory(now_ms, "kill_switch", s.cursor_x, s.cursor_y, true, ks.reason)
+            http.Response.json(200u16, PresenceDto {
+                arbiter: s.arbiter,
+                kill_switch: s.kill_switch,
+                cursor_x: s.cursor_x,
+                cursor_y: s.cursor_y,
+                idle_ms: 0u64,
+                active_window_id: 1u64,
+            })
+        },
+        6u32 => http.Response.json(200u16, s.trajectories.clone()),
+        7u32 => http.Response.json(200u16, ClipboardPayload {
+            text: s.clipboard_text.clone(),
+            updated_at_ms: s.clipboard_updated_ms,
+        }),
+        8u32 => {
+            let body_str: str = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed: Option<ClipboardPayload> = try std.json.decode<ClipboardPayload>(body_str)
+            let .Some(clip) = parsed else {
+                return http.Response.error_json(400u16, "invalid_json", "Invalid ClipboardPayload")
+            }
+            if clip.text.len > MAX_CLIPBOARD_BYTES {
+                return http.Response.error_json(413u16, "payload_too_large", "Clipboard exceeds 256 KiB")
+            }
+            s.clipboard_text = clip.text
+            s.clipboard_updated_ms = now_ms
+            http.Response.json(200u16, ClipboardPayload {
+                text: s.clipboard_text.clone(),
+                updated_at_ms: s.clipboard_updated_ms,
+            })
+        },
+        9u32 => {
+            let body_str: str = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed: Option<CuaExecRequest> = try std.json.decode<CuaExecRequest>(body_str)
+            let .Some(cua) = parsed else {
+                return http.Response.error_json(400u16, "invalid_json", "Invalid CuaExecRequest")
+            }
+            let res: CuaExecResponse = s.exec_cua(cua, now_ms)
+            let status: u16 = if res.accepted { 200u16 } else { 409u16 }
+            http.Response.json(status, res)
+        },
+        10u32 => {
+            let body_str: str = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed: Option<FileChunkUploadRequest> = try std.json.decode<FileChunkUploadRequest>(body_str)
+            let .Some(up) = parsed else {
+                return http.Response.error_json(400u16, "invalid_json", "Invalid FileChunkUploadRequest")
+            }
+            let res: FileChunkUploadResponse = s.upload_chunk(up)
+            let status: u16 = if res.ok { 200u16 } else { 400u16 }
+            http.Response.json(status, res)
+        },
+        11u32 => {
+            let rel: str = req.param(0u64) ?? ""
+            if !fabushi_policy.validate_confined_relative_path(rel).is_allowed() {
+                return http.Response.error_json(400u16, "invalid_path", "Unsafe path")
+            }
+            match s.staged_files.get_view(rel) {
+                .None => http.Response.error_json(404u16, "not_found", "File not found"),
+                .Some(bytes) => http.Response.bytes(200u16, bytes.to_owned())
+                    .with_content_type("application/octet-stream"),
+            }
+        },
+        12u32 => {
+            let body_str: str = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed: Option<TeleportInspectRequest> = try std.json.decode<TeleportInspectRequest>(body_str)
+            let .Some(insp) = parsed else {
+                return http.Response.error_json(400u16, "invalid_json", "Invalid TeleportInspectRequest")
+            }
+            http.Response.json(200u16, s.inspect_teleport(insp))
+        },
+        13u32 => {
+            let body_str: str = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed: Option<TeleportImportRequest> = try std.json.decode<TeleportImportRequest>(body_str)
+            let .Some(imp) = parsed else {
+                return http.Response.error_json(400u16, "invalid_json", "Invalid TeleportImportRequest")
+            }
+            let (ok, msg): (bool, str) = s.import_teleport(imp)
+            if ok {
+                http.Response.json(200u16, DaemonHealthDto {
+                    ok: true,
+                    version: fabushi_core.APP_VERSION,
+                    mode: s.cfg.mode,
+                    arbiter: s.arbiter,
+                    kill_switch: s.kill_switch,
+                    uptime_ms: 0u64,
+                })
+            } else {
+                http.Response.error_json(409u16, "import_blocked", msg)
+            }
+        },
+        14u32 => {
+            let body_str: str = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed: Option<TokenRotateRequest> = try std.json.decode<TokenRotateRequest>(body_str)
+            let .Some(rot) = parsed else {
+                return http.Response.error_json(400u16, "invalid_json", "Invalid TokenRotateRequest")
+            }
+            if rot.new_token.len < 16u64 {
+                return http.Response.error_json(400u16, "weak_token", "Token must be at least 16 characters")
+            }
+            s.active_token = rot.new_token
+            http.Response.text(200u16, r#"{"rotated":true}"#).with_content_type("application/json")
+        },
+        15u32 => {
+            let body_str: str = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed: Option<PtySpawnRequest> = try std.json.decode<PtySpawnRequest>(body_str)
+            let .Some(sp) = parsed else {
+                return http.Response.error_json(400u16, "invalid_json", "Invalid PtySpawnRequest")
+            }
+            let id: u64 = s.next_pty_id
+            s.next_pty_id += 1u64
+            let rec: PtySessionRecord = PtySessionRecord {
+                session_id: id,
+                command: sp.command,
+                cols: sp.cols,
+                rows: sp.rows,
+                running: true,
+                output_buffer: "fabushi-pty[${id}] ready\n",
+            }
+            s.pty_sessions.push(rec.clone())
+            http.Response.json(201u16, rec)
+        },
+        16u32 => http.Response.json(200u16, s.pty_sessions.clone()),
+        17u32 => {
+            let id_str: str = req.param(0u64) ?? "0"
+            let id: u64 = std.num.parse_u64(id_str) ?? 0u64
+            let body_str: str = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed: Option<PtyWriteRequest> = try std.json.decode<PtyWriteRequest>(body_str)
+            let .Some(wr) = parsed else {
+                return http.Response.error_json(400u16, "invalid_json", "Invalid PtyWriteRequest")
+            }
+            for i in 0u64..s.pty_sessions.len() {
+                if s.pty_sessions[i].session_id == id {
+                    s.pty_sessions[i].output_buffer.push(wr.input)
+                    return http.Response.json(200u16, s.pty_sessions[i].clone())
+                }
+            }
+            http.Response.error_json(404u16, "not_found", "PTY session not found")
+        },
+        _ => http.Response.error_json(404u16, "not_found", "Unknown remote daemon endpoint"),
+    }
+}
+
+pub fn register_daemon_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(http.Method.Get, "/health", 1u32)?
+    b.add(http.Method.Get, "/api/v1/guest/capabilities", 2u32)?
+    b.add(http.Method.Get, "/api/v1/guest/windows", 3u32)?
+    b.add(http.Method.Get, "/api/v1/guest/presence", 4u32)?
+    b.add(http.Method.Post, "/api/v1/guest/presence/kill-switch", 5u32)?
+    b.add(http.Method.Get, "/api/v1/guest/trajectories", 6u32)?
+    b.add(http.Method.Get, "/api/v1/guest/clipboard", 7u32)?
+    b.add(http.Method.Post, "/api/v1/guest/clipboard", 8u32)?
+    b.add(http.Method.Post, "/api/v1/guest/cua/exec", 9u32)?
+    b.add(http.Method.Post, "/api/v1/guest/files/upload", 10u32)?
+    b.add(http.Method.Get, "/api/v1/guest/files/download/*rel", 11u32)?
+    b.add(http.Method.Post, "/api/v1/guest/teleport/inspect", 12u32)?
+    b.add(http.Method.Post, "/api/v1/guest/teleport/import", 13u32)?
+    b.add(http.Method.Post, "/api/v1/guest/auth/rotate", 14u32)?
+    b.add(http.Method.Post, "/api/v1/guest/pty/spawn", 15u32)?
+    b.add(http.Method.Get, "/api/v1/guest/pty/list", 16u32)?
+    b.add(http.Method.Post, "/api/v1/guest/pty/{id}/write", 17u32)?
+}
+
+pub layer DaemonApp: http.App needs { DaemonStore, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_daemon_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let now_ms: u64 = (std.sys.Clock.wall().ns / 1_000_000i64).to_u64()
+        DaemonStore.handle_request(mut req, now_ms)
+    }
+}

@@ -1,0 +1,37 @@
+/// Headless `tui.TestApp` tests for `fabushi_tui`.
+namespace fabushi_tui
+
+test "tui renders Chats, switches Simple->Pro, cycles AI presets, and renders 3D Worlds" {
+    let state: TuiState = TuiState.new()
+    let app: tui.TestApp<TuiMsg> = tui.TestApp.new<TuiMsg>(100u16, 32u16)
+
+    let _ = app.draw { mut v => draw_tui(state, mut v) }
+    assert app.contains("Fabushi TUI")
+    assert app.contains("简洁模式")
+    assert !app.contains("3 任务")
+
+    // Switch to Pro mode -> reveals Tasks tab.
+    let _ = update_tui(mut state, .ToggleSimplePro)
+    let _ = app.draw { mut v => draw_tui(state, mut v) }
+    assert app.contains("专业模式")
+    assert app.contains("3 任务")
+
+    // Switch to AI Workbench and cycle mode & provider.
+    let _ = update_tui(mut state, .SelectTab(.AiWorkbench))
+    let _ = update_tui(mut state, .CycleAgentMode)
+    let _ = update_tui(mut state, .NextPreset)
+    let _ = app.draw { mut v => draw_tui(state, mut v) }
+    assert app.contains("Plan")
+    assert app.contains("/51)")
+
+    // Switch to Worlds & MiniApps.
+    let _ = update_tui(mut state, .SelectTab(.WorldsAndApps))
+    let _ = app.draw { mut v => draw_tui(state, mut v) }
+    assert app.contains("Flagship 3D Worlds loaded: 14")
+    assert app.contains("Global Dharma Sutras: 8")
+
+    // Quick send adds message.
+    let before: u64 = state.messages.len()
+    let _ = update_tui(mut state, .SendQuickHello)
+    assert state.messages.len() == before + 1u64
+}

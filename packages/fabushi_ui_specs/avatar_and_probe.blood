@@ -1,0 +1,535 @@
+/// Deterministic avatar evaluator (`Prism`, `Plush`, `Shanhaijing`, `CrewPile`, `Monogram`),
+/// Point-and-Chat capture rect fencing, and headless UI/Theme probe reports shared by
+/// `fabushi ui-probe`, `fabushi avatar-eval`, `fabushi theme-eval`, and desktop/TUI shells.
+namespace fabushi_ui_specs
+
+// --- AvatarStyle & Deterministic Evaluator ---
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum AvatarStyle {
+    Prism,
+    Plush,
+    Shanhaijing,
+    CrewPile,
+    Monogram,
+}
+
+pub fn AvatarStyle.as_str(style: AvatarStyle) -> str {
+    match style {
+        .Prism => "prism",
+        .Plush => "plush",
+        .Shanhaijing => "shanhaijing",
+        .CrewPile => "crew_pile",
+        .Monogram => "monogram",
+    }
+}
+
+pub fn AvatarStyle.tag(style: AvatarStyle) -> u64 {
+    match style {
+        .Prism => 1u64,
+        .Plush => 2u64,
+        .Shanhaijing => 3u64,
+        .CrewPile => 4u64,
+        .Monogram => 5u64,
+    }
+}
+
+pub fn AvatarStyle.from_str(raw: str) -> AvatarStyle {
+    let key = fabushi_core.ascii_lower(raw.trim()).replace("-", "_")
+    if key == "plush" { return .Plush }
+    if key == "shanhaijing" || key == "shanhai" { return .Shanhaijing }
+    if key == "crew_pile" || key == "crewpile" || key == "crew" { return .CrewPile }
+    if key == "monogram" || key == "initials" { return .Monogram }
+    .Prism
+}
+
+pub fn all_avatar_styles() -> Vec<AvatarStyle> {
+    [.Prism, .Plush, .Shanhaijing, .CrewPile, .Monogram]
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AvatarEvalResult {
+    pub seed: u64,
+    pub name: str,
+    pub style: AvatarStyle,
+    pub style_id: str,
+    pub initials: str,
+    pub color_preset_id: str,
+    pub primary_color: RgbaColor,
+    pub secondary_color: RgbaColor,
+    pub foreground_color: RgbaColor,
+    pub primary_hex: str,
+    pub secondary_hex: str,
+    pub foreground_hex: str,
+    pub contrast_ratio: f64,
+    pub pattern_variant: u32,
+    pub motif_id: str,
+    pub plush_preset: Option<str>,
+    pub gradient_angle_deg: u32,
+}
+
+@overflow(wrap)
+priv fn mix_avatar_hash(seed: u64, name: str, style_tag: u64) -> u64 {
+    let h: u64 = seed ^ 0x9E37_79B9_7F4A_7C15u64 ^ (style_tag * 0xBF58_476D_1CE4_E5B9u64)
+    let n = name.len()
+    for i in 0u64..n {
+        h = (h ^ name.byte(i).to_u64()) * 0x0000_0100_0000_01B3u64
+    }
+    h = (h ^ (h >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    h = (h ^ (h >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    h ^ (h >> 31u64)
+}
+
+priv fn first_grapheme_str(s: str) -> str {
+    if s.is_empty() { return "" }
+    let end = std.text.next_grapheme(s, 0u64)
+    match std.text.get_view(s, 0u64, end) {
+        .Some(v) => v.to_owned(),
+        .None => "",
+    }
+}
+
+priv fn second_grapheme_str(s: str) -> str {
+    if s.is_empty() { return "" }
+    let first_end = std.text.next_grapheme(s, 0u64)
+    if first_end >= s.len() { return "" }
+    let second_end = std.text.next_grapheme(s, first_end)
+    match std.text.get_view(s, first_end, second_end) {
+        .Some(v) => v.to_owned(),
+        .None => "",
+    }
+}
+
+/// Extracts UTF-8 & grapheme-safe avatar initials (1 wide CJK/emoji grapheme or up to 2 Latin graphemes).
+pub fn extract_avatar_initials(name: str) -> str {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return "?" }
+    let parts = std.text.split_whitespace(trimmed)
+    if parts.is_empty() { return "?" }
+    let first = first_grapheme_str(parts[0u64])
+    if first.is_empty() { return "?" }
+    if std.text.grapheme_width(first) >= 2u64 {
+        return first
+    }
+    if parts.len() >= 2u64 {
+        let second = first_grapheme_str(parts[1u64])
+        if !second.is_empty() && std.text.grapheme_width(second) == 1u64 {
+            let combined = "$first$second"
+            return std.text.upper(combined)
+        }
+    }
+    let second_same = second_grapheme_str(parts[0u64])
+    if !second_same.is_empty() && std.text.grapheme_width(second_same) == 1u64 {
+        let combined = "$first$second_same"
+        return std.text.upper(combined)
+    }
+    std.text.upper(first)
+}
+
+priv fn plush_presets() -> Vec<str> {
+    [
+        "plush_fox",
+        "plush_panda",
+        "plush_otter",
+        "plush_owl",
+        "plush_crane",
+        "plush_deer",
+        "plush_cat",
+        "plush_turtle",
+        "plush_rabbit",
+        "plush_whale",
+        "plush_koi",
+    ]
+}
+
+priv fn shanhaijing_presets() -> Vec<str> {
+    [
+        "shanhai_baize",
+        "shanhai_fenghuang",
+        "shanhai_qilin",
+        "shanhai_jiuwei",
+        "shanhai_qinglong",
+        "shanhai_baihu",
+        "shanhai_zhuque",
+        "shanhai_xuanwu",
+        "shanhai_kunpeng",
+        "shanhai_luoshu",
+        "shanhai_bifang",
+    ]
+}
+
+/// Deterministically evaluates avatar color palette, initials, contrast, and style/plush motif.
+pub fn evaluate_avatar(seed: u64, name: str, style: AvatarStyle) -> AvatarEvalResult {
+    let mixed = mix_avatar_hash(seed, name, style.tag())
+    let presets = all_chat_color_presets()
+    let color_idx = mixed % presets.len()
+    let color_preset = presets[color_idx].clone()
+
+    let primary_color = oklab_to_rgba(
+        0.54,
+        color_preset.oklab.a * 0.95,
+        color_preset.oklab.b * 0.95,
+    )
+    let secondary_color = oklab_to_rgba(
+        0.68,
+        color_preset.oklab.a * 0.72 - color_preset.oklab.b * 0.28,
+        color_preset.oklab.b * 0.72 + color_preset.oklab.a * 0.28,
+    )
+    let foreground_color = best_ink_for_bg(primary_color)
+    let cr = contrast_ratio(foreground_color, primary_color)
+
+    let pattern_variant = ((mixed >> 16u64) % 8u64).to_u32()
+    let gradient_angle_deg = ((((mixed >> 24u64) % 12u64) * 30u64) + 15u64).to_u32()
+
+    let plush_list = plush_presets()
+    let shanhai_list = shanhaijing_presets()
+    let motif_idx = (mixed >> 8u64) % plush_list.len()
+
+    let motif_id: str = match style {
+        .Prism => "prism_facet_${(mixed >> 8u64) % 6u64}",
+        .Plush => plush_list[motif_idx].clone(),
+        .Shanhaijing => shanhai_list[(mixed >> 8u64) % shanhai_list.len()].clone(),
+        .CrewPile => "crew_pile_${2u64 + ((mixed >> 8u64) % 4u64)}",
+        .Monogram => "monogram_ring_${(mixed >> 8u64) % 4u64}",
+    }
+
+    let plush_preset: Option<str> = match style {
+        .Plush => .Some(plush_list[motif_idx].clone()),
+        _ => .None,
+    }
+
+    AvatarEvalResult {
+        seed,
+        name: name.clone(),
+        style,
+        style_id: style.as_str(),
+        initials: extract_avatar_initials(name),
+        color_preset_id: color_preset.id,
+        primary_color,
+        secondary_color,
+        foreground_color,
+        primary_hex: primary_color.to_hex_str(),
+        secondary_hex: secondary_color.to_hex_str(),
+        foreground_hex: foreground_color.to_hex_str(),
+        contrast_ratio: cr,
+        pattern_variant,
+        motif_id,
+        plush_preset,
+        gradient_angle_deg,
+    }
+}
+
+pub fn AvatarEvalResult.to_json(res: AvatarEvalResult) -> str {
+    std.json.encode(res)
+}
+
+// --- Point-and-Chat Capture Rect & Context Fencing ---
+
+pub const POINT_AND_CHAT_MIN_SELECTION_PX: f32 = 24.0
+pub const POINT_AND_CHAT_MAX_ATTACHMENT_BYTES: u64 = 10_485_760u64
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct CaptureRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+pub fn CaptureRect.zero() -> CaptureRect {
+    CaptureRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+}
+
+pub fn CaptureRect.is_valid(r: CaptureRect) -> bool {
+    std.f32.is_finite(r.x)
+        && std.f32.is_finite(r.y)
+        && std.f32.is_finite(r.width)
+        && std.f32.is_finite(r.height)
+        && r.width > 0.0
+        && r.height > 0.0
+}
+
+pub fn CaptureRect.area(r: CaptureRect) -> f32 {
+    if !r.is_valid() { return 0.0 }
+    r.width * r.height
+}
+
+/// Normalizes inverted drag coordinates and clamps `rect` strictly inside `[0, viewport_w] x [0, viewport_h]`.
+/// Never traps on NaN, Inf, or negative dimensions.
+pub fn clamp_capture_rect(rect: CaptureRect, viewport_w: f32, viewport_h: f32) -> CaptureRect {
+    if !std.f32.is_finite(viewport_w) || !std.f32.is_finite(viewport_h) {
+        return CaptureRect.zero()
+    }
+    if viewport_w <= 0.0 || viewport_h <= 0.0 {
+        return CaptureRect.zero()
+    }
+    if !std.f32.is_finite(rect.x)
+        || !std.f32.is_finite(rect.y)
+        || !std.f32.is_finite(rect.width)
+        || !std.f32.is_finite(rect.height)
+    {
+        return CaptureRect.zero()
+    }
+
+    let raw_x0 = if rect.width >= 0.0 { rect.x } else { rect.x + rect.width }
+    let raw_x1 = if rect.width >= 0.0 { rect.x + rect.width } else { rect.x }
+    let raw_y0 = if rect.height >= 0.0 { rect.y } else { rect.y + rect.height }
+    let raw_y1 = if rect.height >= 0.0 { rect.y + rect.height } else { rect.y }
+
+    let x0 = std.f32.clamp(raw_x0, 0.0, viewport_w)
+    let x1 = std.f32.clamp(raw_x1, 0.0, viewport_w)
+    let y0 = std.f32.clamp(raw_y0, 0.0, viewport_h)
+    let y1 = std.f32.clamp(raw_y1, 0.0, viewport_h)
+
+    CaptureRect {
+        x: x0,
+        y: y0,
+        width: std.f32.max(0.0, x1 - x0),
+        height: std.f32.max(0.0, y1 - y0),
+    }
+}
+
+/// Fail-closed context fence binding a Point-and-Chat capture to a single window and generation.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ContextFence {
+    pub fence_id: u64,
+    pub window_id: str,
+    pub origin_label: str,
+    pub captured_rect: CaptureRect,
+    pub redaction_applied: bool = true,
+    pub allow_cross_window_leak: bool = false,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum PointAndChatState {
+    Idle,
+    SelectingRegion,
+    RegionLocked,
+    ComposingPrompt,
+    Submitted,
+    Dismissed,
+}
+
+pub fn PointAndChatState.as_str(s: PointAndChatState) -> str {
+    match s {
+        .Idle => "idle",
+        .SelectingRegion => "selecting_region",
+        .RegionLocked => "region_locked",
+        .ComposingPrompt => "composing_prompt",
+        .Submitted => "submitted",
+        .Dismissed => "dismissed",
+    }
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PointAndChatSpec {
+    pub state: PointAndChatState,
+    pub capture_rect: CaptureRect,
+    pub fence: ContextFence,
+    pub min_selection_px: f32 = POINT_AND_CHAT_MIN_SELECTION_PX,
+    pub max_attachment_bytes: u64 = POINT_AND_CHAT_MAX_ATTACHMENT_BYTES,
+    pub composer_anchor_x: f32,
+    pub composer_anchor_y: f32,
+}
+
+/// Builds a fenced `PointAndChatSpec` with viewport-clamped capture rect and safe composer anchor.
+pub fn build_point_and_chat_spec(
+    raw_rect: CaptureRect,
+    viewport_w: f32,
+    viewport_h: f32,
+    fence_id: u64,
+    window_id: str,
+    origin_label: str,
+) -> PointAndChatSpec {
+    let clamped = clamp_capture_rect(raw_rect, viewport_w, viewport_h)
+    let ready = clamped.width >= POINT_AND_CHAT_MIN_SELECTION_PX
+        && clamped.height >= POINT_AND_CHAT_MIN_SELECTION_PX
+    let safe_w = if std.f32.is_finite(viewport_w) && viewport_w > 0.0 { viewport_w } else { 0.0 }
+    let safe_h = if std.f32.is_finite(viewport_h) && viewport_h > 0.0 { viewport_h } else { 0.0 }
+    let anchor_x = std.f32.clamp(clamped.x, 0.0, std.f32.max(0.0, safe_w - 320.0))
+    let below_y = clamped.y + clamped.height + 12.0
+    let anchor_y = if below_y + 80.0 <= safe_h {
+        below_y
+    } else {
+        std.f32.max(0.0, clamped.y - 92.0)
+    }
+
+    PointAndChatSpec {
+        state: if ready { .RegionLocked } else { .Idle },
+        capture_rect: clamped,
+        fence: ContextFence {
+            fence_id,
+            window_id: window_id.clone(),
+            origin_label: origin_label.clone(),
+            captured_rect: clamped,
+            redaction_applied: true,
+            allow_cross_window_leak: false,
+        },
+        min_selection_px: POINT_AND_CHAT_MIN_SELECTION_PX,
+        max_attachment_bytes: POINT_AND_CHAT_MAX_ATTACHMENT_BYTES,
+        composer_anchor_x: anchor_x,
+        composer_anchor_y: anchor_y,
+    }
+}
+
+// --- Theme Evaluation Report (for `fabushi theme-eval`) ---
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ThemeEvalReport {
+    pub theme_id: str,
+    pub theme_name: str,
+    pub mode: TdesktopThemeMode,
+    pub is_dark: bool,
+    pub is_high_contrast: bool,
+    pub palette: ThemeHexPalette,
+    pub text_bg_contrast: f64,
+    pub text_surface_contrast: f64,
+    pub text_bubble_in_contrast: f64,
+    pub text_bubble_out_contrast: f64,
+    pub passes_wcag_aa: bool,
+    pub passes_wcag_aaa: bool,
+    pub chat_color_pass_count: u64,
+    pub chat_color_total: u64,
+}
+
+/// Evaluates a theme preset for hex tokens, WCAG contrast ratios, and OKLab chat color compliance.
+pub fn evaluate_theme(theme_name_or_id: str) -> ThemeEvalReport {
+    let preset = resolve_theme_preset(theme_name_or_id)
+    let t = preset.tokens
+    let c_bg = contrast_ratio(t.text, t.bg)
+    let c_surface = contrast_ratio(t.text, t.surface)
+    let c_in = contrast_ratio(t.text, t.bubble_in)
+    let c_out = contrast_ratio(t.text, t.bubble_out)
+
+    let chat_colors = all_chat_color_presets()
+    let pass_count: u64 = 0u64
+    for i in 0u64..chat_colors.len() {
+        if chat_color_meets_contrast(chat_colors[i].clone(), preset.is_dark, t.surface) {
+            pass_count += 1u64
+        }
+    }
+
+    ThemeEvalReport {
+        theme_id: preset.id,
+        theme_name: preset.name,
+        mode: preset.mode,
+        is_dark: preset.is_dark,
+        is_high_contrast: preset.is_high_contrast,
+        palette: t.to_hex_palette(),
+        text_bg_contrast: c_bg,
+        text_surface_contrast: c_surface,
+        text_bubble_in_contrast: c_in,
+        text_bubble_out_contrast: c_out,
+        passes_wcag_aa: c_bg >= 4.5 && c_surface >= 4.5 && c_in >= 4.5 && c_out >= 4.5,
+        passes_wcag_aaa: c_bg >= 7.0 && c_surface >= 7.0,
+        chat_color_pass_count: pass_count,
+        chat_color_total: chat_colors.len(),
+    }
+}
+
+pub fn ThemeEvalReport.to_json(report: ThemeEvalReport) -> str {
+    std.json.encode(report)
+}
+
+// --- Headless UI Probe Report (for `fabushi ui-probe`) ---
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct UiProbeReport {
+    pub brand: str,
+    pub version: str,
+    pub ux_mode: UxComplexityMode,
+    pub layout: ResponsiveLayoutPlan,
+    pub layout_with_inspector: ResponsiveLayoutPlan,
+    pub theme_id: str,
+    pub theme_name: str,
+    pub theme_mode: TdesktopThemeMode,
+    pub is_dark: bool,
+    pub text_bg_contrast: f64,
+    pub text_surface_contrast: f64,
+    pub passes_wcag_aa: bool,
+    pub primary_tab_count: u64,
+    pub starter_card_count: u64,
+    pub composer: SimpleComposerSpec,
+    pub sample_avatar: AvatarEvalResult,
+    pub default_backdrop: ChatBackdropScene,
+    pub point_and_chat_ready: bool,
+    pub warnings: Vec<str>,
+}
+
+/// Runs a pure headless UI layout, theme contrast, UX ergonomics, avatar, and Point-and-Chat probe.
+pub fn run_headless_ui_probe(
+    width: f32,
+    height: f32,
+    theme: str,
+    simple_mode: bool,
+) -> UiProbeReport {
+    let ux_mode: UxComplexityMode = if simple_mode { .Simple } else { .Pro }
+    let layout = compute_layout_plan(width, height, false, simple_mode)
+    let layout_with_inspector = compute_layout_plan(width, height, true, simple_mode)
+    let theme_eval = evaluate_theme(theme)
+    let tabs = simple_primary_tabs()
+    let cards = default_starter_cards()
+    let composer = composer_spec_for_mode(ux_mode)
+    let avatar_style: AvatarStyle = if simple_mode { .Plush } else { .Prism }
+    let sample_avatar = evaluate_avatar(42u64, fabushi_core.BRAND_NAME, avatar_style)
+    let default_backdrop: ChatBackdropScene = if theme_eval.is_dark { .Fireflies } else { .Coast }
+
+    let probe_rect = CaptureRect {
+        x: 24.0,
+        y: 64.0,
+        width: 240.0,
+        height: 160.0,
+    }
+    let pac = build_point_and_chat_spec(
+        probe_rect,
+        layout.window_width,
+        layout.window_height,
+        1u64,
+        "headless-probe",
+        "probe",
+    )
+
+    let warnings: Vec<str> = []
+    if layout.window_width < 320.0 {
+        warnings.push("viewport width below 320px minimum recommended shell width")
+    }
+    if layout.window_height < 240.0 {
+        warnings.push("viewport height below 240px minimum recommended shell height")
+    }
+    if !theme_eval.passes_wcag_aa {
+        warnings.push("theme failed WCAG AA contrast check")
+    }
+    if simple_mode && composer.button_target_px < MIN_KID_FRIENDLY_TARGET_PX {
+        warnings.push("simple mode composer target below kid-friendly 48px floor")
+    }
+
+    UiProbeReport {
+        brand: fabushi_core.BRAND_NAME,
+        version: fabushi_core.APP_VERSION,
+        ux_mode,
+        layout,
+        layout_with_inspector,
+        theme_id: theme_eval.theme_id,
+        theme_name: theme_eval.theme_name,
+        theme_mode: theme_eval.mode,
+        is_dark: theme_eval.is_dark,
+        text_bg_contrast: theme_eval.text_bg_contrast,
+        text_surface_contrast: theme_eval.text_surface_contrast,
+        passes_wcag_aa: theme_eval.passes_wcag_aa,
+        primary_tab_count: tabs.len(),
+        starter_card_count: cards.len(),
+        composer,
+        sample_avatar,
+        default_backdrop,
+        point_and_chat_ready: pac.state == .RegionLocked,
+        warnings,
+    }
+}
+
+pub fn UiProbeReport.to_json(report: UiProbeReport) -> str {
+    std.json.encode(report)
+}
+
+pub fn UiProbeReport.to_pretty_json(report: UiProbeReport) -> str {
+    std.json.encode_pretty(report)
+}

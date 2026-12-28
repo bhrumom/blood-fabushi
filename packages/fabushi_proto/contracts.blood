@@ -1,0 +1,462 @@
+/// HTTP/API wire contract DTOs covering Auth, Vault, E2EE, 14-category Privacy,
+/// Chats, Media, Calls, Search, Wallet, Billing, MiniApps, Federation, Community,
+/// Moments, `.fworld` Scenes, Proactive Butler, and Moderation.
+namespace fabushi_proto
+
+// --- Auth, Profile, Privacy, Vault & E2EE DTOs ---
+
+/// Server health, canonical brand, and capability advertisement.
+@derive(std.Eq, std.Show, std.Json)
+pub struct StatusResponse {
+    pub brand: str,
+    pub version: str,
+    pub ok: bool,
+    pub server_time_ms: i64,
+    pub public_base_url: str,
+    pub api_prefix: str,
+    pub federation_enabled: bool = false,
+    pub atproto_enabled: bool = false,
+}
+
+/// Granular visibility scope applied to each of the 14 user privacy categories.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum PrivacyRule {
+    Everybody,
+    Contacts,
+    Nobody,
+}
+
+/// Public and self profile payload returned by auth and user lookup endpoints.
+@derive(std.Eq, std.Show, std.Json)
+pub struct UserProfileDto {
+    pub id: u64,
+    pub username: Option<str> = .None,
+    pub display_name: str,
+    pub first_name: str,
+    pub last_name: Option<str> = .None,
+    pub bio: Option<str> = .None,
+    pub phone: Option<str> = .None,
+    pub email: Option<str> = .None,
+    pub avatar_file_id: Option<str> = .None,
+    pub is_bot: bool = false,
+    pub is_verified: bool = false,
+    pub is_premium: bool = false,
+    pub status: fabushi_core.UserStatus = .Offline { was_online_ms: 0i64 },
+    pub privacy_flags: fabushi_core.PrivacyFlags = fabushi_core.PrivacyFlags { bits: 0u32 },
+    pub did: Option<str> = .None,
+    pub handle: Option<str> = .None,
+}
+
+/// Session token bundle issued upon successful authentication or token refresh.
+@derive(std.Eq, std.Show, std.Json)
+pub struct AuthResponse {
+    pub session_id: str,
+    pub access_token: str,
+    pub refresh_token: Option<str> = .None,
+    pub expires_at_ms: i64,
+    pub account_generation: u64 = 1u64,
+    pub user: UserProfileDto,
+}
+
+/// Active device session metadata listed in account security settings.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SessionDto {
+    pub session_id: str,
+    pub device_name: str,
+    pub platform: str,
+    pub app_version: str,
+    pub ip_masked: str,
+    pub geo_region: Option<str> = .None,
+    pub created_at_ms: i64,
+    pub last_active_ms: i64,
+    pub is_current: bool = false,
+}
+
+/// All 14 granular user privacy categories with explicit override lists.
+@derive(std.Eq, std.Show, std.Json)
+pub struct UserPrivacySettingsDto {
+    pub phone_number: PrivacyRule = .Contacts,
+    pub last_seen: PrivacyRule = .Everybody,
+    pub profile_photo: PrivacyRule = .Everybody,
+    pub bio: PrivacyRule = .Everybody,
+    pub forwarded_messages: PrivacyRule = .Everybody,
+    pub calls: PrivacyRule = .Contacts,
+    pub call_p2p: PrivacyRule = .Contacts,
+    pub group_invites: PrivacyRule = .Contacts,
+    pub voice_messages: PrivacyRule = .Everybody,
+    pub messages_from_strangers: PrivacyRule = .Everybody,
+    pub birthday: PrivacyRule = .Contacts,
+    pub stories: PrivacyRule = .Contacts,
+    pub moments: PrivacyRule = .Contacts,
+    pub agent_mentions: PrivacyRule = .Contacts,
+    pub always_allow_ids: Vec<u64> = [],
+    pub never_allow_ids: Vec<u64> = [],
+}
+
+/// Address-book contact relationship DTO.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ContactDto {
+    pub user_id: u64,
+    pub first_name: str,
+    pub last_name: Option<str> = .None,
+    pub phone: Option<str> = .None,
+    pub username: Option<str> = .None,
+    pub mutual: bool = false,
+    pub blocked: bool = false,
+    pub added_at_ms: i64 = 0i64,
+}
+
+/// Client-encrypted master key envelope stored in the user's cloud vault.
+@derive(std.Eq, std.Show, std.Json)
+pub struct UserVaultKeyEnvelopeDto {
+    pub key_id: str,
+    pub algorithm: str,
+    pub kdf: str,
+    pub salt_b64: str,
+    pub wrapped_key_b64: str,
+    pub nonce_b64: str,
+    pub version: u32 = 1u32,
+    pub created_at_ms: i64,
+}
+
+/// Opaque AEAD-encrypted secret item persisted in the user vault.
+@derive(std.Eq, std.Show, std.Json)
+pub struct UserVaultItemDto {
+    pub item_id: str,
+    pub namespace_key: str,
+    pub label: str,
+    pub ciphertext_b64: str,
+    pub nonce_b64: str,
+    pub key_id: str,
+    pub version: u64 = 1u64,
+    pub updated_at_ms: i64,
+}
+
+/// X3DH / Double-Ratchet public pre-key bundle published per device.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DevicePreKeyBundle {
+    pub user_id: u64,
+    pub device_id: str,
+    pub identity_key_b64: str,
+    pub signed_pre_key_id: u32,
+    pub signed_pre_key_b64: str,
+    pub signed_pre_key_sig_b64: str,
+    pub one_time_pre_key_id: Option<u32> = .None,
+    pub one_time_pre_key_b64: Option<str> = .None,
+    pub uploaded_at_ms: i64,
+}
+
+/// End-to-end encrypted transport envelope for device-to-device messaging.
+@derive(std.Eq, std.Show, std.Json)
+pub struct EncryptedEnvelope {
+    pub version: u32 = 1u32,
+    pub algorithm: str,
+    pub sender_user_id: u64,
+    pub sender_device_id: str,
+    pub recipient_device_id: str,
+    pub ephemeral_key_b64: Option<str> = .None,
+    pub nonce_b64: str,
+    pub ciphertext_b64: str,
+    pub aad_b64: Option<str> = .None,
+    pub ratchet_index: u32 = 0u32,
+}
+
+// --- Chat, Media, Calls, Search & Wallet DTOs ---
+
+/// Detailed metadata for a DM, group, supergroup, channel, or forum chat.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ChatDetailDto {
+    pub id: i64,
+    pub title: str,
+    pub username: Option<str> = .None,
+    pub description: Option<str> = .None,
+    pub avatar_file_id: Option<str> = .None,
+    pub flags: fabushi_core.ChatFlags = fabushi_core.ChatFlags { bits: 0u32 },
+    pub member_count: u32 = 0u32,
+    pub unread_count: u32 = 0u32,
+    pub last_pts: u64 = 0u64,
+    pub last_msg_id: Option<i64> = .None,
+    pub pinned_msg_ids: Vec<i64> = [],
+    pub slowmode_seconds: u32 = 0u32,
+    pub ttl_seconds: Option<u32> = .None,
+    pub invite_link: Option<str> = .None,
+}
+
+/// Chat member entry carrying 20-bit admin rights and 18-bit restriction rights.
+@derive(std.Eq, std.Show, std.Json)
+pub struct MemberDto {
+    pub chat_id: i64,
+    pub user_id: u64,
+    pub role: str,
+    pub custom_title: Option<str> = .None,
+    pub admin_rights: fabushi_core.AdminRights = fabushi_core.AdminRights { bits: 0u32 },
+    pub banned_rights: fabushi_core.BannedRights = fabushi_core.BannedRights { bits: 0u32, until_date_ms: 0i64 },
+    pub joined_at_ms: i64 = 0i64,
+}
+
+/// Self-hosted chat invite link metadata under the canonical instance origin.
+@derive(std.Eq, std.Show, std.Json)
+pub struct InviteLinkDto {
+    pub code: str,
+    pub url: str,
+    pub chat_id: i64,
+    pub creator_id: u64,
+    pub title: Option<str> = .None,
+    pub creates_join_request: bool = false,
+    pub is_primary: bool = false,
+    pub is_revoked: bool = false,
+    pub usage_limit: Option<u32> = .None,
+    pub usage_count: u32 = 0u32,
+    pub expire_date_ms: Option<i64> = .None,
+}
+
+/// Forum topic metadata inside a forum-enabled supergroup.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ForumTopicDto {
+    pub chat_id: i64,
+    pub topic_id: i64,
+    pub title: str,
+    pub icon_color: u32 = 0u32,
+    pub icon_emoji_id: Option<u64> = .None,
+    pub is_general: bool = false,
+    pub is_closed: bool = false,
+    pub is_pinned: bool = false,
+    pub unread_count: u32 = 0u32,
+    pub top_msg_id: i64 = 0i64,
+}
+
+/// Shareable chat folder / filter definition.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ChatFolderDto {
+    pub folder_id: u32,
+    pub title: str,
+    pub icon: Option<str> = .None,
+    pub included_chat_ids: Vec<i64> = [],
+    pub excluded_chat_ids: Vec<i64> = [],
+    pub pinned_chat_ids: Vec<i64> = [],
+    pub include_contacts: bool = false,
+    pub include_groups: bool = false,
+    pub include_channels: bool = false,
+    pub include_bots: bool = false,
+    pub exclude_muted: bool = false,
+    pub exclude_read: bool = false,
+    pub share_slug: Option<str> = .None,
+}
+
+/// Synchronized unsent message draft per chat and optional topic.
+@derive(std.Eq, std.Show, std.Json)
+pub struct DraftDto {
+    pub chat_id: i64,
+    pub topic_id: Option<i64> = .None,
+    pub text: str,
+    pub entities: Vec<MessageEntity> = [],
+    pub reply_to_msg_id: Option<i64> = .None,
+    pub updated_at_ms: i64,
+}
+
+/// Ephemeral story media card.
+@derive(std.Eq, std.Show, std.Json)
+pub struct StoryDto {
+    pub story_id: u64,
+    pub author_id: u64,
+    pub media_file_id: str,
+    pub media_kind: str,
+    pub caption: str = "",
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub views_count: u32 = 0u32,
+    pub privacy: PrivacyRule = .Contacts,
+    pub pinned: bool = false,
+}
+
+/// Sticker or custom-emoji pack descriptor.
+@derive(std.Eq, std.Show, std.Json)
+pub struct StickerSetDto {
+    pub set_id: u64,
+    pub short_name: str,
+    pub title: str,
+    pub sticker_file_ids: Vec<str> = [],
+    pub is_animated: bool = false,
+    pub is_video: bool = false,
+    pub is_custom_emoji: bool = false,
+    pub installed: bool = false,
+}
+
+/// Searchable animated GIF result entry.
+@derive(std.Eq, std.Show, std.Json)
+pub struct GifResultDto {
+    pub id: str,
+    pub file_id: str,
+    pub preview_url: str,
+    pub width: u32,
+    pub height: u32,
+    pub duration_seconds: u32 = 0u32,
+    pub title: Option<str> = .None,
+}
+
+/// Voice/video call log entry.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CallRecordDto {
+    pub call_id: str,
+    pub chat_id: i64,
+    pub caller_id: u64,
+    pub participant_ids: Vec<u64> = [],
+    pub is_video: bool = false,
+    pub is_group_call: bool = false,
+    pub status: str,
+    pub started_at_ms: i64,
+    pub ended_at_ms: Option<i64> = .None,
+    pub duration_seconds: u32 = 0u32,
+}
+
+/// Ranked message search hit.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SearchHitDto {
+    pub chat_id: i64,
+    pub msg_id: i64,
+    pub sender_id: u64,
+    pub snippet: str,
+    pub score: f64 = 0.0,
+    pub date_ms: i64,
+    pub topic_id: Option<i64> = .None,
+}
+
+/// User credit / payment wallet balance summary.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WalletBalanceDto {
+    pub user_id: u64,
+    pub currency: str,
+    pub available_minor: i64 = 0i64,
+    pub pending_minor: i64 = 0i64,
+    pub lifetime_earned_minor: i64 = 0i64,
+    pub updated_at_ms: i64,
+}
+
+// --- Billing, MiniApp, Federation, Community, Moments, Scenes, Proactive & Moderation DTOs ---
+
+/// Subscription and credit allowance summary for an account.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BillingSummaryDto {
+    pub user_id: u64,
+    pub plan_tier: str,
+    pub status: str,
+    pub credits_balance_micro: i64 = 0i64,
+    pub monthly_quota_micro: i64 = 0i64,
+    pub period_start_ms: i64,
+    pub period_end_ms: i64,
+    pub auto_renew: bool = true,
+}
+
+/// Sliding-window rate and usage quotas for an account tier.
+@derive(std.Eq, std.Show, std.Json)
+pub struct UsageLimitsDto {
+    pub plan_tier: str,
+    pub window_5h_used: u64 = 0u64,
+    pub window_5h_limit: u64 = 0u64,
+    pub window_weekly_used: u64 = 0u64,
+    pub window_weekly_limit: u64 = 0u64,
+    pub max_upload_bytes: u64 = 0u64,
+    pub max_concurrent_agents: u32 = 1u32,
+    pub resets_at_ms: i64 = 0i64,
+}
+
+/// Registered bot profile and capabilities summary.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BotProfileDto {
+    pub bot_id: u64,
+    pub username: str,
+    pub display_name: str,
+    pub description: str,
+    pub owner_user_id: u64,
+    pub supports_inline: bool = false,
+    pub has_mini_app: bool = false,
+    pub webhook_active: bool = false,
+    pub commands: Vec<str> = [],
+}
+
+/// MiniApp / `.fapp` manifest summary served in catalogs and launchers.
+@derive(std.Eq, std.Show, std.Json)
+pub struct MiniAppManifestSummaryDto {
+    pub app_id: str,
+    pub bot_username: str,
+    pub short_name: str,
+    pub title: str,
+    pub version: str,
+    pub launch_url: str,
+    pub icon_file_id: Option<str> = .None,
+    pub webmcp_enabled: bool = false,
+    pub capabilities: Vec<str> = [],
+}
+
+/// Peer site summary in the federated directory.
+@derive(std.Eq, std.Show, std.Json)
+pub struct FederatedSiteSummaryDto {
+    pub site_id: str,
+    pub origin: str,
+    pub name: str,
+    pub protocol: str,
+    pub verified: bool = false,
+    pub status: str,
+    pub last_seen_ms: i64,
+    pub trust_score: u32 = 0u32,
+}
+
+/// Social Moments feed post card.
+@derive(std.Eq, std.Show, std.Json)
+pub struct MomentCardDto {
+    pub moment_id: str,
+    pub author_id: u64,
+    pub text: str,
+    pub media_file_ids: Vec<str> = [],
+    pub location_label: Option<str> = .None,
+    pub privacy: PrivacyRule = .Contacts,
+    pub likes_count: u32 = 0u32,
+    pub comments_count: u32 = 0u32,
+    pub liked_by_me: bool = false,
+    pub created_at_ms: i64,
+}
+
+/// `.fworld` v2 interactive 3D scene catalog card.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SceneCardDto {
+    pub scene_id: str,
+    pub slug: str,
+    pub title: str,
+    pub description: str,
+    pub author_id: u64,
+    pub fworld_version: u32 = 2u32,
+    pub thumbnail_file_id: Option<str> = .None,
+    pub asset_bundle_hash: str,
+    pub active_visitors: u32 = 0u32,
+    pub is_public: bool = true,
+    pub updated_at_ms: i64,
+}
+
+/// Scheduled commitment tracked by the Proactive Butler subsystem.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProactiveCommitmentDto {
+    pub commitment_id: str,
+    pub user_id: u64,
+    pub chat_id: Option<i64> = .None,
+    pub title: str,
+    pub detail: str,
+    pub trigger_at_ms: i64,
+    pub status: str,
+    pub priority: u8 = 1u8,
+    pub source_msg_id: Option<i64> = .None,
+}
+
+/// Trust & safety moderation report wire record.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModerationReportDto {
+    pub report_id: str,
+    pub reporter_id: u64,
+    pub target_kind: str,
+    pub target_id: str,
+    pub reason_code: str,
+    pub details: str,
+    pub status: str,
+    pub created_at_ms: i64,
+    pub resolved_by: Option<u64> = .None,
+    pub resolved_at_ms: Option<i64> = .None,
+}

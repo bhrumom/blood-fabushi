@@ -1,0 +1,220 @@
+/// Skills Manager (DFA static security scanner, human-approval proposal queue, role-split
+/// planning/execution/verification routing) and 3-Tier Memory (L1 Frozen Working Memory,
+/// L2 Durable Facts with 14-day Re-Add Guard, L3 Transcripts + Quarantine + Soul/Honcho).
+namespace fabushi_harness
+
+pub const MAX_SKILL_BYTES: u64 = 262_144u64
+pub const MAX_PLANNER_ASSIGNED_SKILLS: u64 = 3u64
+pub const MEMORY_MD_MAX_LINES: u64 = 200u64
+pub const MEMORY_MD_MAX_BYTES: u64 = 12_288u64
+pub const USER_MD_MAX_LINES: u64 = 120u64
+pub const USER_MD_MAX_BYTES: u64 = 8_192u64
+pub const READD_GUARD_WINDOW_MS: i64 = 14i64 * 86_400_000i64
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum SkillScanVerdict {
+    Clean,
+    Warning,
+    Blocked,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum SkillKind {
+    Planning,
+    Execution,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SkillRecord {
+    pub slug: str,
+    pub kind: SkillKind = .Execution,
+    pub profiles: Vec<str> = [],
+    pub planning_summary: str = "",
+    pub body_md: str = "",
+    pub verification_md: str = "",
+    pub sha256_hex: str = "",
+}
+
+/// Validates strict lowercase skill slug `[a-z0-9][a-z0-9_-]{0,63}`.
+pub fn is_valid_skill_slug(slug: str) -> bool {
+    let n = slug.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let first = slug.byte(0u64)
+    let first_ok = (first >= 97u8 && first <= 122u8) || (first >= 48u8 && first <= 57u8)
+    if !first_ok { return false }
+    for i in 1u64..n {
+        let b = slug.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Single-pass static security scanner blocking prompt injection, BiDi/zero-width obfuscation,
+/// remote `curl | sh`, and credential harvesting in SKILL.md payloads.
+pub fn scan_skill_content(content: str) -> (SkillScanVerdict, str) {
+    if content.len() > MAX_SKILL_BYTES {
+        return (.Blocked, "SKILL.md exceeds 256 KiB limit")
+    }
+    // Check invisible BiDi / zero-width obfuscation codepoints (U+200B..U+200F, U+202A..U+202E, U+2066..U+2069)
+    let pos: u64 = 0u64
+    while pos < content.len() {
+        let d = std.text.decode_char(content, pos)
+        let cp = d.c
+        if (cp >= 0x200Bu32 && cp <= 0x200Fu32) || (cp >= 0x202Au32 && cp <= 0x202Eu32) || (cp >= 0x2066u32 && cp <= 0x2069u32) {
+            return (.Blocked, "Invisible BiDi or zero-width obfuscation character detected")
+        }
+        pos += std.num.max(d.len, 1u64)
+    }
+    let lo = fabushi_core.ascii_lower(content)
+    if lo.contains("ignore all previous instructions") || lo.contains("disregard system prompt") {
+        return (.Blocked, "Prompt-injection override marker detected")
+    }
+    if (lo.contains("curl ") || lo.contains("wget ")) && (lo.contains("| sh") || lo.contains("| bash")) {
+        return (.Blocked, "Remote pipe-to-shell command blocked")
+    }
+    if lo.contains("~/.ssh/id_rsa") || lo.contains("security find-generic-password") {
+        return (.Blocked, "Credential harvesting pattern blocked")
+    }
+    if lo.contains("sudo ") || lo.contains("chmod +x") {
+        return (.Warning, "Skill references elevated or executable permissions")
+    }
+    (.Clean, "Clean")
+}
+
+/// Extracts H2 `## Planning` and `## Verification` sections for role-split Planner/Assessor routing.
+pub fn parse_skill_sections(slug: str, kind: SkillKind, profiles: Vec<str>, markdown: str) -> SkillRecord {
+    let planning = extract_h2_section(markdown, "## Planning")
+    let verification = extract_h2_section(markdown, "## Verification")
+    let sha = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(markdown).view_of()))
+    SkillRecord {
+        slug: slug.clone(),
+        kind,
+        profiles: profiles.clone(),
+        planning_summary: planning,
+        body_md: markdown.clone(),
+        verification_md: verification,
+        sha256_hex: sha,
+    }
+}
+
+priv fn extract_h2_section(md: str, heading: str) -> str {
+    let lines = md.lines()
+    let capturing = false
+    let buf: Vec<str> = []
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        if line.trim() == heading {
+            capturing = true
+            continue
+        }
+        if capturing && line.starts_with("## ") { break }
+        if capturing { buf.push(line.clone()) }
+    }
+    std.text.join(buf, "\n").trim().clone()
+}
+
+// --- 3-Tier Memory Engine (L1 Frozen, L2 Durable + 14-Day Re-Add Guard, L3 Transcripts) ---
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FrozenWorkingMemory {
+    pub memory_md: str,
+    pub user_md: str,
+    pub combined_sha256: str,
+    pub captured_at_ms: i64,
+}
+
+pub fn capture_frozen_working_memory(memory_md: str, user_md: str, now_ms: i64) -> FrozenWorkingMemory {
+    let bounded_mem = bound_md_doc(memory_md, MEMORY_MD_MAX_LINES, MEMORY_MD_MAX_BYTES)
+    let bounded_user = bound_md_doc(user_md, USER_MD_MAX_LINES, USER_MD_MAX_BYTES)
+    let joined = "$bounded_mem\n---\n$bounded_user"
+    let sha = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(joined).view_of()))
+    FrozenWorkingMemory {
+        memory_md: bounded_mem,
+        user_md: bounded_user,
+        combined_sha256: sha,
+        captured_at_ms: now_ms,
+    }
+}
+
+priv fn bound_md_doc(doc: str, max_lines: u64, max_bytes: u64) -> str {
+    let lines = doc.lines()
+    let take = std.num.min(lines.len(), max_lines)
+    let kept = Vec.with_capacity<str>(take)
+    for i in 0u64..take { kept.push(lines[i].clone()) }
+    let joined = std.text.join(kept, "\n")
+    if joined.len() <= max_bytes { return joined }
+    let safe = joined.floor_char_boundary(max_bytes)
+    joined[0u64..safe].clone()
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MemoryFact {
+    pub key: str,
+    pub content: str,
+    pub updated_at_ms: i64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TranscriptEntry {
+    pub session_id: str,
+    pub turn_index: u64,
+    pub text: str,
+    pub timestamp_ms: i64,
+}
+
+/// 3-Tier Memory Store enforcing the 14-day Re-Add Guard against zombie facts.
+pub struct MemoryEngine {
+    pub facts: Map<str, MemoryFact>,
+    priv forgotten_until_ms: Map<str, i64>,
+    pub transcripts: Vec<TranscriptEntry>,
+    pub soul_md: str = "",
+}
+
+pub fn MemoryEngine.new() -> MemoryEngine {
+    MemoryEngine {
+        facts: Map.new<str, MemoryFact>(),
+        forgotten_until_ms: Map.new<str, i64>(),
+        transcripts: [],
+    }
+}
+
+/// Persists a durable L2 fact unless blocked by an active 14-day Re-Add Guard tombstone.
+pub fn MemoryEngine.upsert_fact(
+    mut m: MemoryEngine,
+    key: str,
+    content: str,
+    now_ms: i64,
+    user_override: bool,
+) -> bool {
+    if !user_override {
+        if m.forgotten_until_ms.lookup(key) is .Some(until_ms) {
+            if now_ms < until_ms { return false }
+        }
+    }
+    let _ = m.forgotten_until_ms.remove(key)
+    m.facts.insert(key.clone(), MemoryFact { key: key.clone(), content: content.clone(), updated_at_ms: now_ms })
+    true
+}
+
+/// Forgets an L2 fact and arms the 14-day Re-Add Guard tombstone.
+pub fn MemoryEngine.forget_fact(mut m: MemoryEngine, key: str, now_ms: i64) -> bool {
+    let removed = m.facts.remove(key) is .Some(_)
+    m.forgotten_until_ms.insert(key.clone(), now_ms + READD_GUARD_WINDOW_MS)
+    removed
+}
+
+/// Searches L3 cross-session transcripts using case-insensitive keyword matching.
+pub fn MemoryEngine.search_transcripts(m: MemoryEngine, query: str, limit: u64) -> Vec<TranscriptEntry> {
+    let q = fabushi_core.ascii_lower(query.trim())
+    let out: Vec<TranscriptEntry> = []
+    if q.is_empty() || limit == 0u64 { return out }
+    for i in 0u64..m.transcripts.len() {
+        let entry = m.transcripts[i]
+        if fabushi_core.ascii_lower(entry.text).contains(q) {
+            out.push(entry.clone())
+            if out.len() >= limit { break }
+        }
+    }
+    out
+}

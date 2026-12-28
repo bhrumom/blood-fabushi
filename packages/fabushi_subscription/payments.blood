@@ -1,0 +1,182 @@
+/// Multi-rail payment webhook crypto (Stripe HMAC-SHA256 300s tolerance + replay guard,
+/// WeChat Pay v3 AES-256-GCM decrypt, Alipay signature verification), scoped `fb_sk_*` API keys,
+/// 6-audience monthly budgets, BYOK actor JWT, and MiniApp OAuth/Payments/Entitlements (`OC-F10`..`OC-F13`).
+namespace fabushi_subscription
+
+pub const STRIPE_TOLERANCE_SECS: i64 = 300i64
+pub const API_KEY_PREFIX: str = "fb_sk_"
+
+/// Verifies a Stripe `Stripe-Signature: t=<ts>,v1=<hex>` header using constant-time HMAC-SHA256
+/// with 300-second replay timestamp tolerance.
+pub fn verify_stripe_webhook(
+    secret: str,
+    sig_header: str,
+    payload: str,
+    now_secs: i64,
+) -> bool {
+    if secret.is_empty() || sig_header.is_empty() { return false }
+    let ts_opt: Option<i64> = .None
+    let v1_sigs: Vec<str> = []
+    let parts = sig_header.split(",")
+    for p in parts {
+        let trimmed = p.trim()
+        if trimmed.starts_with("t=") && trimmed.len() > 2u64 {
+            let parsed: Option<i64> = try std.num.parse_i64(trimmed[2u64..trimmed.len()].clone())
+            if parsed is .Some(ts) { ts_opt = .Some(ts) }
+        } else if trimmed.starts_with("v1=") && trimmed.len() > 3u64 {
+            v1_sigs.push(fabushi_core.ascii_lower(trimmed[3u64..trimmed.len()].clone()))
+        }
+    }
+    let ts = match ts_opt {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let skew = if now_secs >= ts { now_secs - ts } else { ts - now_secs }
+    if skew > STRIPE_TOLERANCE_SECS { return false }
+    if v1_sigs.is_empty() { return false }
+
+    let signed_payload = "$ts.$payload"
+    let mac = std.crypto.hmac_sha256(
+        std.bytes.of_str(secret).view_of(),
+        std.bytes.of_str(signed_payload).view_of(),
+    )
+    let expected_hex = std.enc.hex_32(mac)
+    let expected_bytes = std.bytes.of_str(expected_hex)
+    for i in 0u64..v1_sigs.len() {
+        let cand_bytes = std.bytes.of_str(v1_sigs[i])
+        if cand_bytes.len() == expected_bytes.len() && std.crypto.ct_eq(cand_bytes.view_of(), expected_bytes.view_of()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Signs a Stripe webhook payload (used by deterministic integration tests).
+pub fn sign_stripe_webhook(secret: str, ts_secs: i64, payload: str) -> str {
+    let signed_payload = "$ts_secs.$payload"
+    let mac = std.crypto.hmac_sha256(
+        std.bytes.of_str(secret).view_of(),
+        std.bytes.of_str(signed_payload).view_of(),
+    )
+    let hex = std.enc.hex_32(mac)
+    "t=$ts_secs,v1=$hex"
+}
+
+/// Decrypts a WeChat Pay v3 `AEAD_AES_256_GCM` callback resource envelope (`api_v3_key` must be 32 bytes, `nonce` 12 bytes).
+pub fn decrypt_wechat_v3_resource(
+    api_v3_key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    ciphertext_with_tag: [u8],
+) -> Vec<u8> fails { fabushi_core.FabushiError } {
+    if api_v3_key.len != 32u64 || nonce.len != 12u64 || ciphertext_with_tag.len < 16u64 {
+        fail fabushi_core.FabushiError.Validation { message: "Invalid WeChat Pay v3 AES-256-GCM envelope lengths" }
+    }
+    let out = std.bytes.Bytes.with_capacity(ciphertext_with_tag.len - 16u64)
+    let res = try std.crypto.aes_gcm_open(api_v3_key, nonce, aad, ciphertext_with_tag, mut out)
+    match res {
+        .Ok(_) => std.bytes.Bytes.into_vec(move out),
+        .Err(_) => fail fabushi_core.FabushiError.AuthFailed { message: "WeChat Pay v3 AES-256-GCM tag verification failed" },
+    }
+}
+
+/// Replay guard set for webhook event IDs (`billing_webhook_events`).
+pub struct WebhookReplayGuard {
+    priv seen_ids: Set<str>,
+}
+
+pub fn WebhookReplayGuard.new() -> WebhookReplayGuard {
+    WebhookReplayGuard { seen_ids: Set.new<str>() }
+}
+
+/// Returns `true` if `event_id` is fresh (and records it), `false` if already processed.
+pub fn WebhookReplayGuard.accept_once(mut g: WebhookReplayGuard, event_id: str) -> bool {
+    if event_id.is_empty() || g.seen_ids.contains(event_id) { return false }
+    let _ = g.seen_ids.insert(event_id.clone())
+    true
+}
+
+// --- Scoped API Keys (`fb_sk_*`) & 6-Audience Monthly USD Budgets ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum ApiKeyScope {
+    All,
+    Restricted,
+    ReadOnly,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ScopedApiKey {
+    pub key_id: str,
+    pub workspace_id: str,
+    pub label: str,
+    pub key_hash_hex: str,
+    pub scope: ApiKeyScope = .All,
+    pub expires_at_ms: i64 = 0i64,
+    pub revoked: bool = false,
+}
+
+pub fn ScopedApiKey.verify(k: ScopedApiKey, raw_key: str, now_ms: i64) -> bool {
+    if k.revoked { return false }
+    if !raw_key.starts_with(API_KEY_PREFIX) { return false }
+    if k.expires_at_ms > 0i64 && now_ms >= k.expires_at_ms { return false }
+    let h = fabushi_core.hash_bearer_token(raw_key)
+    let a = std.bytes.of_str(k.key_hash_hex)
+    let b = std.bytes.of_str(h)
+    a.len() == b.len() && std.crypto.ct_eq(a.view_of(), b.view_of())
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum BudgetAudience {
+    WorkspaceCombined,
+    MemberEach,
+    ApiKeyEach,
+    ModelSet,
+    PerModel,
+    BotEach,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct BudgetPolicy {
+    pub id: str,
+    pub workspace_id: str,
+    pub audience: BudgetAudience,
+    pub target_id: Option<str> = .None,
+    pub monthly_limit_micro_usd: u64,
+    pub spent_micro_usd: u64 = 0u64,
+}
+
+/// Evaluates all applicable monthly budgets — strictest policy wins (`OC-F12`).
+pub fn check_strictest_budget(policies: Vec<BudgetPolicy>, pending_micro_usd: u64) -> Option<str> {
+    for i in 0u64..policies.len() {
+        let p = policies[i]
+        if p.spent_micro_usd + pending_micro_usd > p.monthly_limit_micro_usd {
+            return .Some(p.id.clone())
+        }
+    }
+    .None
+}
+
+// --- MiniApp OAuth Scopes & Dual-Rail Entitlements ---
+
+pub fn canonical_miniapp_scopes() -> Vec<str> {
+    ["openid", "profile", "email", "phone", "write_to_pm"]
+}
+
+pub fn is_high_risk_miniapp_scope(scope: str) -> bool {
+    scope == "email" || scope == "phone" || scope == "write_to_pm"
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MiniAppEntitlement {
+    pub app_id: str,
+    pub user_id: u64,
+    pub plan_code: str,
+    pub active: bool,
+    pub expires_at_ms: i64,
+    pub signature_hex: str,
+}
+
+pub fn MiniAppEntitlement.is_valid_at(e: MiniAppEntitlement, now_ms: i64) -> bool {
+    e.active && (e.expires_at_ms == 0i64 || now_ms < e.expires_at_ms)
+}

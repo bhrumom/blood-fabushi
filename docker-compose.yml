@@ -1,0 +1,77 @@
+# Blood-Fabushi v4.0.0-beta.1 Production Compose Stack
+# Services:
+#   - fabushi-server         : Pure-Blood HTTP/1.1 + SSE + RFC 6455 WS + bsqlite WAL server
+#   - fabushi-miniapp-server : Standalone Flagship 全球法布施 & .fapp MiniApp host
+#   - coturn                 : WebRTC STUN/TURN media relay (RFC 5389 shared-secret auth)
+#   - caddy                  : Audited TLS 1.3 edge termination + HTTP/2 + WebSocket proxy
+
+services:
+  fabushi-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: fabushi-server
+    restart: unless-stopped
+    env_file:
+      - ./deploy/.env
+    environment:
+      FABUSHI_PORT: "8080"
+      FABUSHI_DB_PATH: "/data/fabushi.db"
+    volumes:
+      - fabushi_data:/data
+    expose:
+      - "8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  fabushi-miniapp-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: fabushi-miniapp-server
+    restart: unless-stopped
+    command: ["fabushi-miniapp-server", "--host", "0.0.0.0", "--port", "8090"]
+    environment:
+      FABUSHI_MINIAPP_PORT: "8090"
+    expose:
+      - "8090"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+
+  coturn:
+    image: coturn/coturn:4.6.2-alpine
+    container_name: fabushi-coturn
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./deploy/turnserver.conf:/etc/coturn/turnserver.conf:ro
+    command: ["-c", "/etc/coturn/turnserver.conf", "--static-auth-secret=${FABUSHI_TURN_SECRET:-change-me-turn-secret}"]
+
+  caddy:
+    image: caddy:2.8-alpine
+    container_name: fabushi-caddy
+    restart: unless-stopped
+    depends_on:
+      fabushi-server:
+        condition: service_healthy
+      fabushi-miniapp-server:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  fabushi_data:
+  caddy_data:
+  caddy_config:

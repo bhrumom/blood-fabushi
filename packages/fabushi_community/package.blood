@@ -1,0 +1,11 @@
+/// Pure-Blood Fused Reddit+X Community Engine, Moments 5-Stage Recommender,
+/// and Unified AI Moderation Engine (`caps: []`, zero unsafe, zero I/O).
+Package {
+    name: "fabushi_community"
+    version: "4.0.0-beta.1"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "fabushi_core", source: .Path { path: "../fabushi_core" } }
+    ]
+}

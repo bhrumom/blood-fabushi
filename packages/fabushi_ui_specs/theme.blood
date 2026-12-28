@@ -1,0 +1,785 @@
+/// Theme modes, all 11 named Fabushi theme presets with RGBA/hex tokens,
+/// 11 OKLab-derived ChatColorPresets with WCAG contrast helpers, and
+/// all 6 procedural animated ChatBackdropScenes.
+namespace fabushi_ui_specs
+
+// --- RGBA Color & WCAG Contrast Primitives ---
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub struct RgbaColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8 = 255u8,
+}
+
+pub fn RgbaColor.rgb(r: u8, g: u8, b: u8) -> RgbaColor {
+    RgbaColor { r, g, b, a: 255u8 }
+}
+
+pub fn RgbaColor.rgba(r: u8, g: u8, b: u8, a: u8) -> RgbaColor {
+    RgbaColor { r, g, b, a }
+}
+
+pub fn RgbaColor.from_hex_u32(rgb: u32) -> RgbaColor {
+    let r = ((rgb >> 16u32) & 0xFFu32).to_u8()
+    let g = ((rgb >> 8u32) & 0xFFu32).to_u8()
+    let b = (rgb & 0xFFu32).to_u8()
+    RgbaColor { r, g, b, a: 255u8 }
+}
+
+pub fn RgbaColor.to_hex_u32(c: RgbaColor) -> u32 {
+    (c.r.to_u32() << 16u32) | (c.g.to_u32() << 8u32) | c.b.to_u32()
+}
+
+pub fn RgbaColor.to_hex_str(c: RgbaColor) -> str {
+    if c.a == 255u8 {
+        let h = std.text.fmt_hex_u64_upper(c.to_hex_u32().to_u64(), 6u64)
+        "#$h"
+    } else {
+        let packed = (c.to_hex_u32().to_u64() << 8u64) | c.a.to_u64()
+        let h = std.text.fmt_hex_u64_upper(packed, 8u64)
+        "#$h"
+    }
+}
+
+priv fn srgb_channel_to_linear(channel: u8) -> f64 {
+    let s = channel.to_f64() / 255.0
+    if s <= 0.03928 {
+        s / 12.92
+    } else {
+        std.f64.pow((s + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// Computes WCAG 2.1 relative luminance in `[0.0, 1.0]`.
+pub fn RgbaColor.relative_luminance(c: RgbaColor) -> f64 {
+    let rl = srgb_channel_to_linear(c.r)
+    let gl = srgb_channel_to_linear(c.g)
+    let bl = srgb_channel_to_linear(c.b)
+    0.2126 * rl + 0.7152 * gl + 0.0722 * bl
+}
+
+/// Computes WCAG 2.1 contrast ratio in `[1.0, 21.0]`.
+pub fn contrast_ratio(fg: RgbaColor, bg: RgbaColor) -> f64 {
+    let l1 = fg.relative_luminance()
+    let l2 = bg.relative_luminance()
+    let lighter = std.f64.max(l1, l2)
+    let darker = std.f64.min(l1, l2)
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+pub fn meets_wcag_aa(fg: RgbaColor, bg: RgbaColor) -> bool {
+    contrast_ratio(fg, bg) >= 4.5
+}
+
+pub fn meets_wcag_aa_large(fg: RgbaColor, bg: RgbaColor) -> bool {
+    contrast_ratio(fg, bg) >= 3.0
+}
+
+pub fn meets_wcag_aaa(fg: RgbaColor, bg: RgbaColor) -> bool {
+    contrast_ratio(fg, bg) >= 7.0
+}
+
+/// Picks crisp dark or light foreground ink maximizing contrast against `bg`.
+pub fn best_ink_for_bg(bg: RgbaColor) -> RgbaColor {
+    let white = RgbaColor.rgb(255u8, 255u8, 255u8)
+    let dark = RgbaColor.rgb(18u8, 22u8, 28u8)
+    if contrast_ratio(white, bg) >= contrast_ratio(dark, bg) {
+        white
+    } else {
+        dark
+    }
+}
+
+// --- Tdesktop Theme Mode & Cycle ---
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum TdesktopThemeMode {
+    Night,
+    Tinted,
+    Day,
+    Classic,
+}
+
+pub fn TdesktopThemeMode.as_str(mode: TdesktopThemeMode) -> str {
+    match mode {
+        .Night => "night",
+        .Tinted => "tinted",
+        .Day => "day",
+        .Classic => "classic",
+    }
+}
+
+pub fn TdesktopThemeMode.from_str(raw: str) -> TdesktopThemeMode {
+    let norm = fabushi_core.ascii_lower(raw.trim())
+    if norm == "tinted" { return .Tinted }
+    if norm == "day" || norm == "light" { return .Day }
+    if norm == "classic" { return .Classic }
+    .Night
+}
+
+pub fn TdesktopThemeMode.is_dark(mode: TdesktopThemeMode) -> bool {
+    match mode {
+        .Night | .Tinted => true,
+        .Day | .Classic => false,
+    }
+}
+
+/// Cycles `Night -> Tinted -> Day -> Classic -> Night`.
+pub fn next_theme_cycle(mode: TdesktopThemeMode) -> TdesktopThemeMode {
+    match mode {
+        .Night => .Tinted,
+        .Tinted => .Day,
+        .Day => .Classic,
+        .Classic => .Night,
+    }
+}
+
+pub fn TdesktopThemeMode.next(mode: TdesktopThemeMode) -> TdesktopThemeMode {
+    next_theme_cycle(mode)
+}
+
+// --- Theme Tokens & All 11 Named Theme Presets ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct ThemeTokens {
+    pub bg: RgbaColor,
+    pub surface: RgbaColor,
+    pub surface_elevated: RgbaColor,
+    pub border: RgbaColor,
+    pub text: RgbaColor,
+    pub text_muted: RgbaColor,
+    pub accent: RgbaColor,
+    pub bubble_out: RgbaColor,
+    pub bubble_in: RgbaColor,
+    pub danger: RgbaColor,
+    pub success: RgbaColor,
+    pub warning: RgbaColor,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ThemeHexPalette {
+    pub bg: str,
+    pub surface: str,
+    pub surface_elevated: str,
+    pub border: str,
+    pub text: str,
+    pub text_muted: str,
+    pub accent: str,
+    pub bubble_out: str,
+    pub bubble_in: str,
+    pub danger: str,
+    pub success: str,
+    pub warning: str,
+}
+
+pub fn ThemeTokens.to_hex_palette(t: ThemeTokens) -> ThemeHexPalette {
+    ThemeHexPalette {
+        bg: t.bg.to_hex_str(),
+        surface: t.surface.to_hex_str(),
+        surface_elevated: t.surface_elevated.to_hex_str(),
+        border: t.border.to_hex_str(),
+        text: t.text.to_hex_str(),
+        text_muted: t.text_muted.to_hex_str(),
+        accent: t.accent.to_hex_str(),
+        bubble_out: t.bubble_out.to_hex_str(),
+        bubble_in: t.bubble_in.to_hex_str(),
+        danger: t.danger.to_hex_str(),
+        success: t.success.to_hex_str(),
+        warning: t.warning.to_hex_str(),
+    }
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ThemePreset {
+    pub id: str,
+    pub name: str,
+    pub mode: TdesktopThemeMode,
+    pub is_dark: bool,
+    pub is_high_contrast: bool,
+    pub tokens: ThemeTokens,
+}
+
+/// Returns all 11 canonical named Fabushi theme presets.
+pub fn all_theme_presets() -> Vec<ThemePreset> {
+    [
+        ThemePreset {
+            id: "fabushi-dark",
+            name: "Fabushi Dark",
+            mode: .Night,
+            is_dark: true,
+            is_high_contrast: false,
+            tokens: ThemeTokens {
+                bg: RgbaColor.from_hex_u32(0x0F1419u32),
+                surface: RgbaColor.from_hex_u32(0x17212Bu32),
+                surface_elevated: RgbaColor.from_hex_u32(0x202B36u32),
+                border: RgbaColor.from_hex_u32(0x2B3947u32),
+                text: RgbaColor.from_hex_u32(0xF5F7FAu32),
+                text_muted: RgbaColor.from_hex_u32(0x8E9FADu32),
+                accent: RgbaColor.from_hex_u32(0x4EA4F6u32),
+                bubble_out: RgbaColor.from_hex_u32(0x2B5278u32),
+                bubble_in: RgbaColor.from_hex_u32(0x182533u32),
+                danger: RgbaColor.from_hex_u32(0xF26363u32),
+                success: RgbaColor.from_hex_u32(0x4CC38Au32),
+                warning: RgbaColor.from_hex_u32(0xF5B74Fu32),
+            },
+        },
+        ThemePreset {
+            id: "fabushi-light",
+            name: "Fabushi Light",
+            mode: .Day,
+            is_dark: false,
+            is_high_contrast: false,
+            tokens: ThemeTokens {
+                bg: RgbaColor.from_hex_u32(0xFFFFFFu32),
+                surface: RgbaColor.from_hex_u32(0xF4F6F8u32),
+                surface_elevated: RgbaColor.from_hex_u32(0xEAEFF4u32),
+                border: RgbaColor.from_hex_u32(0xD8E0E8u32),
+                text: RgbaColor.from_hex_u32(0x161B22u32),
+                text_muted: RgbaColor.from_hex_u32(0x576574u32),
+                accent: RgbaColor.from_hex_u32(0x257AD9u32),
+                bubble_out: RgbaColor.from_hex_u32(0xDFF0FFu32),
+                bubble_in: RgbaColor.from_hex_u32(0xF1F4F8u32),
+                danger: RgbaColor.from_hex_u32(0xD9383Au32),
+                success: RgbaColor.from_hex_u32(0x1F8A5Bu32),
+                warning: RgbaColor.from_hex_u32(0xB86E00u32),
+            },
+        },
+        ThemePreset {
+            id: "fabushi-midnight",
+            name: "Fabushi Midnight",
+            mode: .Tinted,
+            is_dark: true,
+            is_high_contrast: false,
+            tokens: ThemeTokens {
+                bg: RgbaColor.from_hex_u32(0x0B1020u32),
+                surface: RgbaColor.from_hex_u32(0x131B30u32),
+                surface_elevated: RgbaColor.from_hex_u32(0x1C2744u32),
+                border: RgbaColor.from_hex_u32(0x2A3A60u32),
+                text: RgbaColor.from_hex_u32(0xEEF2FFu32),
+                text_muted: RgbaColor.from_hex_u32(0x96A5CCu32),
+                accent: RgbaColor.from_hex_u32(0x7C8CFFu32),
+                bubble_out: RgbaColor.from_hex_u32(0x2D3B78u32),
+                bubble_in: RgbaColor.from_hex_u32(0x17223Bu32),
+                danger: RgbaColor.from_hex_u32(0xF87171u32),
+                success: RgbaColor.from_hex_u32(0x34D399u32),
+                warning: RgbaColor.from_hex_u32(0xFBBF24u32),
+            },
+        },
+        ThemePreset {
+            id: "fabushi-classic",
+            name: "Fabushi Classic",
+            mode: .Classic,
+            is_dark: false,
+            is_high_contrast: false,
+            tokens: ThemeTokens {
+                bg: RgbaColor.from_hex_u32(0xE6EFE4u32),
+                surface: RgbaColor.from_hex_u32(0xFFFFFFu32),
+                surface_elevated: RgbaColor.from_hex_u32(0xF3F7F2u32),
+                border: RgbaColor.from_hex_u32(0xCDD9CAu32),
+                text: RgbaColor.from_hex_u32(0x1B241Bu32),
+                text_muted: RgbaColor.from_hex_u32(0x546854u32),
+                accent: RgbaColor.from_hex_u32(0x2D82C6u32),
+                bubble_out: RgbaColor.from_hex_u32(0xDDF7C8u32),
+                bubble_in: RgbaColor.from_hex_u32(0xFFFFFFu32),
+                danger: RgbaColor.from_hex_u32(0xCC3333u32),
+                success: RgbaColor.from_hex_u32(0x2E8540u32),
+                warning: RgbaColor.from_hex_u32(0xB36B00u32),
+            },
+        },
+        ThemePreset {
+            id: "fabushi-obsidian",
+            name: "Fabushi Obsidian",
+            mode: .Night,
+            is_dark: true,
+            is_high_contrast: false,
+            tokens: ThemeTokens {
+                bg: RgbaColor.from_hex_u32(0x09090Bu32),
+                surface: RgbaColor.from_hex_u32(0x121216u32),
+                surface_elevated: RgbaColor.from_hex_u32(0x1B1B22u32),
+                border: RgbaColor.from_hex_u32(0x2C2C36u32),
+                text: RgbaColor.from_hex_u32(0xFAFAFAu32),
+                text_muted: RgbaColor.from_hex_u32(0xA1A1AAu32),
+                accent: RgbaColor.from_hex_u32(0xA78BFAu32),
+                bubble_out: RgbaColor.from_hex_u32(0x35285Cu32),
+                bubble_in: RgbaColor.from_hex_u32(0x18181Eu32),
+                danger: RgbaColor.from_hex_u32(0xFB7185u32),
+                success: RgbaColor.from_hex_u32(0x4ADE80u32),
+                warning: RgbaColor.from_hex_u32(0xFACC15u32),
+            },
+        },
+        ThemePreset {
+            id: "fabushi-paper",
+            name: "Fabushi Paper",
+            mode: .Day,
+            is_dark: false,
+            is_high_contrast: false,
+            tokens: ThemeTokens {
+                bg: RgbaColor.from_hex_u32(0xFAF6EFu32),
+                surface: RgbaColor.from_hex_u32(0xF3ECE0u32),
+                surface_elevated: RgbaColor.from_hex_u32(0xEAE0CEu32),
+                border: RgbaColor.from_hex_u32(0xD8CBB6u32),
+                text: RgbaColor.from_hex_u32(0x2B241Bu32),
+                text_muted: RgbaColor.from_hex_u32(0x6B5E4Cu32),
+                accent: RgbaColor.from_hex_u32(0xB55D2Bu32),
+                bubble_out: RgbaColor.from_hex_u32(0xEFE2CEu32),
+                bubble_in: RgbaColor.from_hex_u32(0xFFFDF9u32),
+                danger: RgbaColor.from_hex_u32(0xC0392Bu32),
+                success: RgbaColor.from_hex_u32(0x2E7D52u32),
+                warning: RgbaColor.from_hex_u32(0xA66300u32),
+            },
+        },
+        ThemePreset {
+            id: "nord-frost",
+            name: "Nord Frost",
+            mode: .Tinted,
+            is_dark: true,
+            is_high_contrast: false,
+            tokens: ThemeTokens {
+                bg: RgbaColor.from_hex_u32(0x242933u32),
+                surface: RgbaColor.from_hex_u32(0x2E3440u32),
+                surface_elevated: RgbaColor.from_hex_u32(0x3B4252u32),
+                border: RgbaColor.from_hex_u32(0x4C566Au32),
+                text: RgbaColor.from_hex_u32(0xECEFF4u32),
+                text_muted: RgbaColor.from_hex_u32(0xA5B1C2u32),
+                accent: RgbaColor.from_hex_u32(0x88C0D0u32),
+                bubble_out: RgbaColor.from_hex_u32(0x3B556Bu32),
+                bubble_in: RgbaColor.from_hex_u32(0x333A48u32),
+                danger: RgbaColor.from_hex_u32(0xBF616Au32),
+                success: RgbaColor.from_hex_u32(0xA3BE8Cu32),
+                warning: RgbaColor.from_hex_u32(0xEBCB8Bu32),
+            },
+        },
+        ThemePreset {
+            id: "tokyo-night",
+            name: "Tokyo Night",
+            mode: .Night,
+            is_dark: true,
+            is_high_contrast: false,
+            tokens: ThemeTokens {
+                bg: RgbaColor.from_hex_u32(0x16161Eu32),
+                surface: RgbaColor.from_hex_u32(0x1A1B26u32),
+                surface_elevated: RgbaColor.from_hex_u32(0x24283Bu32),
+                border: RgbaColor.from_hex_u32(0x343B58u32),
+                text: RgbaColor.from_hex_u32(0xC0CAF5u32),
+                text_muted: RgbaColor.from_hex_u32(0x8C97C4u32),
+                accent: RgbaColor.from_hex_u32(0x7AA2F7u32),
+                bubble_out: RgbaColor.from_hex_u32(0x2E3C64u32),
+                bubble_in: RgbaColor.from_hex_u32(0x202333u32),
+                danger: RgbaColor.from_hex_u32(0xF7768Eu32),
+                success: RgbaColor.from_hex_u32(0x9ECE6Au32),
+                warning: RgbaColor.from_hex_u32(0xE0AF68u32),
+            },
+        },
+        ThemePreset {
+            id: "solarized-light",
+            name: "Solarized Light",
+            mode: .Day,
+            is_dark: false,
+            is_high_contrast: false,
+            tokens: ThemeTokens {
+                bg: RgbaColor.from_hex_u32(0xFDF6E3u32),
+                surface: RgbaColor.from_hex_u32(0xEEE8D5u32),
+                surface_elevated: RgbaColor.from_hex_u32(0xE4DEC9u32),
+                border: RgbaColor.from_hex_u32(0xD3CCB6u32),
+                text: RgbaColor.from_hex_u32(0x2A3C42u32),
+                text_muted: RgbaColor.from_hex_u32(0x586E75u32),
+                accent: RgbaColor.from_hex_u32(0x268BD2u32),
+                bubble_out: RgbaColor.from_hex_u32(0xDCECE9u32),
+                bubble_in: RgbaColor.from_hex_u32(0xF7F0DCu32),
+                danger: RgbaColor.from_hex_u32(0xDC322Fu32),
+                success: RgbaColor.from_hex_u32(0x2AA198u32),
+                warning: RgbaColor.from_hex_u32(0xB58900u32),
+            },
+        },
+        ThemePreset {
+            id: "high-contrast-dark",
+            name: "High Contrast Dark",
+            mode: .Night,
+            is_dark: true,
+            is_high_contrast: true,
+            tokens: ThemeTokens {
+                bg: RgbaColor.from_hex_u32(0x000000u32),
+                surface: RgbaColor.from_hex_u32(0x0A0A0Au32),
+                surface_elevated: RgbaColor.from_hex_u32(0x161616u32),
+                border: RgbaColor.from_hex_u32(0xFFFFFFu32),
+                text: RgbaColor.from_hex_u32(0xFFFFFFu32),
+                text_muted: RgbaColor.from_hex_u32(0xE0E0E0u32),
+                accent: RgbaColor.from_hex_u32(0x4DC3FFu32),
+                bubble_out: RgbaColor.from_hex_u32(0x003A70u32),
+                bubble_in: RgbaColor.from_hex_u32(0x141414u32),
+                danger: RgbaColor.from_hex_u32(0xFF6B6Bu32),
+                success: RgbaColor.from_hex_u32(0x5CE68Au32),
+                warning: RgbaColor.from_hex_u32(0xFFD84Du32),
+            },
+        },
+        ThemePreset {
+            id: "high-contrast-light",
+            name: "High Contrast Light",
+            mode: .Day,
+            is_dark: false,
+            is_high_contrast: true,
+            tokens: ThemeTokens {
+                bg: RgbaColor.from_hex_u32(0xFFFFFFu32),
+                surface: RgbaColor.from_hex_u32(0xF7F7F7u32),
+                surface_elevated: RgbaColor.from_hex_u32(0xEAEAEAu32),
+                border: RgbaColor.from_hex_u32(0x000000u32),
+                text: RgbaColor.from_hex_u32(0x000000u32),
+                text_muted: RgbaColor.from_hex_u32(0x262626u32),
+                accent: RgbaColor.from_hex_u32(0x0047B3u32),
+                bubble_out: RgbaColor.from_hex_u32(0xD6EAFFu32),
+                bubble_in: RgbaColor.from_hex_u32(0xF2F2F2u32),
+                danger: RgbaColor.from_hex_u32(0xB30000u32),
+                success: RgbaColor.from_hex_u32(0x006622u32),
+                warning: RgbaColor.from_hex_u32(0x804D00u32),
+            },
+        },
+    ]
+}
+
+priv fn normalize_theme_key(raw: str) -> str {
+    let lower = fabushi_core.ascii_lower(raw.trim())
+    lower.replace("_", "-").replace(" ", "-")
+}
+
+/// Finds a theme preset by exact name, slug ID, or underscore/space variant.
+pub fn find_theme_preset(name_or_id: str) -> Option<ThemePreset> {
+    let key = normalize_theme_key(name_or_id)
+    if key.is_empty() { return .None }
+    let presets = all_theme_presets()
+    for i in 0u64..presets.len() {
+        let p_id = normalize_theme_key(presets[i].id)
+        let p_name = normalize_theme_key(presets[i].name)
+        if key == p_id || key == p_name {
+            return .Some(presets[i].clone())
+        }
+    }
+    .None
+}
+
+/// Returns the default theme preset for a given `TdesktopThemeMode`.
+pub fn default_theme_for_mode(mode: TdesktopThemeMode) -> ThemePreset {
+    let target = match mode {
+        .Night => "fabushi-dark",
+        .Tinted => "fabushi-midnight",
+        .Day => "fabushi-light",
+        .Classic => "fabushi-classic",
+    }
+    match find_theme_preset(target) {
+        .Some(p) => p,
+        .None => all_theme_presets()[0u64].clone(),
+    }
+}
+
+/// Resolves a theme preset by name/ID, falling back cleanly to `Fabushi Dark`.
+pub fn resolve_theme_preset(name_or_id: str) -> ThemePreset {
+    let key = normalize_theme_key(name_or_id)
+    if key == "night" || key == "dark" {
+        return default_theme_for_mode(.Night)
+    }
+    if key == "tinted" || key == "midnight" {
+        return default_theme_for_mode(.Tinted)
+    }
+    if key == "day" || key == "light" {
+        return default_theme_for_mode(.Day)
+    }
+    if key == "classic" {
+        return default_theme_for_mode(.Classic)
+    }
+    match find_theme_preset(name_or_id) {
+        .Some(p) => p,
+        .None => default_theme_for_mode(.Night),
+    }
+}
+
+// --- OKLab Perceptual Color Math & 11 ChatColorPresets ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct OklabColor {
+    pub l: f32,
+    pub a: f32,
+    pub b: f32,
+}
+
+priv fn linear_to_srgb_u8(c_lin: f32) -> u8 {
+    let c = std.f32.clamp(c_lin, 0.0, 1.0)
+    let s = if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055
+    }
+    std.f32.round(std.f32.clamp(s, 0.0, 1.0) * 255.0).to_u8()
+}
+
+/// Converts a perceptual OKLab color `(l, a, b)` to clipped sRGB `RgbaColor`.
+pub fn oklab_to_rgba(l_in: f32, a_in: f32, b_in: f32) -> RgbaColor {
+    let l_ = l_in + 0.39633778 * a_in + 0.21580376 * b_in
+    let m_ = l_in - 0.10556135 * a_in - 0.06385417 * b_in
+    let s_ = l_in - 0.08948418 * a_in - 1.29148555 * b_in
+
+    let l = l_ * l_ * l_
+    let m = m_ * m_ * m_
+    let s = s_ * s_ * s_
+
+    let r_lin = 4.07674166 * l - 3.30771159 * m + 0.23096993 * s
+    let g_lin = -1.26843800 * l + 2.60975740 * m - 0.34131940 * s
+    let b_lin = -0.00419609 * l - 0.70341861 * m + 1.70761470 * s
+
+    RgbaColor {
+        r: linear_to_srgb_u8(r_lin),
+        g: linear_to_srgb_u8(g_lin),
+        b: linear_to_srgb_u8(b_lin),
+        a: 255u8,
+    }
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ChatColorPreset {
+    pub id: str,
+    pub name_zh: str,
+    pub name_en: str,
+    pub oklab: OklabColor,
+    pub light_fg: RgbaColor,
+    pub dark_fg: RgbaColor,
+    pub light_tint: RgbaColor,
+    pub dark_tint: RgbaColor,
+}
+
+priv fn make_chat_color(
+    id: str,
+    name_zh: str,
+    name_en: str,
+    chroma_a: f32,
+    chroma_b: f32,
+) -> ChatColorPreset {
+    let base_l: f32 = 0.62
+    let light_fg = oklab_to_rgba(0.45, chroma_a, chroma_b)
+    let dark_fg = oklab_to_rgba(0.79, chroma_a * 0.92, chroma_b * 0.92)
+    let light_tint = oklab_to_rgba(0.94, chroma_a * 0.24, chroma_b * 0.24)
+    let dark_tint = oklab_to_rgba(0.27, chroma_a * 0.38, chroma_b * 0.38)
+    ChatColorPreset {
+        id: id.clone(),
+        name_zh: name_zh.clone(),
+        name_en: name_en.clone(),
+        oklab: OklabColor { l: base_l, a: chroma_a, b: chroma_b },
+        light_fg,
+        dark_fg,
+        light_tint,
+        dark_tint,
+    }
+}
+
+/// Returns all 11 perceptually uniform OKLab-derived `ChatColorPreset`s.
+pub fn all_chat_color_presets() -> Vec<ChatColorPreset> {
+    [
+        make_chat_color("red", "朱红", "Red", 0.145, 0.045),
+        make_chat_color("orange", "暖橙", "Orange", 0.100, 0.105),
+        make_chat_color("yellow", "琥珀", "Yellow", 0.015, 0.115),
+        make_chat_color("green", "翠绿", "Green", -0.115, 0.085),
+        make_chat_color("cyan", "青碧", "Cyan", -0.095, -0.025),
+        make_chat_color("sky", "晴空", "Sky", -0.055, -0.105),
+        make_chat_color("blue", "海蓝", "Blue", -0.015, -0.135),
+        make_chat_color("indigo", "靛青", "Indigo", 0.045, -0.135),
+        make_chat_color("violet", "紫罗兰", "Violet", 0.105, -0.115),
+        make_chat_color("magenta", "品红", "Magenta", 0.140, -0.040),
+        make_chat_color("neutral", "素灰", "Neutral", 0.000, 0.000),
+    ]
+}
+
+pub fn find_chat_color_preset(id: str) -> Option<ChatColorPreset> {
+    let key = fabushi_core.ascii_lower(id.trim())
+    let all = all_chat_color_presets()
+    for i in 0u64..all.len() {
+        if all[i].id == key {
+            return .Some(all[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn chat_color_for_seed(seed: u64) -> ChatColorPreset {
+    let all = all_chat_color_presets()
+    let idx = seed % all.len()
+    all[idx].clone()
+}
+
+/// Returns the WCAG contrast ratio of a `ChatColorPreset` foreground against `surface_bg`.
+pub fn chat_color_contrast_ratio(
+    preset: ChatColorPreset,
+    is_dark: bool,
+    surface_bg: RgbaColor,
+) -> f64 {
+    let fg = if is_dark { preset.dark_fg } else { preset.light_fg }
+    contrast_ratio(fg, surface_bg)
+}
+
+/// Returns `true` if the `ChatColorPreset` meets WCAG AA (`>= 4.5`) against `surface_bg`.
+pub fn chat_color_meets_contrast(
+    preset: ChatColorPreset,
+    is_dark: bool,
+    surface_bg: RgbaColor,
+) -> bool {
+    chat_color_contrast_ratio(preset, is_dark, surface_bg) >= 4.5
+}
+
+// --- All 6 Procedural Animated ChatBackdropScenes ---
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum ChatBackdropScene {
+    Pond,
+    Jellyfish,
+    Sunset,
+    Snowfall,
+    Fireflies,
+    Coast,
+}
+
+pub fn ChatBackdropScene.as_str(scene: ChatBackdropScene) -> str {
+    match scene {
+        .Pond => "pond",
+        .Jellyfish => "jellyfish",
+        .Sunset => "sunset",
+        .Snowfall => "snowfall",
+        .Fireflies => "fireflies",
+        .Coast => "coast",
+    }
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ChatBackdropSpec {
+    pub scene: ChatBackdropScene,
+    pub id: str,
+    pub name_zh: str,
+    pub name_en: str,
+    pub prefers_dark: bool,
+    pub particle_count: u32,
+    pub target_fps: u32,
+    pub motion_speed: f32,
+    pub gradient_stops: Vec<RgbaColor>,
+}
+
+/// Returns the procedural animation and gradient spec for a `ChatBackdropScene`.
+pub fn backdrop_spec(scene: ChatBackdropScene) -> ChatBackdropSpec {
+    match scene {
+        .Pond => ChatBackdropSpec {
+            scene: .Pond,
+            id: "pond",
+            name_zh: "静谧荷塘",
+            name_en: "Pond",
+            prefers_dark: true,
+            particle_count: 28u32,
+            target_fps: 60u32,
+            motion_speed: 0.35,
+            gradient_stops: [
+                RgbaColor.from_hex_u32(0x0D2428u32),
+                RgbaColor.from_hex_u32(0x14383Du32),
+                RgbaColor.from_hex_u32(0x1D4F4Fu32),
+                RgbaColor.from_hex_u32(0x0B1C22u32),
+            ],
+        },
+        .Jellyfish => ChatBackdropSpec {
+            scene: .Jellyfish,
+            id: "jellyfish",
+            name_zh: "深海水母",
+            name_en: "Jellyfish",
+            prefers_dark: true,
+            particle_count: 36u32,
+            target_fps: 60u32,
+            motion_speed: 0.45,
+            gradient_stops: [
+                RgbaColor.from_hex_u32(0x07122Au32),
+                RgbaColor.from_hex_u32(0x112554u32),
+                RgbaColor.from_hex_u32(0x28306Eu32),
+                RgbaColor.from_hex_u32(0x0A1533u32),
+            ],
+        },
+        .Sunset => ChatBackdropSpec {
+            scene: .Sunset,
+            id: "sunset",
+            name_zh: "鎏金日落",
+            name_en: "Sunset",
+            prefers_dark: false,
+            particle_count: 24u32,
+            target_fps: 60u32,
+            motion_speed: 0.30,
+            gradient_stops: [
+                RgbaColor.from_hex_u32(0xFCE2C4u32),
+                RgbaColor.from_hex_u32(0xF6B79Cu32),
+                RgbaColor.from_hex_u32(0xDC8EA6u32),
+                RgbaColor.from_hex_u32(0x8A76A8u32),
+            ],
+        },
+        .Snowfall => ChatBackdropSpec {
+            scene: .Snowfall,
+            id: "snowfall",
+            name_zh: "冬日飞雪",
+            name_en: "Snowfall",
+            prefers_dark: false,
+            particle_count: 64u32,
+            target_fps: 60u32,
+            motion_speed: 0.55,
+            gradient_stops: [
+                RgbaColor.from_hex_u32(0xE8F1F8u32),
+                RgbaColor.from_hex_u32(0xD4E4F2u32),
+                RgbaColor.from_hex_u32(0xC0D7ECu32),
+                RgbaColor.from_hex_u32(0xEAF2F9u32),
+            ],
+        },
+        .Fireflies => ChatBackdropSpec {
+            scene: .Fireflies,
+            id: "fireflies",
+            name_zh: "夏夜萤火",
+            name_en: "Fireflies",
+            prefers_dark: true,
+            particle_count: 48u32,
+            target_fps: 60u32,
+            motion_speed: 0.50,
+            gradient_stops: [
+                RgbaColor.from_hex_u32(0x0B1618u32),
+                RgbaColor.from_hex_u32(0x132622u32),
+                RgbaColor.from_hex_u32(0x1C3428u32),
+                RgbaColor.from_hex_u32(0x091314u32),
+            ],
+        },
+        .Coast => ChatBackdropSpec {
+            scene: .Coast,
+            id: "coast",
+            name_zh: "微风海岸",
+            name_en: "Coast",
+            prefers_dark: false,
+            particle_count: 32u32,
+            target_fps: 60u32,
+            motion_speed: 0.40,
+            gradient_stops: [
+                RgbaColor.from_hex_u32(0xDFF2F7u32),
+                RgbaColor.from_hex_u32(0xBEE3EEu32),
+                RgbaColor.from_hex_u32(0x9CD0E2u32),
+                RgbaColor.from_hex_u32(0xE7F3EEu32),
+            ],
+        },
+    }
+}
+
+/// Returns all 6 procedural animated `ChatBackdropScene` specifications.
+pub fn all_backdrop_scenes() -> Vec<ChatBackdropSpec> {
+    [
+        backdrop_spec(.Pond),
+        backdrop_spec(.Jellyfish),
+        backdrop_spec(.Sunset),
+        backdrop_spec(.Snowfall),
+        backdrop_spec(.Fireflies),
+        backdrop_spec(.Coast),
+    ]
+}
+
+pub fn parse_backdrop_scene(id: str) -> Option<ChatBackdropScene> {
+    let key = fabushi_core.ascii_lower(id.trim())
+    if key == "pond" { return .Some(.Pond) }
+    if key == "jellyfish" { return .Some(.Jellyfish) }
+    if key == "sunset" { return .Some(.Sunset) }
+    if key == "snowfall" { return .Some(.Snowfall) }
+    if key == "fireflies" { return .Some(.Fireflies) }
+    if key == "coast" { return .Some(.Coast) }
+    .None
+}

@@ -1,0 +1,23 @@
+/// Fabushi Native Terminal UI (`fabushi-tui`):
+/// Retained-frame integer-coordinate terminal interface built on Blood `pkg/tui`,
+/// with zero GPU/desktop dependency — ideal for SSH, headless Linux, and keyboard power users.
+Package {
+    name: "fabushi_tui"
+    version: "4.0.0-beta.1"
+    src: "."
+    entry: "fabushi_tui.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "fabushi_core", source: .Path { path: "../fabushi_core" } },
+        Dep { name: "fabushi_opencode", source: .Path { path: "../fabushi_opencode" } },
+        Dep { name: "fabushi_proto", source: .Path { path: "../fabushi_proto" } },
+        Dep { name: "fabushi_ui_specs", source: .Path { path: "../fabushi_ui_specs" } },
+        Dep { name: "fabushi_subscription", source: .Path { path: "../fabushi_subscription" } },
+        Dep { name: "fabushi_fworld", source: .Path { path: "../fabushi_fworld" } },
+        Dep { name: "fabushi_harness", source: .Path { path: "../fabushi_harness" }, caps: [.Clock, .Fs, .Random] },
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+}

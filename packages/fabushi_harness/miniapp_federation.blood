@@ -1,0 +1,153 @@
+/// Installable `.fapp` MiniApp Ecosystem (`fabushi.app/v1`), 27 Deny-by-Default Capabilities,
+/// Upgrade Permission Diff Gate, Flagship MiniApp 全球法布施 (`com.fabushi.global-dharma`),
+/// and Site-as-a-Bot Federation (`fabushi.site/v1` Tier 0-3 Discovery).
+namespace fabushi_harness
+
+pub const FABUSHI_HOST_API_VERSION: str = "1.0.0"
+pub const FLAGSHIP_DHARMA_APP_ID: str = "com.fabushi.global-dharma"
+pub const FLAGSHIP_DHARMA_VERSION: str = "1.6.10"
+
+/// Returns all 27 canonical deny-by-default `.fapp` MiniApp capabilities.
+pub fn canonical_app_capabilities() -> Vec<str> {
+    [
+        "storage.local", "storage.sync", "net.fetch", "net.udp", "ui.toast",
+        "ui.dialog", "ui.clipboard", "ui.fullscreen", "ui.openExternal", "ui.navRail",
+        "media.audio", "media.camera", "media.mic", "media.share", "files.read",
+        "files.write", "identity.openid", "identity.profile", "identity.email", "identity.phone",
+        "payments", "chat.readContext", "chat.sendMessage", "workflow.trigger", "ai.tools",
+        "scene.webgl", "scene.fworld",
+    ]
+}
+
+/// Returns the 6 high-risk `.fapp` capabilities requiring explicit user re-consent on install/upgrade.
+pub fn high_risk_app_capabilities() -> Vec<str> {
+    ["payments", "identity.email", "identity.phone", "chat.sendMessage", "workflow.trigger", "ui.openExternal"]
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FabushiAppManifestV1 {
+    pub schema: str = "fabushi.app/v1",
+    pub app_id: str,
+    pub slug: str,
+    pub name: str,
+    pub version: str,
+    pub min_host_api: str = FABUSHI_HOST_API_VERSION,
+    pub distribution_kind: str = "fappBundle",
+    pub capabilities: Vec<str> = [],
+    pub entry_url: str = "index.html",
+    pub swipe_feed_eligible: bool = false,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PermissionDiff {
+    pub added: Vec<str>,
+    pub added_high_risk: Vec<str>,
+    pub requires_reconsent: bool,
+}
+
+/// Computes newly requested permissions between an installed `.fapp` version and a candidate upgrade.
+pub fn compute_permission_diff(old_caps: Vec<str>, new_caps: Vec<str>) -> PermissionDiff {
+    let added: Vec<str> = []
+    let added_high: Vec<str> = []
+    let high_risk = high_risk_app_capabilities()
+    for i in 0u64..new_caps.len() {
+        let cap = new_caps[i]
+        if !old_caps.contains(cap) {
+            added.push(cap.clone())
+            if high_risk.contains(cap) { added_high.push(cap.clone()) }
+        }
+    }
+    let req = !added_high.is_empty()
+    PermissionDiff { added, added_high_risk: added_high, requires_reconsent: req }
+}
+
+/// Projects a FAMAP v1 MiniApp tool name into canonical `miniapp__<short>__<tool>` format.
+pub fn project_miniapp_tool_name(short_name: str, tool_name: str) -> str {
+    "miniapp__${short_name}__${tool_name}"
+}
+
+// --- Flagship MiniApp: 全球法布施 / 禅房 (`com.fabushi.global-dharma` v1.6.10) ---
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct DharmaSutraSpec {
+    pub id: str,
+    pub title_zh: str,
+    pub title_en: str,
+    pub chapters: u32,
+}
+
+pub fn flagship_dharma_sutras() -> Vec<DharmaSutraSpec> {
+    [
+        DharmaSutraSpec { id: "diamond", title_zh: "金刚般若波罗蜜经", title_en: "Diamond Sutra", chapters: 32u32 },
+        DharmaSutraSpec { id: "heart", title_zh: "般若波罗蜜多心经", title_en: "Heart Sutra", chapters: 1u32 },
+        DharmaSutraSpec { id: "lotus", title_zh: "妙法莲华经", title_en: "Lotus Sutra", chapters: 28u32 },
+        DharmaSutraSpec { id: "avatamsaka", title_zh: "大方广佛华严经", title_en: "Avatamsaka Sutra", chapters: 80u32 },
+        DharmaSutraSpec { id: "surangama", title_zh: "大佛顶首楞严经", title_en: "Surangama Sutra", chapters: 10u32 },
+        DharmaSutraSpec { id: "yuanjue", title_zh: "大方广圆觉修多罗了义经", title_en: "Sutra of Perfect Enlightenment", chapters: 12u32 },
+        DharmaSutraSpec { id: "vimalakirti", title_zh: "维摩诘所说经", title_en: "Vimalakirti Sutra", chapters: 14u32 },
+        DharmaSutraSpec { id: "ksitigarbha", title_zh: "地藏菩萨本愿经", title_en: "Ksitigarbha Sutra", chapters: 13u32 },
+    ]
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct BroadcastPreset {
+    pub id: str,
+    pub label: str,
+    pub bytes_per_sec: u64,
+}
+
+pub fn flagship_broadcast_presets() -> Vec<BroadcastPreset> {
+    [
+        BroadcastPreset { id: "gentle", label: "Gentle (256 KB/s)", bytes_per_sec: 262_144u64 },
+        BroadcastPreset { id: "balanced", label: "Balanced (2 MB/s)", bytes_per_sec: 2_097_152u64 },
+        BroadcastPreset { id: "swift", label: "Swift (10 MB/s)", bytes_per_sec: 10_485_760u64 },
+        BroadcastPreset { id: "turbo", label: "Turbo (Unlimited)", bytes_per_sec: 0u64 },
+    ]
+}
+
+// --- Site-as-a-Bot Federation (`fabushi.site/v1` Tier 0-3 Discovery Funnel) ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum FederationTier {
+    Tier1NativeManifest,
+    Tier0aAiKnowledgeGeo,
+    Tier0bEcommerceUcp,
+    Tier0cWebFeedOg,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FederatedSiteBot {
+    pub domain: str,
+    pub bot_id: str,
+    pub handle: str,
+    pub display_name: str,
+    pub tier: FederationTier,
+    pub skill_slugs: Vec<str> = [],
+    pub feed_urls: Vec<str> = [],
+    pub app_ids: Vec<str> = [],
+}
+
+/// Synthesizes a deterministic Site-as-a-Bot identity (`@domain`, `site_bot_<domain>`)
+/// after validating the origin through `fabushi_policy.validate_outbound_url`.
+pub fn synthesize_federated_site_bot(
+    domain: str,
+    display_name: str,
+    tier: FederationTier,
+) -> FederatedSiteBot fails { fabushi_core.FabushiError } {
+    let clean = fabushi_core.ascii_lower(domain.trim())
+    let url = "https://$clean/"
+    let verdict = fabushi_policy.validate_outbound_url(url, false, false)
+    if !verdict.is_allowed() {
+        fail fabushi_core.FabushiError.PermissionDenied {
+            message: "Federated site domain blocked by SSRF/purity policy: $clean",
+        }
+    }
+    let slug_domain = clean.replace(".", "_").replace("-", "_")
+    FederatedSiteBot {
+        domain: clean.clone(),
+        bot_id: "site_bot_$slug_domain",
+        handle: "@$clean",
+        display_name: display_name.clone(),
+        tier,
+    }
+}

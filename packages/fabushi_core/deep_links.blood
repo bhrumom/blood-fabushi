@@ -1,0 +1,146 @@
+/// Inbound deep-link parser supporting `fabushi://`, self-hosted HTTPS links, and
+/// incoming compatibility `tg://`/`t.me/` links (zero outbound `t.me` generation).
+namespace fabushi_core
+
+@derive(std.Eq, std.Show, std.Json)
+pub enum DeepLink {
+    ResolveUsername { username: str, start_param: Option<str> },
+    JoinInvite { hash: str },
+    JoinFolder { slug: str },
+    OpenMessage { peer: str, msg_id: i64 },
+    OpenMiniApp { bot_username: str, short_name: str, start_param: Option<str> },
+    DevicePair { token: str },
+    ContentHub { section: str, item_id: Option<str> },
+    Settings { section: Option<str> },
+    Unknown { raw: str },
+}
+
+/// Parses an incoming URI into a typed `DeepLink` target.
+pub fn parse_deep_link(raw_url: str) -> DeepLink {
+    let trimmed = raw_url.trim()
+    let lower = ascii_lower(trimmed)
+    if lower.starts_with("fabushi://") {
+        let rest = trimmed[10u64..trimmed.len()].clone()
+        return parse_scheme_link(rest, trimmed)
+    }
+    if lower.starts_with("tg://") {
+        let rest = trimmed[5u64..trimmed.len()].clone()
+        return parse_scheme_link(rest, trimmed)
+    }
+    if lower.starts_with("https://") {
+        let rest = trimmed[8u64..trimmed.len()].clone()
+        return parse_https_link(rest, trimmed)
+    }
+    if lower.starts_with("http://") {
+        let rest = trimmed[7u64..trimmed.len()].clone()
+        return parse_https_link(rest, trimmed)
+    }
+    DeepLink.Unknown { raw: trimmed.clone() }
+}
+
+priv fn parse_scheme_link(rest: str, raw: str) -> DeepLink {
+    let q_idx = rest.find("?") ?? rest.len()
+    let path_raw = rest[0u64..q_idx].clone()
+    let path = ascii_lower(path_raw)
+    let query = if q_idx < rest.len() { rest[(q_idx + 1u64)..rest.len()].clone() } else { "" }
+    if path == "resolve" {
+        if query_param(query, "domain") is .Some(domain) {
+            return DeepLink.ResolveUsername {
+                username: domain,
+                start_param: query_param(query, "start"),
+            }
+        }
+    }
+    if path == "join" {
+        if query_param(query, "invite") is .Some(hash) {
+            return DeepLink.JoinInvite { hash }
+        }
+    }
+    if path == "addlist" {
+        if query_param(query, "slug") is .Some(slug) {
+            return DeepLink.JoinFolder { slug }
+        }
+    }
+    if path == "login" || path == "pair" {
+        if query_param(query, "token") is .Some(token) {
+            return DeepLink.DevicePair { token }
+        }
+    }
+    if path == "settings" {
+        return DeepLink.Settings { section: query_param(query, "section") }
+    }
+    if path.starts_with("hub/") && q_idx > 4u64 {
+        let seg = rest[4u64..q_idx].clone()
+        let slash = seg.find("/") ?? seg.len()
+        let section = seg[0u64..slash].clone()
+        let item_id: Option<str> = if slash + 1u64 < seg.len() {
+            .Some(seg[(slash + 1u64)..seg.len()].clone())
+        } else {
+            .None
+        }
+        return DeepLink.ContentHub { section, item_id }
+    }
+    DeepLink.Unknown { raw: raw.clone() }
+}
+
+priv fn parse_https_link(rest: str, raw: str) -> DeepLink {
+    let slash = rest.find("/") ?? rest.len()
+    if slash >= rest.len() { return DeepLink.Unknown { raw: raw.clone() } }
+    let path_q = rest[(slash + 1u64)..rest.len()].clone()
+    let q_idx = path_q.find("?") ?? path_q.len()
+    let path = path_q[0u64..q_idx].clone()
+    let query = if q_idx < path_q.len() { path_q[(q_idx + 1u64)..path_q.len()].clone() } else { "" }
+
+    if path.starts_with("join/") && path.len() > 5u64 {
+        return DeepLink.JoinInvite { hash: path[5u64..path.len()].clone() }
+    }
+    if path.starts_with("+") && path.len() > 1u64 {
+        return DeepLink.JoinInvite { hash: path[1u64..path.len()].clone() }
+    }
+    if path.starts_with("addlist/") && path.len() > 8u64 {
+        return DeepLink.JoinFolder { slug: path[8u64..path.len()].clone() }
+    }
+    if path.starts_with("miniapps/") && path.len() > 9u64 {
+        let sub = path[9u64..path.len()].clone()
+        if (try sub.find("/")) is .Ok(sep) {
+            let bot = sub[0u64..sep].clone()
+            let short = sub[(sep + 1u64)..sub.len()].clone()
+            if !bot.is_empty() && !short.is_empty() {
+                return DeepLink.OpenMiniApp {
+                    bot_username: bot,
+                    short_name: short,
+                    start_param: query_param(query, "startapp"),
+                }
+            }
+        }
+    }
+    if (try path.find("/")) is .Ok(sep) {
+        let left = path[0u64..sep].clone()
+        let right = path[(sep + 1u64)..path.len()].clone()
+        let parsed_id: Option<i64> = try std.num.parse_i64(right)
+        if parsed_id is .Some(msg_id) {
+            return DeepLink.OpenMessage { peer: left, msg_id }
+        }
+    }
+    if !path.is_empty() && !path.contains("/") {
+        return DeepLink.ResolveUsername {
+            username: path,
+            start_param: query_param(query, "start"),
+        }
+    }
+    DeepLink.Unknown { raw: raw.clone() }
+}
+
+priv fn query_param(query: str, name: str) -> Option<str> {
+    if query.is_empty() { return .None }
+    let parts = query.split("&")
+    for p in parts {
+        if (try p.find("=")) is .Ok(eq) {
+            let k = p[0u64..eq]
+            if k == name {
+                return .Some(p[(eq + 1u64)..p.len()].clone())
+            }
+        }
+    }
+    .None
+}

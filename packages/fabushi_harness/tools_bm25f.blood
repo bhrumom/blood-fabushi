@@ -1,0 +1,283 @@
+/// Two-Tier Progressive Tool Catalog (`DirectCore`, `DirectScene`, `Deferred`),
+/// Field-Independent Length-Normalized BM25F Tool Discovery (`name: 4.0`, `summary: 1.0`,
+/// `description: 1.0`, `schema/tags: 0.5`) with ASCII + CJK Unigram/Bigram & stopword filtering,
+/// `ToolInputRepair`, and 50 KiB / 2,000-line `ToolOutput` spill truncator.
+namespace fabushi_harness
+
+pub const TOOL_OUTPUT_MAX_LINES: u64 = 2_000u64
+pub const TOOL_OUTPUT_MAX_BYTES: u64 = 51_200u64
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum ToolExposureTier {
+    DirectCore,
+    DirectScene,
+    Deferred,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ToolSpec {
+    pub name: str,
+    pub summary: str,
+    pub description: str,
+    pub tags: str,
+    pub schema_json: str,
+    pub tier: ToolExposureTier = .Deferred,
+    pub scene: Option<str> = .None,
+    pub source: str = "builtin",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ToolSearchHit {
+    pub name: str,
+    pub summary: str,
+    pub score: f64,
+    pub source: str,
+}
+
+/// Progressive tool catalog with BM25F field-normalized retrieval.
+pub struct FabushiToolCatalog {
+    pub tools: Vec<ToolSpec>,
+    priv hydrated_names: Set<str>,
+}
+
+pub fn FabushiToolCatalog.new() -> FabushiToolCatalog {
+    let cat = FabushiToolCatalog {
+        tools: [],
+        hydrated_names: Set.new<str>(),
+    }
+    // 3 Reserved meta-tools always exposed at Tier 1 (`DirectCore`).
+    cat.register(ToolSpec {
+        name: "tool_search",
+        summary: "Search deferred builtin, MCP, and MiniApp tools using BM25F",
+        description: "Find relevant tools by keyword, capability, or Chinese/English intent",
+        tags: "meta search discovery bm25f",
+        schema_json: r#"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}"#,
+        tier: .DirectCore,
+    })
+    cat.register(ToolSpec {
+        name: "tool_describe",
+        summary: "Load full JSON schema for a deferred tool",
+        description: "Hydrate exact parameters and safety constraints before calling a deferred tool",
+        tags: "meta schema describe",
+        schema_json: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#,
+        tier: .DirectCore,
+    })
+    cat.register(ToolSpec {
+        name: "tool_call",
+        summary: "Invoke a hydrated tool with validated arguments",
+        description: "Dispatch a tool call through the value-bound approval and sandbox gate",
+        tags: "meta invoke execute",
+        schema_json: r#"{"type":"object","properties":{"name":{"type":"string"},"args":{"type":"object"}},"required":["name","args"]}"#,
+        tier: .DirectCore,
+    })
+    cat
+}
+
+pub fn FabushiToolCatalog.register(mut c: FabushiToolCatalog, move spec: ToolSpec) {
+    for i in 0u64..c.tools.len() {
+        if c.tools[i].name == spec.name {
+            let _ = try Vec.replace(mut c.tools, i, move spec)
+            return
+        }
+    }
+    c.tools.push(move spec)
+}
+
+pub fn FabushiToolCatalog.hydrate(mut c: FabushiToolCatalog, name: str) -> Option<ToolSpec> {
+    for i in 0u64..c.tools.len() {
+        if c.tools[i].name == name {
+            let _ = c.hydrated_names.insert(name.clone())
+            return .Some(c.tools[i].clone())
+        }
+    }
+    .None
+}
+
+/// Returns Tier-1 active tools (DirectCore + matching active scene + hydrated).
+pub fn FabushiToolCatalog.active_tier1_tools(c: FabushiToolCatalog, active_scene: Option<str>) -> Vec<ToolSpec> {
+    let out: Vec<ToolSpec> = []
+    for i in 0u64..c.tools.len() {
+        let t = c.tools[i]
+        let include = match t.tier {
+            .DirectCore => true,
+            .DirectScene => match (active_scene, t.scene) {
+                (.Some(sc), .Some(ts)) => sc == ts,
+                _ => false,
+            },
+            .Deferred => c.hydrated_names.contains(t.name),
+        }
+        if include { out.push(t.clone()) }
+    }
+    out
+}
+
+/// BM25F Field-Independent Normalized Search:
+/// weights: `name = 4.0`, `summary = 1.0`, `description = 1.0`, `tags = 0.5`.
+pub fn FabushiToolCatalog.search_bm25f(c: FabushiToolCatalog, query: str, limit: u64) -> Vec<ToolSearchHit> {
+    let q_tokens = tokenize_bm25(query)
+    let out: Vec<ToolSearchHit> = []
+    if q_tokens.is_empty() || c.tools.is_empty() || limit == 0u64 { return out }
+    let n_docs = c.tools.len().to_f64()
+
+    // Compute per-field average lengths for independent length normalization.
+    let avg_name: f64 = 0.0
+    let avg_sum: f64 = 0.0
+    let avg_desc: f64 = 0.0
+    let avg_tags: f64 = 0.0
+    for i in 0u64..c.tools.len() {
+        avg_name += std.num.max(tokenize_bm25(c.tools[i].name).len(), 1u64).to_f64()
+        avg_sum += std.num.max(tokenize_bm25(c.tools[i].summary).len(), 1u64).to_f64()
+        avg_desc += std.num.max(tokenize_bm25(c.tools[i].description).len(), 1u64).to_f64()
+        avg_tags += std.num.max(tokenize_bm25(c.tools[i].tags).len(), 1u64).to_f64()
+    }
+    avg_name = avg_name / n_docs
+    avg_sum = avg_sum / n_docs
+    avg_desc = avg_desc / n_docs
+    avg_tags = avg_tags / n_docs
+
+    for i in 0u64..c.tools.len() {
+        let t = c.tools[i]
+        let tn = tokenize_bm25(t.name)
+        let ts = tokenize_bm25(t.summary)
+        let td = tokenize_bm25(t.description)
+        let tt = tokenize_bm25(t.tags)
+        let score: f64 = 0.0
+        for qi in 0u64..q_tokens.len() {
+            let qt = q_tokens[qi]
+            let pseudo_tf = 4.0 * bm25_field_norm(count_term(tn, qt), tn.len(), avg_name, 0.75)
+                + 1.0 * bm25_field_norm(count_term(ts, qt), ts.len(), avg_sum, 0.75)
+                + 1.0 * bm25_field_norm(count_term(td, qt), td.len(), avg_desc, 0.75)
+                + 0.5 * bm25_field_norm(count_term(tt, qt), tt.len(), avg_tags, 0.5)
+            if pseudo_tf > 0.0 {
+                // Saturated BM25F TF component (k1 = 1.2)
+                score += (pseudo_tf * 2.2) / (pseudo_tf + 1.2)
+            }
+        }
+        if score > 0.0 {
+            out.push(ToolSearchHit {
+                name: t.name.clone(),
+                summary: t.summary.clone(),
+                score,
+                source: t.source.clone(),
+            })
+        }
+    }
+    // Insertion sort descending by score (stable, fast for tool catalogs)
+    for i in 1u64..out.len() {
+        let j = i
+        while j > 0u64 && out[j].score > out[j - 1u64].score {
+            let tmp = out[j].clone()
+            let prev = out[j - 1u64].clone()
+            let _ = try Vec.replace(mut out, j, move prev)
+            let _ = try Vec.replace(mut out, j - 1u64, move tmp)
+            j -= 1u64
+        }
+    }
+    if out.len() > limit {
+        let top = Vec.with_capacity<ToolSearchHit>(limit)
+        for i in 0u64..limit { top.push(out[i].clone()) }
+        return top
+    }
+    out
+}
+
+priv fn bm25_field_norm(tf: u64, field_len: u64, avg_len: f64, b: f64) -> f64 {
+    if tf == 0u64 { return 0.0 }
+    let dl = std.num.max(field_len, 1u64).to_f64()
+    let denom = 1.0 - b + b * (dl / std.num.max(avg_len, 1.0))
+    tf.to_f64() / denom
+}
+
+priv fn count_term(tokens: Vec<str>, needle: str) -> u64 {
+    let c: u64 = 0u64
+    for i in 0u64..tokens.len() {
+        if tokens[i] == needle || tokens[i].contains(needle) { c += 1u64 }
+    }
+    c
+}
+
+/// Tokenizes ASCII alphanumeric words (filtering common English stopwords) and CJK unigrams.
+pub fn tokenize_bm25(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let n = text.len()
+    while pos < n {
+        let d = std.text.decode_char(text, pos)
+        let cp = d.c
+        let step = std.num.max(d.len, 1u64)
+        if (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32) || (cp >= 48u32 && cp <= 57u32) {
+            let lc = if cp >= 65u32 && cp <= 90u32 { (cp + 32u32).to_u8() } else { cp.to_u8() }
+            cur.push_byte(lc)
+        } else {
+            flush_ascii_token(mut cur, mut out)
+            if cp >= 0x4E00u32 && cp <= 0x9FFFu32 {
+                out.push(text[pos..(pos + step)].clone())
+            }
+        }
+        pos += step
+    }
+    flush_ascii_token(mut cur, mut out)
+    out
+}
+
+priv fn flush_ascii_token(mut cur: std.bytes.Bytes, mut out: Vec<str>) {
+    if cur.is_empty() { return }
+    let w = cur.to_str() ?? ""
+    cur.clear()
+    if w.len() >= 2u64 && !is_stopword(w) { out.push(move w) }
+}
+
+priv fn is_stopword(w: str) -> bool {
+    w == "the" || w == "and" || w == "for" || w == "with" || w == "from" || w == "that" || w == "this" || w == "into"
+}
+
+// --- ToolInputRepair & 2k-Line / 50 KiB ToolOutput Truncation (`OC-F24`) ---
+
+/// Normalizes common LLM tool-name aliases (`bash` -> `shell`, `sh` -> `shell`).
+pub fn repair_tool_name(name: str) -> str {
+    let lo = fabushi_core.ascii_lower(name.trim())
+    if lo == "bash" || lo == "sh" || lo == "zsh" { return "shell" }
+    name.trim().clone()
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TruncatedToolOutput {
+    pub text: str,
+    pub was_truncated: bool,
+    pub original_bytes: u64,
+    pub original_lines: u64,
+}
+
+/// Bounds tool output to 2,000 lines and 50 KiB, preserving UTF-8 boundaries cleanly.
+pub fn bound_tool_output(raw: str, spill_path_hint: str) -> TruncatedToolOutput {
+    let lines = raw.lines()
+    let orig_lines = lines.len()
+    let orig_bytes = raw.len()
+    if orig_lines <= TOOL_OUTPUT_MAX_LINES && orig_bytes <= TOOL_OUTPUT_MAX_BYTES {
+        return TruncatedToolOutput {
+            text: raw.clone(),
+            was_truncated: false,
+            original_bytes: orig_bytes,
+            original_lines: orig_lines,
+        }
+    }
+    let cap_bytes = std.num.min(orig_bytes, TOOL_OUTPUT_MAX_BYTES)
+    let safe_end = raw.floor_char_boundary(cap_bytes)
+    let slice = raw[0u64..safe_end].clone()
+    let kept_lines = slice.lines()
+    let final_slice = if kept_lines.len() > TOOL_OUTPUT_MAX_LINES {
+        let head = Vec.with_capacity<str>(TOOL_OUTPUT_MAX_LINES)
+        for i in 0u64..TOOL_OUTPUT_MAX_LINES { head.push(kept_lines[i].clone()) }
+        std.text.join(head, "\n")
+    } else {
+        slice
+    }
+    let notice = "\n...[truncated: $orig_lines lines / $orig_bytes bytes; full output spilled to $spill_path_hint]"
+    TruncatedToolOutput {
+        text: "$final_slice$notice",
+        was_truncated: true,
+        original_bytes: orig_bytes,
+        original_lines: orig_lines,
+    }
+}

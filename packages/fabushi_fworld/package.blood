@@ -1,0 +1,12 @@
+/// Pure-Blood `.fworld` v2 (`FBWLD002`) binary 3D world engine:
+/// header/mesh/vertex/instance/light/camera-spline codec, O(1) spatial light grid,
+/// 24 procedural PBR materials, tile-binned CPU 3D rasterizer, and 14-world catalog (`caps: []`).
+Package {
+    name: "fabushi_fworld"
+    version: "4.0.0-beta.1"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "fabushi_core", source: .Path { path: "../fabushi_core" } }
+    ]
+}

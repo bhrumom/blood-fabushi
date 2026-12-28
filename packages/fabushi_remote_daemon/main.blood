@@ -1,0 +1,109 @@
+/// Entrypoint for `fabushi-remote-daemon`.
+namespace fabushi_remote_daemon
+
+priv fn parse_cli_config(args: Vec<str>) -> (DaemonConfig, bool) {
+    let cfg: DaemonConfig = DaemonConfig {}
+    let show_help: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--help" || arg == "-h" {
+            show_help = true
+            i += 1u64
+        } else if arg == "--guest-mode" {
+            cfg.mode = .Guest
+            i += 1u64
+        } else if arg == "--host-mode" {
+            cfg.mode = .Host
+            i += 1u64
+        } else if arg == "--host" && i + 1u64 < args.len() {
+            cfg.host = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--port" && i + 1u64 < args.len() {
+            let p_opt: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            if p_opt is .Some(p) && p <= 65535u64 {
+                cfg.port = p.to_u16()
+            }
+            i += 2u64
+        } else if arg == "--token" && i + 1u64 < args.len() {
+            cfg.bearer_token = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--socket" && i + 1u64 < args.len() {
+            cfg.unix_socket = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--workspace" && i + 1u64 < args.len() {
+            cfg.workspace_root = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    (cfg, show_help)
+}
+
+priv fn make_store_mutex(cfg: DaemonConfig, now_ms: u64) -> std.sync.Mutex<RemoteDaemonState> {
+    std.sync.Mutex.new<RemoteDaemonState>(RemoteDaemonState.new(cfg, now_ms))
+}
+
+pub layer MemoryDaemonStore(cfg: DaemonConfig, now_ms: u64): DaemonStore {
+    let st: std.sync.Mutex<RemoteDaemonState> = make_store_mutex(cfg, now_ms)
+
+    fn handle_request(mut req: http.Request, req_now_ms: u64) -> http.Response {
+        std.sync.Mutex.with<RemoteDaemonState, http.Response>(st, |mut state: RemoteDaemonState| -> http.Response {
+            handle_daemon_state_request(mut state, mut req, req_now_ms)
+        })
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        let (cfg, show_help): (DaemonConfig, bool) = parse_cli_config(args)
+        if show_help {
+            let _ = try std.sys.Stdio.write_out(
+                "fabushi-remote-daemon ${fabushi_core.APP_VERSION}\nUsage: fabushi-remote-daemon [--guest-mode|--host-mode] [--host IP] [--port PORT] [--token SECRET] [--socket PATH]\n"
+            )
+            return 0u8
+        }
+        if cfg.bearer_token.len == 0u64 {
+            if std.sys.Env.var("FABUSHI_REMOTE_TOKEN") is .Some(env_tok) {
+                cfg.bearer_token = env_tok
+            }
+        }
+        let valid: Option<DaemonConfigError> = try {
+            validate_daemon_config(cfg.clone())?
+            Option.None
+        } catch {
+            err => Option.Some(err)
+        }
+        if valid is .Some(_) {
+            std.sys.Stdio.eprintln("error: non-loopback bind requires --token (min 16 chars) or FABUSHI_REMOTE_TOKEN")
+            return 2u8
+        }
+        let now_ms: u64 = (std.sys.Clock.wall().ns / 1_000_000i64).to_u64()
+        let addr_u32: u32 = if cfg.host == "0.0.0.0" { http.ANY_ADDR } else { http.LOOPBACK }
+        let port: u16 = cfg.port
+        std.sys.Stdio.eprintln("fabushi-remote-daemon ${fabushi_core.APP_VERSION} listening on ${cfg.host}:${port}")
+        provide { MemoryDaemonStore(cfg, now_ms), DaemonApp } {
+            let run_res: Option<str> = try {
+                let listener: std.os.Fd = http.listen_on(addr_u32, port)?
+                defer { let _ = try std.sys.Net.close(move listener) }
+                let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term])?
+                defer { let _ = try signals.close() }
+                http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+                Option.None
+            } catch {
+                std.sys.IoError { .. } => Option.Some("network or signal I/O error"),
+                err => {
+                    std.sys.Stdio.eprintln("fabushi-remote-daemon route error: ${err}")
+                    Option.Some("route configuration error")
+                }
+            }
+            if run_res is .Some(msg) {
+                std.sys.Stdio.eprintln("fabushi-remote-daemon error: ${msg}")
+                return 1u8
+            }
+        }
+        0u8
+    }
+}

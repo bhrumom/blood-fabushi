@@ -1,0 +1,80 @@
+/// Presence statuses and all 15 real-time typing/chat action statuses.
+namespace fabushi_core
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum UserStatus {
+    Online { expires_at_ms: i64 },
+    Offline { was_online_ms: i64 },
+    Recently,
+    LastWeek,
+    LastMonth,
+    LongAgo,
+    Hidden,
+}
+
+pub fn UserStatus.is_online_at(s: UserStatus, now_ms: i64) -> bool {
+    match s {
+        .Online { expires_at_ms } => now_ms < expires_at_ms,
+        _ => false,
+    }
+}
+
+/// All 15 upstream chat activity indicators.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum TypingStatus {
+    Typing,
+    RecordAudio,
+    UploadAudio,
+    RecordVideo,
+    UploadVideo,
+    RecordRound,
+    UploadRound,
+    UploadPhoto,
+    UploadDocument,
+    ChooseLocation,
+    ChooseContact,
+    ChooseSticker,
+    PlayGame,
+    Speaking,
+    Cancel,
+}
+
+pub fn TypingStatus.label_en(t: TypingStatus) -> str {
+    match t {
+        .Typing => "typing...",
+        .RecordAudio => "recording voice...",
+        .UploadAudio => "sending audio...",
+        .RecordVideo => "recording video...",
+        .UploadVideo => "sending video...",
+        .RecordRound => "recording video note...",
+        .UploadRound => "sending video note...",
+        .UploadPhoto => "sending photo...",
+        .UploadDocument => "sending file...",
+        .ChooseLocation => "choosing location...",
+        .ChooseContact => "choosing contact...",
+        .ChooseSticker => "choosing sticker...",
+        .PlayGame => "playing game...",
+        .Speaking => "speaking...",
+        .Cancel => "",
+    }
+}
+
+pub fn TypingStatus.label_zh(t: TypingStatus) -> str {
+    match t {
+        .Typing => "正在输入...",
+        .RecordAudio => "正在录制语音...",
+        .UploadAudio => "正在发送音频...",
+        .RecordVideo => "正在录制视频...",
+        .UploadVideo => "正在发送视频...",
+        .RecordRound => "正在录制圆视频...",
+        .UploadRound => "正在发送圆视频...",
+        .UploadPhoto => "正在发送图片...",
+        .UploadDocument => "正在发送文件...",
+        .ChooseLocation => "正在选择位置...",
+        .ChooseContact => "正在选择联系人...",
+        .ChooseSticker => "正在选择贴纸...",
+        .PlayGame => "正在玩游戏...",
+        .Speaking => "正在讲话...",
+        .Cancel => "",
+    }
+}

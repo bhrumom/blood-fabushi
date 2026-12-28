@@ -1,0 +1,288 @@
+/// CUA 3.0 Freefall + NOCA Fusion, OpenCode Coding Ops (Build/Plan/Explore, Snapshots, `/goal`),
+/// Group Multi-Agent Floor/LoopBudget Coordination, and At-Most-Once MCP Dispatch Ledger.
+namespace fabushi_harness
+
+pub const CUA_MAX_ZOOM_SOURCE_PIXELS: u64 = 64_000_000u64
+pub const CUA_MAX_ZOOM_OUTPUT_DIM: u32 = 2_048u32
+pub const TRANSFER_CHUNK_BYTES: u64 = 262_144u64
+pub const TRANSFER_MAX_BYTES: u64 = 1_073_741_824u64
+pub const TRANSFER_MAX_ENTRIES: u64 = 10_000u64
+pub const GOAL_MAX_ROUNDS: u32 = 50u32
+pub const GOAL_MAX_STALLS: u32 = 3u32
+pub const DEFAULT_MAX_LOOP_HOPS: u32 = 5u32
+pub const MCP_MAX_JSON_DEPTH: u32 = 128u32
+
+// --- CUA 3.0 Freefall 4-Mode FSM + 12-Language Stop Detector ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum CuaInteractionMode {
+    DryRun,
+    Guide,
+    Background,
+    Drive,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct CuaSessionState {
+    pub mode: CuaInteractionMode = .DryRun,
+    pub mode_epoch: u64 = 1u64,
+    pub drive_consent_granted: bool = false,
+    pub resource_epoch: u64 = 1u64,
+}
+
+pub fn CuaSessionState.transition(mut s: CuaSessionState, next: CuaInteractionMode) fails { fabushi_core.FabushiError } {
+    if next == .Drive && !s.drive_consent_granted {
+        fail fabushi_core.FabushiError.PermissionDenied { message: "CUA Drive mode requires explicit user consent" }
+    }
+    if s.mode != next {
+        s.mode = next
+        s.mode_epoch += 1u64
+    }
+}
+
+/// Detects emergency stop phrases across 12 languages (EN/ZH/JA/KO/ES/FR/DE/PT/RU/AR/HI/IT).
+pub fn is_emergency_stop_phrase(text: str) -> bool {
+    let lo = fabushi_core.ascii_lower(text.trim())
+    lo == "stop" || lo == "halt" || lo == "abort" || lo == "cancel"
+        || text.contains("停止") || text.contains("暂停") || text.contains("取消")
+        || text.contains("止めて") || text.contains("停止して")
+        || text.contains("멈춰") || text.contains("중지")
+        || lo == "detente" || lo == "parar" || lo == "arrete" || lo == "stopp" || lo == "pare" || text.contains("стоп") || text.contains("توقف") || text.contains("रुको") || lo == "ferma"
+}
+
+// --- NOCA Optimistic Concurrency StateTxn & Crash-Safe Idempotency Ledger ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct StateHeader {
+    pub root_id: u64,
+    pub root_generation: u64,
+    pub resource_epoch: u64,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum IdempotencyEntryState {
+    InFlight,
+    Completed,
+    OwnerLostTombstone,
+}
+
+/// Verifies `expected.resource_epoch == current.resource_epoch` (returns `409 StateStale` on mismatch).
+pub fn commit_state_txn(mut current: StateHeader, expected: StateHeader) -> StateHeader fails { fabushi_core.FabushiError } {
+    if current.root_id != expected.root_id || current.root_generation != expected.root_generation {
+        fail fabushi_core.FabushiError.StateStale {
+            expected_epoch: expected.resource_epoch,
+            actual_epoch: current.resource_epoch,
+        }
+    }
+    if current.resource_epoch != expected.resource_epoch {
+        fail fabushi_core.FabushiError.StateStale {
+            expected_epoch: expected.resource_epoch,
+            actual_epoch: current.resource_epoch,
+        }
+    }
+    current.resource_epoch += 1u64
+    current
+}
+
+// --- Lossless Visual Zoom Coordinate Remapper (64 MP bomb guard + anti-nested-zoom) ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct VisualZoomRequest {
+    pub src_w: u32,
+    pub src_h: u32,
+    pub crop_x: u32,
+    pub crop_y: u32,
+    pub crop_w: u32,
+    pub crop_h: u32,
+    pub out_w: u32,
+    pub out_h: u32,
+    pub source_already_zoomed: bool = false,
+}
+
+pub fn validate_visual_zoom(req: VisualZoomRequest) fails { fabushi_core.FabushiError } {
+    if req.source_already_zoomed {
+        fail fabushi_core.FabushiError.Validation { message: "Nested zoom_screenshot on an already zoomed image is forbidden" }
+    }
+    let total_px = req.src_w.to_u64() * req.src_h.to_u64()
+    if total_px == 0u64 || total_px > CUA_MAX_ZOOM_SOURCE_PIXELS {
+        fail fabushi_core.FabushiError.Validation { message: "Source screenshot exceeds 64 MP safety limit" }
+    }
+    if req.crop_w == 0u32 || req.crop_h == 0u32 || req.crop_x + req.crop_w > req.src_w || req.crop_y + req.crop_h > req.src_h {
+        fail fabushi_core.FabushiError.Validation { message: "Crop rectangle out of source bounds" }
+    }
+    if req.out_w == 0u32 || req.out_h == 0u32 || req.out_w > CUA_MAX_ZOOM_OUTPUT_DIM || req.out_h > CUA_MAX_ZOOM_OUTPUT_DIM {
+        fail fabushi_core.FabushiError.Validation { message: "Zoom output dimensions exceed 2048px cap" }
+    }
+}
+
+/// Maps a point `(zx, zy)` in the zoomed screenshot accurately back to original screen coordinates.
+pub fn remap_zoom_coord(req: VisualZoomRequest, zx: f32, zy: f32) -> (f32, f32) {
+    let sx = req.crop_w.to_f32() / std.num.max(req.out_w, 1u32).to_f32()
+    let sy = req.crop_h.to_f32() / std.num.max(req.out_h, 1u32).to_f32()
+    (req.crop_x.to_f32() + zx * sx, req.crop_y.to_f32() + zy * sy)
+}
+
+// --- Staged File Transfer Broker (mandatory approval on overwrite == true) ---
+
+pub fn validate_staged_transfer(
+    relative_path: str,
+    total_bytes: u64,
+    entry_count: u64,
+    overwrite: bool,
+    explicit_overwrite_approved: bool,
+) fails { fabushi_core.FabushiError } {
+    let path_v = fabushi_policy.validate_confined_relative_path(relative_path)
+    if !path_v.is_allowed() {
+        fail fabushi_core.FabushiError.PermissionDenied { message: "Staged transfer path rejected: $relative_path" }
+    }
+    if relative_path.contains(".stage-") || relative_path.contains(".backup-") {
+        fail fabushi_core.FabushiError.PermissionDenied { message: "Reserved staging/backup directory name rejected" }
+    }
+    if total_bytes > TRANSFER_MAX_BYTES || entry_count > TRANSFER_MAX_ENTRIES {
+        fail fabushi_core.FabushiError.Validation { message: "Transfer exceeds 1 GiB or 10,000 entry ceiling" }
+    }
+    if overwrite && !explicit_overwrite_approved {
+        fail fabushi_core.FabushiError.ApprovalRequired {
+            gate_id: "transfer_overwrite",
+            reason: "overwrite=true requires mandatory explicit human approval (cannot be pre-approved)",
+        }
+    }
+}
+
+// --- Model-Free Lite Mode Direct-Control Route Allowlist ---
+
+pub fn is_lite_mode_route_allowed(path: str) -> bool {
+    path.starts_with("/api/v1/fabushi/computer/lite/")
+        || path == "/health"
+        || path == "/ready"
+        || path == "/api/v1/status"
+}
+
+// --- OpenCode Agent Modes (`Build`/`Plan`/`Explore`), `/goal` Judge, Group Coordination & MCP Dispatch Ledger ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum AgentMode {
+    Build,
+    Plan,
+    Explore,
+}
+
+/// Enforces `Plan` and `Explore` read-only file write boundaries (`OC-F22`).
+pub fn agent_mode_allows_write(mode: AgentMode, target_path: str) -> bool {
+    match mode {
+        .Build => true,
+        .Plan => target_path.starts_with(".fabushi/plans/") || target_path.starts_with("PRD/"),
+        .Explore => false,
+    }
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct GoalLoopState {
+    pub round: u32 = 0u32,
+    pub consecutive_stalls: u32 = 0u32,
+    pub paused: bool = false,
+    pub achieved: bool = false,
+}
+
+pub fn GoalLoopState.step(mut g: GoalLoopState, made_progress: bool, goal_met: bool) {
+    if g.paused || g.achieved { return }
+    g.round += 1u32
+    if goal_met {
+        g.achieved = true
+        return
+    }
+    if made_progress { g.consecutive_stalls = 0u32 } else { g.consecutive_stalls += 1u32 }
+    if g.round >= GOAL_MAX_ROUNDS || g.consecutive_stalls >= GOAL_MAX_STALLS {
+        g.paused = true
+    }
+}
+
+/// Group Multi-Agent Anti-Bot-Loop Budget (`max_hops = 5`).
+@derive(Copy, std.Eq, std.Show)
+pub struct LoopBudget {
+    pub hops_used: u32 = 0u32,
+    pub max_hops: u32 = DEFAULT_MAX_LOOP_HOPS,
+}
+
+pub fn LoopBudget.try_consume_hop(mut b: LoopBudget) -> bool {
+    if b.hops_used >= b.max_hops { return false }
+    b.hops_used += 1u32
+    true
+}
+
+pub fn LoopBudget.reset_on_human_message(mut b: LoopBudget) {
+    b.hops_used = 0u32
+}
+
+// --- At-Most-Once MCP Dispatch Ledger (NOCA Fusion) + Strict JSON Depth Guard ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum McpDispatchPhase {
+    Pending,
+    Authorized,
+    Dispatching,
+    Completed,
+    Unknown,
+}
+
+pub struct McpDispatchLedger {
+    priv states: Map<str, McpDispatchPhase>,
+    priv cached_results: Map<str, str>,
+}
+
+pub fn McpDispatchLedger.new() -> McpDispatchLedger {
+    McpDispatchLedger {
+        states: Map.new<str, McpDispatchPhase>(),
+        cached_results: Map.new<str, str>(),
+    }
+}
+
+/// Checks JSON nesting depth <= 128 before dispatching to MCP servers.
+pub fn validate_json_depth(json: str) -> bool {
+    let depth: u32 = 0u32
+    let in_str = false
+    let escaped = false
+    for i in 0u64..json.len() {
+        let b = json.byte(i)
+        if in_str {
+            if escaped { escaped = false }
+            else if b == 92u8 { escaped = true }
+            else if b == 34u8 { in_str = false }
+            continue
+        }
+        if b == 34u8 { in_str = true }
+        else if b == 123u8 || b == 91u8 {
+            depth += 1u32
+            if depth > MCP_MAX_JSON_DEPTH { return false }
+        } else if (b == 125u8 || b == 93u8) && depth > 0u32 {
+            depth -= 1u32
+        }
+    }
+    true
+}
+
+/// Begins an at-most-once MCP dispatch: replays cached `Completed`, rejects `Dispatching`/`Unknown`
+/// without auto-replaying side effects!
+pub fn McpDispatchLedger.begin_dispatch(mut l: McpDispatchLedger, call_id: str) -> Option<str> fails { fabushi_core.FabushiError } {
+    if l.states.lookup(call_id) is .Some(phase) {
+        match phase {
+            .Completed => return l.cached_results.get_cloned(call_id),
+            .Dispatching | .Unknown => fail fabushi_core.FabushiError.StateStale { expected_epoch: 1u64, actual_epoch: 0u64 },
+            _ => (),
+        }
+    }
+    l.states.insert(call_id.clone(), .Dispatching)
+    .None
+}
+
+pub fn McpDispatchLedger.finish_dispatch(mut l: McpDispatchLedger, call_id: str, result_json: str) {
+    l.states.insert(call_id.clone(), .Completed)
+    l.cached_results.insert(call_id.clone(), result_json.clone())
+}
+
+/// On server restart, marks any interrupted `Dispatching` call as `Unknown` (never auto-replayed).
+pub fn McpDispatchLedger.recover_after_crash(mut l: McpDispatchLedger, call_id: str) {
+    if l.states.lookup(call_id) == .Some(.Dispatching) {
+        l.states.insert(call_id.clone(), .Unknown)
+    }
+}

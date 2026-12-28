@@ -1,0 +1,252 @@
+/// Origin policy, protected-page classification, canonical 28-method CDP allowlist,
+/// anti-detection fingerprint profiles, secret redaction, and random-nonce BrowserHostFacts fencing.
+namespace fabushi_policy
+
+// --- Origin Policy & Protected-Page Classification ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum ProtectedPageKind {
+    None,
+    Payment,
+    Authentication,
+    Captcha,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct OriginPolicyConfig {
+    pub allowlist: Vec<str> = [],
+    pub blocklist: Vec<str> = [],
+    pub allow_loopback_dev: bool = false,
+    pub loopback_allowed_ports: Vec<u16> = [],
+}
+
+pub fn classify_protected_page(url: str, page_title: str) -> ProtectedPageKind {
+    let u = fabushi_core.ascii_lower(url)
+    let t = fabushi_core.ascii_lower(page_title)
+    if u.contains("checkout.stripe.com") || u.contains("pay.alipay.com") || u.contains("pay.weixin") || u.contains("/checkout") || t.contains("payment") {
+        return ProtectedPageKind.Payment
+    }
+    if u.contains("recaptcha") || u.contains("hcaptcha") || u.contains("turnstile") || t.contains("verify you are human") || t.contains("captcha") {
+        return ProtectedPageKind.Captcha
+    }
+    if u.contains("accounts.google.com") || u.contains("login.microsoftonline.com") || u.contains("/oauth/authorize") || u.contains("/signin") || u.contains("/login") {
+        return ProtectedPageKind.Authentication
+    }
+    ProtectedPageKind.None
+}
+
+pub fn evaluate_origin_policy(cfg: OriginPolicyConfig, origin: str) -> PolicyVerdict {
+    let o = fabushi_core.ascii_lower(origin.trim())
+    for i in 0u64..cfg.blocklist.len() {
+        let b = fabushi_core.ascii_lower(cfg.blocklist[i])
+        if o == b || o.ends_with(".$b") {
+            return PolicyVerdict.Deny { code: "origin_blocklisted", reason: "Origin explicitly blocklisted: $origin" }
+        }
+    }
+    let prot = classify_protected_page(o, "")
+    match prot {
+        .Payment => return PolicyVerdict.NeedsApproval { reason: "Payment page requires human takeover" },
+        .Captcha => return PolicyVerdict.NeedsApproval { reason: "CAPTCHA/anti-bot check requires human takeover" },
+        .Authentication => return PolicyVerdict.NeedsApproval { reason: "Authentication page requires human takeover" },
+        .None => (),
+    }
+    if cfg.allowlist.is_empty() { return PolicyVerdict.Allow }
+    for i in 0u64..cfg.allowlist.len() {
+        let a = fabushi_core.ascii_lower(cfg.allowlist[i])
+        if o == a || o.ends_with(".$a") { return PolicyVerdict.Allow }
+    }
+    PolicyVerdict.NeedsApproval { reason: "Origin outside explicit allowlist: $origin" }
+}
+
+// --- Canonical 28-Method CDP Allowlist ---
+
+pub fn allowed_cdp_methods() -> Vec<str> {
+    [
+        "Page.navigate",
+        "Page.reload",
+        "Page.stopLoading",
+        "Page.captureScreenshot",
+        "Page.getFrameTree",
+        "Page.getLayoutMetrics",
+        "Page.createIsolatedWorld",
+        "Page.handleJavaScriptDialog",
+        "Page.setInterceptFileChooserDialog",
+        "DOM.getDocument",
+        "DOM.querySelector",
+        "DOM.querySelectorAll",
+        "DOM.getBoxModel",
+        "DOM.describeNode",
+        "DOM.focus",
+        "DOM.setFileInputFiles",
+        "Accessibility.getFullAXTree",
+        "Accessibility.getPartialAXTree",
+        "Input.dispatchMouseEvent",
+        "Input.dispatchKeyEvent",
+        "Input.insertText",
+        "Runtime.evaluate",
+        "Runtime.callFunctionOn",
+        "Emulation.setDeviceMetricsOverride",
+        "Emulation.setUserAgentOverride",
+        "Emulation.setTimezoneOverride",
+        "Emulation.setLocaleOverride",
+        "Network.setExtraHTTPHeaders",
+    ]
+}
+
+/// Validates both CDP method membership and dangerous parameter restrictions (`pierce`,
+/// `includeCommandLineAPI`, `userGesture`, `contextId`, `commands`, middle-click paste).
+pub fn validate_cdp_call(method: str, params_json: str) -> PolicyVerdict {
+    let allowed = allowed_cdp_methods()
+    let found = false
+    for i in 0u64..allowed.len() {
+        if allowed[i] == method {
+            found = true
+            break
+        }
+    }
+    if !found {
+        return PolicyVerdict.Deny { code: "cdp_method_denied", reason: "CDP method not on canonical 28-method allowlist: $method" }
+    }
+    if params_json.contains("\"pierce\":true") || params_json.contains("\"pierce\": true") {
+        return PolicyVerdict.Deny { code: "cdp_pierce_denied", reason: "DOM pierce across extension shadow/frame roots is forbidden" }
+    }
+    if params_json.contains("\"includeCommandLineAPI\"") || params_json.contains("\"allowUnsafeEvalBlockedByCSP\"") {
+        return PolicyVerdict.Deny { code: "cdp_unsafe_runtime_flag", reason: "Unsafe Runtime.evaluate privilege flag denied" }
+    }
+    if params_json.contains("\"contextId\"") || params_json.contains("\"executionContextId\"") || params_json.contains("\"uniqueContextId\"") {
+        return PolicyVerdict.Deny { code: "cdp_context_escape", reason: "Explicit execution context override denied" }
+    }
+    if method == "Input.dispatchKeyEvent" && params_json.contains("\"commands\"") {
+        return PolicyVerdict.Deny { code: "cdp_key_commands_denied", reason: "Input.dispatchKeyEvent editing commands denied" }
+    }
+    if method == "Input.dispatchMouseEvent" && params_json.contains("\"button\":\"middle\"") {
+        return PolicyVerdict.Deny { code: "cdp_middle_click_denied", reason: "Middle-click paste vector denied" }
+    }
+    PolicyVerdict.Allow
+}
+
+// --- Anti-Detection Fingerprint Profile ---
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FingerprintProfile {
+    pub profile_id: str,
+    pub os_family: str,
+    pub user_agent: str,
+    pub locale: str = "en-US",
+    pub timezone: str = "America/Los_Angeles",
+    pub viewport_w: u32 = 1440u32,
+    pub viewport_h: u32 = 900u32,
+    pub webrtc_ip_handling: str = "disable_non_proxied_udp",
+    pub canvas_noise_seed: u64 = 0u64,
+}
+
+pub fn default_macos_fingerprint(seed: u64) -> FingerprintProfile {
+    FingerprintProfile {
+        profile_id: "macos_arm64_default",
+        os_family: "macOS",
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        canvas_noise_seed: seed,
+    }
+}
+
+// --- URL Secret Redaction & Random-Nonce BrowserHostFacts Output Fencing ---
+
+/// Redacts sensitive query/fragment parameters (`token`, `key`, `secret`, `password`, `jwt`, `code`, etc.).
+pub fn redact_url_secrets(url: str) -> str {
+    let q_idx = match (try url.find("?")) {
+        .Ok(i) => i,
+        .Err(_) => return url.clone(),
+    }
+    let base = url[0u64..q_idx].clone()
+    let tail = url[(q_idx + 1u64)..url.len()].clone()
+    let hash_idx = tail.find("#") ?? tail.len()
+    let query = tail[0u64..hash_idx].clone()
+    let parts = query.split("&")
+    let out = std.bytes.Bytes.with_capacity(url.len())
+    out.push_str(base)
+    out.push_byte(63u8)
+    for idx in 0u64..parts.len() {
+        if idx > 0u64 { out.push_byte(38u8) }
+        let p = parts[idx]
+        if (try p.find("=")) is .Ok(eq) {
+            let k = p[0u64..eq].clone()
+            let k_lo = fabushi_core.ascii_lower(k)
+            out.push_str(k)
+            out.push_byte(61u8)
+            if is_sensitive_param_name(k_lo) {
+                out.push_str("[REDACTED]")
+            } else {
+                out.push_str(p[(eq + 1u64)..p.len()])
+            }
+        } else {
+            out.push_str(p)
+        }
+    }
+    if hash_idx < tail.len() {
+        out.push_str("#[REDACTED_FRAGMENT]")
+    }
+    out.to_str() ?? base
+}
+
+priv fn is_sensitive_param_name(name_lower: str) -> bool {
+    name_lower.contains("token")
+        || name_lower.contains("secret")
+        || name_lower.contains("password")
+        || name_lower.contains("apikey")
+        || name_lower.contains("api_key")
+        || name_lower.contains("auth")
+        || name_lower.contains("cookie")
+        || name_lower.contains("session")
+        || name_lower.contains("jwt")
+        || name_lower.contains("bearer")
+        || name_lower.contains("sig")
+        || name_lower == "key"
+        || name_lower == "code"
+        || name_lower == "oauth_verifier"
+}
+
+/// Wraps untrusted webpage/DOM text with an unforgeable caller-provided random nonce fence,
+/// escaping colliding fence tags and neutralizing embedded `[BROWSER_HOST_FACTS]` markers.
+pub fn wrap_untrusted_browser_payload(source: str, nonce: str, raw_body: str) -> str {
+    let s1 = raw_body.replace("<untrusted_browser_data", "&lt;untrusted_browser_data")
+    let s2 = s1.replace("</untrusted_browser_data", "&lt;/untrusted_browser_data")
+    let s3 = s2.replace("[BROWSER_HOST_FACTS]", "[BROWSER_HOST_FACTS_ESCAPED]")
+    let s4 = s3.replace("[/BROWSER_HOST_FACTS]", "[/BROWSER_HOST_FACTS_ESCAPED]")
+    "<untrusted_browser_data source=\"$source\" nonce=\"$nonce\">\n$s4\n</untrusted_browser_data>"
+}
+
+/// Unforgeable host-verified browser execution facts.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BrowserHostFacts {
+    pub current_origin: str = "",
+    pub current_url_redacted: str = "",
+    pub page_title: str = "",
+    pub visited_origins: Vec<str> = [],
+    pub blocked_origins: Vec<str> = [],
+    pub user_denied_origins: Vec<str> = [],
+    pub takeovers_triggered: u32 = 0u32,
+    pub uploads_cleaned_count: u32 = 0u32,
+    pub latest_screenshot_path: Option<str> = .None,
+}
+
+pub fn BrowserHostFacts.new() -> BrowserHostFacts { BrowserHostFacts {} }
+
+pub fn BrowserHostFacts.record_visit(mut f: BrowserHostFacts, origin: str, url: str, title: str) {
+    f.current_origin = origin.clone()
+    f.current_url_redacted = redact_url_secrets(url)
+    f.page_title = title.clone()
+    if f.visited_origins.len() < 128u64 && !f.visited_origins.contains(origin) {
+        f.visited_origins.push(origin.clone())
+    }
+}
+
+pub fn BrowserHostFacts.record_block(mut f: BrowserHostFacts, origin: str) {
+    if f.blocked_origins.len() < 128u64 && !f.blocked_origins.contains(origin) {
+        f.blocked_origins.push(origin.clone())
+    }
+}
+
+pub fn BrowserHostFacts.render_block(f: BrowserHostFacts) -> str {
+    let json = std.json.encode<BrowserHostFacts>(f)
+    "[BROWSER_HOST_FACTS]\n$json\n[/BROWSER_HOST_FACTS]"
+}

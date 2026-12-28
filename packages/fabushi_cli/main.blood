@@ -1,0 +1,37 @@
+/// Entrypoint for `fabushi-cli`.
+namespace fabushi_cli
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        let (opts, pos): (CliGlobalOptions, Vec<str>) = parse_global_args(args)
+        if opts.token.len == 0u64 {
+            if std.sys.Env.var("FABUSHI_TOKEN") is .Some(t) {
+                opts.token = t
+            }
+        }
+        if opts.server_url == fabushi_core.DEFAULT_SERVER_URL {
+            if std.sys.Env.var("FABUSHI_SERVER_URL") is .Some(u) {
+                opts.server_url = u
+            }
+        }
+        if pos.len() >= 2u64 && pos[0u64] == "mcp" && pos[1u64] == "serve-stdio" {
+            return run_mcp_stdio_server()
+        }
+        let cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+            allow_http: true,
+            allow_private_ips: true,
+            ..http.ClientFetchConfig.default()
+        }
+        provide { http.DnsLookup, http.ClientFetch(cfg) } {
+            let res: CliOutput = execute_cli(opts, pos)
+            if res.stdout.len > 0u64 {
+                let _ = try std.sys.Stdio.write_out(res.stdout)
+            }
+            if res.stderr.len > 0u64 {
+                std.sys.Stdio.eprintln(res.stderr)
+            }
+            res.exit_code
+        }
+    }
+}

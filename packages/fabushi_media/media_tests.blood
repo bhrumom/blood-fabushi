@@ -1,0 +1,43 @@
+/// Unit tests for fabushi_media: 5-bit waveform round-trip, HTTP 206 Range, multipart/form-data, and CAS.
+namespace fabushi_media
+
+test "5-bit voice waveform packs and unpacks accurately" {
+    let bars: Vec<u8> = [0u8, 15u8, 31u8, 7u8, 24u8, 31u8, 1u8, 16u8]
+    let packed = encode_waveform_5bit(bars.view_of())
+    assert packed.len() == 5u64
+    let unpacked = decode_waveform_5bit(packed.view_of(), 8u64)
+    assert unpacked.len() == 8u64
+    assert unpacked[0u64] < 0.01 && unpacked[2u64] > 0.99
+}
+
+test "RFC 7233 HTTP 206 Range handles closed, open-ended, and suffix ranges" {
+    let r1 = parse_http_range("bytes=0-99", 1000u64)?
+    assert r1.start == 0u64 && r1.end_inclusive == 99u64 && r1.content_length() == 100u64
+    assert r1.content_range_header() == "bytes 0-99/1000"
+
+    let r2 = parse_http_range("bytes=500-", 1000u64)?
+    assert r2.start == 500u64 && r2.end_inclusive == 999u64
+
+    let r3 = parse_http_range("bytes=-128", 1000u64)?
+    assert r3.start == 872u64 && r3.end_inclusive == 999u64
+}
+
+test "RFC 7578 multipart/form-data parser extracts files and form fields cleanly" {
+    let ct = "multipart/form-data; boundary=----FabushiBound"
+    assert extract_multipart_boundary(ct) == .Some("----FabushiBound")
+    let raw = "------FabushiBound\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\nHello\r\n------FabushiBound\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nDATA123\r\n------FabushiBound--\r\n"
+    let fields = parse_multipart("----FabushiBound", std.bytes.of_str(raw).view_of())?
+    assert fields.len() == 2u64
+    assert fields[0u64].name == "caption" && std.bytes.to_str(fields[0u64].data.view_of())? == "Hello"
+    assert fields[1u64].filename == .Some("a.txt") && fields[1u64].content_type == "text/plain"
+}
+
+test "SHA-256 CAS stores and retrieves content-addressed objects under MemFs" {
+    provide { std.sys.MemFs } {
+        let payload = std.bytes.of_str("fabushi-media-blob")
+        let (hex, path) = cas_put_bytes("/data/media", payload.view_of())?
+        assert hex.len() == 64u64 && std.sys.Fs.exists(path)?
+        let read_back = std.sys.Fs.read(path)?
+        assert std.bytes.eq(read_back.view_of(), payload.view_of())
+    }
+}

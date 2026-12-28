@@ -1,0 +1,74 @@
+/// Unit tests for fabushi_subscription plans, 3-window Go allowance, 2-phase ledger,
+/// Stripe/WeChat payment crypto, scoped API keys, and strictest budget policies.
+namespace fabushi_subscription
+
+test "Plan catalog and transparent credit fee calculation match spec" {
+    let plans = catalog_plans()
+    assert plans.len() == 5u64
+    // $10.00 top-up -> 4.6% ($0.46) + $0.31 = $10.77
+    assert compute_credit_topup_total_cents(1000u64) == 1077u64
+}
+
+test "3-window Go allowance routes Go -> Extra Usage overflow -> LimitExceeded" {
+    let win = GoAllowanceWindow.for_tier(.Go, 1u32)
+    assert evaluate_go_allowance(win, 50_000u64, 500_000u64, false, 0u64, 1_000i64) == .AllowedFromGo
+    win.used_5h_ppm = 190_000u64
+    win.reset_5h_ms = 61_000i64
+    let overflow = evaluate_go_allowance(win, 20_000u64, 250_000u64, true, 1_000_000u64, 1_000i64)
+    assert overflow == .OverflowToExtraCredits { overflow_micro_usd: 250_000u64 }
+    let blocked = evaluate_go_allowance(win, 20_000u64, 250_000u64, false, 0u64, 1_000i64)
+    assert blocked == .LimitExceeded { limit_name: "go_5h", retry_after_secs: 60u64 }
+}
+
+test "Atomic 2-phase CreditLedger reserves, captures with refund, clamps overages, and releases" {
+    let ledger = CreditLedger.new(1_000_000u64)
+    let r1 = ledger.reserve("req-1", "ws-1", 400_000u64, 9_999i64)?
+    assert r1.reserved_micro_usd == 400_000u64
+    assert ledger.available_micro_usd == 600_000u64 && ledger.held_micro_usd == 400_000u64
+
+    // Idempotent duplicate reserve returns same reservation without double-debiting
+    let r1_dup = ledger.reserve("req-1", "ws-1", 400_000u64, 9_999i64)?
+    assert r1_dup.request_id == "req-1" && ledger.available_micro_usd == 600_000u64
+
+    // Capture less than reserved refunds delta cleanly
+    let c1 = ledger.capture("req-1", 150_000u64)?
+    assert c1.captured_micro_usd == 150_000u64
+    assert ledger.available_micro_usd == 850_000u64 && ledger.held_micro_usd == 0u64
+
+    // Release returns full hold
+    let _ = ledger.reserve("req-2", "ws-1", 200_000u64, 9_999i64)?
+    assert ledger.release("req-2")
+    assert ledger.available_micro_usd == 850_000u64
+}
+
+test "Stripe HMAC-SHA256 webhook verification, replay guard, scoped API key, and strictest budget" {
+    let secret = "whsec_test_secret_key"
+    let payload = r#"{"id":"evt_123","type":"checkout.session.completed"}"#
+    let header = sign_stripe_webhook(secret, 1_700_000_000i64, payload)
+    assert verify_stripe_webhook(secret, header, payload, 1_700_000_100i64)
+    assert !verify_stripe_webhook(secret, header, payload, 1_700_000_500i64)
+    assert !verify_stripe_webhook("wrong_secret", header, payload, 1_700_000_100i64)
+
+    let guard = WebhookReplayGuard.new()
+    assert guard.accept_once("evt_123")
+    assert !guard.accept_once("evt_123")
+
+    let raw_key = "fb_sk_live_0123456789abcdef"
+    let api_key = ScopedApiKey {
+        key_id: "k1",
+        workspace_id: "ws-1",
+        label: "CI Runner",
+        key_hash_hex: fabushi_core.hash_bearer_token(raw_key),
+        scope: .Restricted,
+        expires_at_ms: 5_000i64,
+    }
+    assert api_key.verify(raw_key, 4_000i64)
+    assert !api_key.verify(raw_key, 5_000i64)
+    assert !api_key.verify("fb_sk_wrong", 4_000i64)
+
+    let budgets: Vec<BudgetPolicy> = [
+        BudgetPolicy { id: "ws-cap", workspace_id: "ws-1", audience: .WorkspaceCombined, monthly_limit_micro_usd: 5_000_000u64, spent_micro_usd: 1_000_000u64 },
+        BudgetPolicy { id: "bot-cap", workspace_id: "ws-1", audience: .BotEach, monthly_limit_micro_usd: 200_000u64, spent_micro_usd: 180_000u64 },
+    ]
+    assert check_strictest_budget(budgets, 50_000u64) == .Some("bot-cap")
+}

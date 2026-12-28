@@ -1,0 +1,404 @@
+/// Comprehensive unit and workflow tests for `fabushi_community`:
+/// Wilson/Hot/Rising math, 64-dim embeddings + cosine similarity, 5-stage MMR For-You ranker,
+/// trigram Jaccard spam detection, materialized-path comment trees, Bot loop-hop & cooldown guard,
+/// and full CommunityEngine social/moderation/trending/search workflows.
+namespace fabushi_community
+
+test "Wilson lower bound, Reddit Hot score, and Rising score math invariants" {
+    // Wilson: zero votes -> 0.0; high confidence beats small 100% sample; downvotes lower score.
+    assert wilson_lower_bound(0u64, 0u64) == 0.0f64
+    let w_small = wilson_lower_bound(2u64, 0u64)
+    let w_large = wilson_lower_bound(100u64, 5u64)
+    let w_mixed = wilson_lower_bound(50u64, 50u64)
+    assert w_small > 0.0f64 && w_small < 1.0f64
+    assert w_large > w_small
+    assert w_large > w_mixed && w_mixed > 0.35f64
+
+    // Reddit Hot: more upvotes -> higher score; newer post beats older post; negative net lowers score.
+    let ts = 1_750_000_000i64
+    let hot_high = reddit_hot_score(500u64, 10u64, ts)
+    let hot_low = reddit_hot_score(5u64, 0u64, ts)
+    let hot_neg = reddit_hot_score(2u64, 50u64, ts)
+    let hot_newer = reddit_hot_score(5u64, 0u64, ts + 45_000i64)
+    assert hot_high > hot_low
+    assert hot_low > hot_neg
+    assert hot_newer > hot_low
+
+    // Rising: zero votes -> 0.0; fresh velocity beats stale larger counts; negative age is safe.
+    assert rising_score(0u64, 5.0f64) == 0.0f64
+    let rise_fresh = rising_score(25u64, 10.0f64)
+    let rise_stale = rising_score(25u64, 300.0f64)
+    let rise_old_big = rising_score(50u64, 1_440.0f64)
+    assert rise_fresh > rise_stale
+    assert rise_fresh > rise_old_big
+    assert rising_score(10u64, -5.0f64) > 0.0f64
+}
+
+test "64-dim hashed token embedding, cosine similarity, and user interest profile updates" {
+    let v_empty = embed_text_64("   !!!   ")
+    assert !embedding_is_nonzero(v_empty)
+    assert cosine_similarity_64(v_empty, v_empty) == 0.0f64
+
+    let v_systems_a = embed_text_64("Blood compiler systems programming zero-cost abstractions memory safety")
+    let v_systems_b = embed_text_64("Blood compiler systems programming memory safety benchmarks")
+    let v_cooking = embed_text_64("Sourdough baking olive oil rosemary garlic oven temperature")
+
+    // Deterministic & L2-normalized self-similarity == 1.0
+    let self_sim = cosine_similarity_64(v_systems_a, embed_text_64("Blood compiler systems programming zero-cost abstractions memory safety"))
+    assert self_sim > 0.9999f64 && self_sim <= 1.0001f64
+
+    let sim_related = cosine_similarity_64(v_systems_a, v_systems_b)
+    let sim_unrelated = cosine_similarity_64(v_systems_a, v_cooking)
+    assert sim_related > 0.50f64
+    assert sim_related > sim_unrelated + 0.35f64
+
+    // Interest profile update pulls viewer vector strongly toward engaged topics
+    let prof = UserInterestProfile.new("u-alice")
+    update_interest_profile(mut prof, "Blood compiler systems programming memory safety", 1.0f64, 1_000i64)
+    update_interest_profile(mut prof, "Zero-cost abstractions compiler backend optimization", 0.8f64, 2_000i64)
+    assert prof.sample_count == 2u64
+    assert prof.updated_at_ms == 2_000i64
+    assert cosine_similarity_64(prof.vector, v_systems_b) > cosine_similarity_64(prof.vector, v_cooking)
+}
+
+test "5-stage For-You feed ranker enforces visibility/safety filters and MMR author/community diversity" {
+    let now_ms = 1_750_000_000_000i64
+    let candidates: Vec<CommunityPost> = [
+        CommunityPost {
+            id: "p-a1",
+            community_slug: "systems",
+            author_id: "alice",
+            title: "Blood compiler SIMD dispatch deep dive",
+            body: "Systems programming compiler performance notes",
+            tags: ["blood", "compiler"],
+            upvotes: 80u64,
+            likes: 40u64,
+            created_at_ms: now_ms - 600_000i64,
+        },
+        CommunityPost {
+            id: "p-a2",
+            community_slug: "systems",
+            author_id: "alice",
+            title: "Blood compiler SIMD dispatch part two",
+            body: "Systems programming compiler performance follow-up",
+            tags: ["blood", "compiler"],
+            upvotes: 78u64,
+            likes: 38u64,
+            created_at_ms: now_ms - 500_000i64,
+        },
+        CommunityPost {
+            id: "p-b1",
+            community_slug: "gpu",
+            author_id: "bob",
+            title: "GPU compute shaders for pure-Blood UI rendering",
+            body: "Retained scene graph layout and shader batching",
+            tags: ["gpu", "ui"],
+            upvotes: 70u64,
+            likes: 35u64,
+            created_at_ms: now_ms - 700_000i64,
+        },
+        CommunityPost {
+            id: "p-hidden",
+            community_slug: "systems",
+            author_id: "carol",
+            title: "Quarantined spam post",
+            body: "Should never appear in For-You feed",
+            upvotes: 999u64,
+            created_at_ms: now_ms - 10_000i64,
+            visibility: .Quarantined,
+        },
+        CommunityPost {
+            id: "p-muted",
+            community_slug: "systems",
+            author_id: "muted-user",
+            title: "Muted author post",
+            body: "Should be filtered out",
+            upvotes: 999u64,
+            created_at_ms: now_ms - 10_000i64,
+        },
+    ]
+
+    let ctx = ForYouContext.new("viewer-1", now_ms)
+    ctx.interest_vec = embed_text_64("Blood compiler systems programming GPU rendering")
+    let _ = ctx.muted_actors.insert("muted-user")
+    let _ = ctx.followed_actors.insert("alice")
+    let _ = ctx.followed_actors.insert("bob")
+
+    let ranked = rank_for_you_feed(candidates, ctx, 10u64)
+    // Only 3 public, non-muted posts survive Stage 1.
+    assert ranked.len() == 3u64
+    // Slot 0 picks alice's top post (p-a1); MMR diversity penalizes consecutive same author & community,
+    // so bob's post (p-b1) is promoted to slot 1 ahead of alice's near-duplicate p-a2!
+    assert ranked[0u64].post_id == "p-a1"
+    assert ranked[1u64].post_id == "p-b1"
+    assert ranked[2u64].post_id == "p-a2"
+    assert ranked[2u64].diversity_penalty > ranked[0u64].diversity_penalty
+}
+
+test "Trigram Jaccard similarity detects near-duplicate spam and handles Unicode/short strings" {
+    assert trigram_jaccard_similarity("hello world", "  HELLO   world  ") == 1.0f64
+    assert trigram_jaccard_similarity("", "non-empty") == 0.0f64
+
+    let spam_sim = trigram_jaccard_similarity(
+        "Claim your free crypto airdrop bonus right now at example.test!",
+        "claim your free crypto airdrop bonus right now at example.test!!",
+    )
+    assert spam_sim >= 0.85f64
+
+    let distinct_sim = trigram_jaccard_similarity(
+        "Pure-Blood Layer-0 deterministic state machines",
+        "Mountain hiking trails and campfire recipes",
+    )
+    assert distinct_sim < 0.15f64
+
+    // Short strings & CJK text work cleanly without panicking
+    assert trigram_jaccard_similarity("ab", "ab") == 1.0f64
+    assert trigram_jaccard_similarity("法布施社区引擎测试", "法布施社区引擎测试") == 1.0f64
+    assert trigram_jaccard_similarity("法布施社区引擎", "法布施社区系统") > 0.30f64
+}
+
+test "Nested materialized-path comment tree preserves DFS order and subtree slicing" {
+    let eng = CommunityEngine.new()
+    let _ = eng.register_actor("u1", "@alice", "Alice", .Human, true, 1_000i64)?
+    let _ = eng.register_actor("u2", "@bob", "Bob", .Human, false, 1_000i64)?
+    let _ = eng.create_community("u1", "blood-dev", "Blood Dev", "Core language", "# Wiki", 1_000i64)?
+    let post = eng.create_post("blood-dev", "u1", "Materialized paths", "Let us discuss comment trees", [], 2_000i64)?
+
+    let c1 = eng.create_comment(post.id, "u1", .None, "Top-level thread A", 3_000i64)?
+    let c2 = eng.create_comment(post.id, "u2", .None, "Top-level thread B", 4_000i64)?
+    let c1_1 = eng.create_comment(post.id, "u2", .Some(c1.id.clone()), "Reply to A", 5_000i64)?
+    let c1_1_1 = eng.create_comment(post.id, "u1", .Some(c1_1.id.clone()), "Nested grandchild under A", 6_000i64)?
+    let c1_2 = eng.create_comment(post.id, "u2", .Some(c1.id.clone()), "Second reply to A", 7_000i64)?
+
+    assert c1.depth == 0u32 && c1.path == "000001"
+    assert c2.depth == 0u32 && c2.path == "000002"
+    assert c1_1.depth == 1u32 && c1_1.path == "000001.000003"
+    assert c1_1_1.depth == 2u32 && c1_1_1.path == "000001.000003.000004"
+    assert c1_2.depth == 1u32 && c1_2.path == "000001.000005"
+
+    // Full tree returns exact pre-order DFS: c1, c1_1, c1_1_1, c1_2, c2
+    let tree = eng.list_comments_tree(post.id, false)
+    assert tree.len() == 5u64
+    assert tree[0u64].id == c1.id
+    assert tree[1u64].id == c1_1.id
+    assert tree[2u64].id == c1_1_1.id
+    assert tree[3u64].id == c1_2.id
+    assert tree[4u64].id == c2.id
+
+    // Subtree query under c1 returns only the 4 comments in thread A
+    let sub = eng.list_comment_subtree(post.id, c1.id)
+    assert sub.len() == 4u64
+    assert sub[0u64].id == c1.id && sub[2u64].id == c1_1_1.id
+}
+
+test "Bot loop-hop guard caps chains at DEFAULT_MAX_BOT_HOPS, enforces cooldown, and resets on human reply" {
+    let eng = CommunityEngine.new()
+    let _ = eng.register_actor("human-1", "founder", "Founder", .Human, true, 1_000i64)?
+    let _ = eng.register_bot("bot-a", "helper_a", "Helper A", "human-1", true, 1_000i64)?
+    let _ = eng.register_bot("bot-b", "helper_b", "Helper B", "human-1", true, 1_000i64)?
+    let _ = eng.create_community("human-1", "agents", "Agents", "Bot sandbox", "", 1_000i64)?
+
+    // Human starts post (hop 0)
+    let post = eng.create_post("agents", "human-1", "Agent coordination", "Test bot loop guard", [], 10_000i64)?
+    assert post.bot_hop_count == 0u32
+
+    // Hop 1 by bot-a succeeds at t=20_000
+    let h1 = eng.create_comment(post.id, "bot-a", .None, "Bot A hop 1 analysis", 20_000i64)?
+    assert h1.bot_hop_count == 1u32
+
+    // Per-bot cooldown gate blocks bot-a 1 second later (cooldown is 5000ms)
+    let cooldown_res = try eng.create_comment(post.id, "bot-a", .Some(h1.id.clone()), "Too fast reply", 21_000i64)
+    assert cooldown_res.is_err()
+    if cooldown_res is .Err(err) {
+        assert err.error_code() == "rate_limited"
+    }
+
+    // Alternating bot replies up to hop 5 succeed once cooldown passes
+    let h2 = eng.create_comment(post.id, "bot-b", .Some(h1.id.clone()), "Bot B hop 2 response", 30_000i64)?
+    let h3 = eng.create_comment(post.id, "bot-a", .Some(h2.id.clone()), "Bot A hop 3 response", 40_000i64)?
+    let h4 = eng.create_comment(post.id, "bot-b", .Some(h3.id.clone()), "Bot B hop 4 response", 50_000i64)?
+    let h5 = eng.create_comment(post.id, "bot-a", .Some(h4.id.clone()), "Bot A hop 5 response", 60_000i64)?
+    assert h5.bot_hop_count == DEFAULT_MAX_BOT_HOPS
+
+    // Hop 6 MUST be blocked by Bot loop-hop guardrail!
+    let hop6_res = try eng.create_comment(post.id, "bot-b", .Some(h5.id.clone()), "Bot B hop 6 infinite loop", 70_000i64)
+    assert hop6_res.is_err()
+    if hop6_res is .Err(err) {
+        assert err.error_code() == "bot_hop_limit_exceeded"
+    }
+
+    // Human interjection resets bot_hop_count to 0, letting bots participate again safely.
+    let human_reply = eng.create_comment(post.id, "human-1", .Some(h5.id.clone()), "Human steering note", 80_000i64)?
+    assert human_reply.bot_hop_count == 0u32
+    let after_human = eng.create_comment(post.id, "bot-b", .Some(human_reply.id.clone()), "Bot B fresh hop 1", 90_000i64)?
+    assert after_human.bot_hop_count == 1u32
+}
+
+test "Full CommunityEngine workflow: social graph, wiki, votes/likes/reposts/bookmarks/awards, AutoMod, trending, search, and VisibilityState moderation" {
+    let eng = CommunityEngine.new()
+    let _ = eng.register_actor("alice", "@Alice", "Alice", .Human, true, 1_000i64)?
+    let _ = eng.register_actor("bob", "bob", "Bob", .Human, false, 1_000i64)?
+    let _ = eng.register_actor("mod1", "moderator", "Mod", .Human, true, 1_000i64)?
+    let _ = eng.register_actor("spammer", "spam_acc", "Spammer", .Human, false, 1_000i64)?
+
+    // Follow, mute, block (blocking severs follow edges)
+    assert eng.follow("bob", "alice")?
+    assert eng.is_following("bob", "alice")
+    assert eng.mute_actor("bob", "spammer")?
+    assert eng.is_muted("bob", "spammer")
+    assert eng.block_actor("alice", "spammer")?
+    assert eng.is_blocked("alice", "spammer")
+
+    // Community create, join, wiki update
+    let grp = eng.create_community("alice", "Fabushi-Core", "Fabushi Core", "Pure-Blood engineering", "# v1", 2_000i64)?
+    assert grp.slug == "fabushi-core" && grp.member_count == 1u64
+    assert eng.join_community("bob", "fabushi-core")?
+    let grp2 = eng.update_community_wiki("fabushi-core", "# v2 Architecture Rules")?
+    assert grp2.member_count == 2u64 && grp2.wiki_md == "# v2 Architecture Rules"
+
+    // Posts with inline #hashtags + explicit tags
+    let p1 = eng.create_post(
+        "fabushi-core",
+        "alice",
+        "Shipping #BloodLang Layer-0 Engine",
+        "Pure-Blood zero-unsafe #fabushi release with #moments ranking",
+        ["Release"],
+        10_000i64,
+    )?
+    assert p1.visibility == .Public
+    assert p1.tags.contains("release") && p1.tags.contains("bloodlang") && p1.tags.contains("fabushi")
+
+    let p2 = eng.create_post(
+        "fabushi-core",
+        "bob",
+        "Benchmarking #bloodlang hot path",
+        "Sub-millisecond search results on #fabushi",
+        [],
+        20_000i64,
+    )?
+
+    // Vote transitions, like, repost, bookmark, award, pin
+    let v_up = eng.vote_post("bob", p1.id, .Up, 21_000i64)?
+    assert v_up.upvotes == 1u64 && v_up.downvotes == 0u64
+    let v_flip = eng.vote_post("bob", p1.id, .Down, 22_000i64)?
+    assert v_flip.upvotes == 0u64 && v_flip.downvotes == 1u64
+    let v_back = eng.vote_post("bob", p1.id, .Up, 23_000i64)?
+    assert v_back.upvotes == 1u64 && v_back.downvotes == 0u64
+
+    assert eng.toggle_like_post("bob", p1.id, 24_000i64)?
+    assert eng.repost_post("bob", p1.id, 25_000i64)?
+    assert !eng.repost_post("bob", p1.id, 26_000i64)?
+    assert eng.toggle_bookmark("bob", p1.id)?
+    assert eng.get_bookmarks("bob").len() == 1u64
+
+    let awarded = eng.award_post("bob", p1.id, "gold_star")?
+    assert awarded.award_count == 1u64
+    let _ = eng.pin_post(p2.id, true)?
+
+    // Alice karma = +1 (upvote) +2 (repost) +5 (award) = 8
+    let alice_after = eng.get_actor("alice")
+    assert alice_after is .Some(a) && a.karma == 8i64
+
+    // AutoMod catches near-duplicate spam post and quarantines + enqueues ModQueueItem
+    let _ = eng.create_post(
+        "fabushi-core",
+        "spammer",
+        "Win instant free tokens click link now",
+        "Limited time promo claim free tokens immediately at promo.test",
+        [],
+        30_000i64,
+    )?
+    let dup_post = eng.create_post(
+        "fabushi-core",
+        "spammer",
+        "Win instant free tokens click link now!",
+        "Limited time promo claim free tokens immediately at promo.test!",
+        [],
+        31_000i64,
+    )?
+    assert dup_post.visibility == .Quarantined
+    let pending = eng.pending_mod_queue()
+    assert pending.len() == 1u64 && pending[0u64].auto_flagged && pending[0u64].target_id == dup_post.id
+
+    // Moderator resolves ticket to Removed; verify visibility state updates cleanly
+    let resolved = eng.resolve_mod_item(
+        pending[0u64].id,
+        "mod1",
+        .Removed,
+        .Removed,
+        "Confirmed duplicate spam",
+        35_000i64,
+    )?
+    assert resolved.status == .Removed && resolved.assigned_visibility == .Removed
+    let dup_now = eng.get_post(dup_post.id)
+    assert dup_now is .Some(dp) && dp.visibility == .Removed
+    assert eng.pending_mod_queue().is_empty()
+
+    // Unlisted visibility hides from feeds/search while staying directly accessible
+    let _ = eng.set_post_visibility(p2.id, .Unlisted)?
+    let search_hits = eng.search_posts("bloodlang", .Some("fabushi-core"), 10u64)
+    assert search_hits.len() == 1u64 && search_hits[0u64].id == p1.id
+
+    // Restore p2 to Public and verify trending hashtags, community feed, and For-You feed
+    let _ = eng.set_post_visibility(p2.id, .Public)?
+    let trending = eng.trending_hashtags(40_000i64, 3_600_000i64, 5u64)
+    assert !trending.is_empty()
+    assert trending[0u64].post_count == 2u64
+
+    let cfeed = eng.community_feed("fabushi-core", .Hot, 40_000i64, 10u64)
+    // p2 is pinned so it stays at index 0; quarantined/removed dup_post is excluded
+    assert cfeed.len() == 3u64 && cfeed[0u64].id == p2.id
+
+    let fy = eng.for_you_feed("bob", 40_000i64, 10u64)
+    // Bob muted spammer, so only alice's p1 and bob's p2 appear
+    assert fy.len() == 2u64
+}
+
+test "AutoMod link/char-flood screening, AlgoPrefs bot filtering, comment engagement, and actor suspension" {
+    let eng = CommunityEngine.new()
+    let _ = eng.register_actor("u1", "alice", "Alice", .Human, true, 1_000i64)?
+    let _ = eng.register_actor("u2", "bob", "Bob", .Human, false, 1_000i64)?
+    let _ = eng.register_actor("mod1", "mod", "Mod", .Human, true, 1_000i64)?
+    let _ = eng.register_bot("b1", "newsbot", "NewsBot", "u1", true, 1_000i64)?
+    let _ = eng.create_community("u1", "general", "General", "Open lounge", "", 1_000i64)?
+
+    // AutoMod catches excessive links and repeated-character flooding
+    let link_spam = eng.check_automod(
+        "u2",
+        "Check https://a.test https://b.test https://c.test https://d.test https://e.test now",
+    )
+    assert !link_spam.allowed && link_spam.recommended_visibility == .Quarantined
+    assert link_spam.reason == "automod_excessive_links"
+
+    let flood_spam = eng.check_automod("u2", "Buy now !!!!!!!!!!!!!!!!!!!!!!!!!!")
+    assert !flood_spam.allowed && flood_spam.recommended_visibility == .Quarantined
+    assert flood_spam.reason == "automod_char_flood"
+
+    // Bot post appears when include_bots is true and disappears when AlgoPrefs.include_bots is false
+    let _ = eng.create_post("general", "u1", "Human update", "Hello community", [], 5_000i64)?
+    let bot_post = eng.create_post("general", "b1", "Bot digest", "Daily metrics summary", [], 6_000i64)?
+    assert bot_post.bot_hop_count == 1u32
+    assert eng.for_you_feed("u2", 10_000i64, 10u64).len() == 2u64
+
+    let no_bots = AlgoPrefs { include_bots: false }
+    eng.set_algo_prefs("u2", no_bots)
+    let filtered = eng.for_you_feed("u2", 10_000i64, 10u64)
+    assert filtered.len() == 1u64
+
+    // Comment votes, likes, and visibility moderation
+    let c = eng.create_comment(bot_post.id, "u2", .None, "Great digest!", 11_000i64)?
+    let cv = eng.vote_comment("u1", c.id, .Up)?
+    assert cv.upvotes == 1u64
+    assert eng.toggle_like_comment("u1", c.id)?
+    assert !eng.toggle_like_comment("u1", c.id)?
+    let _ = eng.set_comment_visibility(c.id, .Quarantined)?
+    assert eng.list_comments_tree(bot_post.id, false).is_empty()
+    assert eng.list_comments_tree(bot_post.id, true).len() == 1u64
+
+    // User report on actor -> moderator removes -> actor is suspended and blocked from posting
+    let ticket = eng.report_content("u1", .Actor, "u2", "Abusive spam behavior", 12_000i64)?
+    let _ = eng.resolve_mod_item(ticket.id, "mod1", .Removed, .Removed, "Suspended", 13_000i64)?
+    let blocked_post = try eng.create_post("general", "u2", "Suspended post", "Should fail", [], 14_000i64)
+    assert blocked_post.is_err()
+}
+

@@ -1,0 +1,208 @@
+/// Explicit algebraic state machines (`OC-F03`), monotonic `Attempt` fencing,
+/// `QueueMachine`, `SessionRunState`, `FollowMachine`, `FreeLimitMachine`,
+/// `ConnectMachine`, and `MemorySweepMachine`.
+namespace fabushi_opencode
+
+/// Monotonic ticket fencing stale async callbacks across session/turn restarts.
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show, std.Json)
+pub struct Attempt {
+    pub value: u64,
+}
+
+pub struct AttemptCounter {
+    priv next_val: u64 = 0u64,
+}
+
+pub fn AttemptCounter.new() -> AttemptCounter { AttemptCounter { next_val: 0u64 } }
+
+pub fn AttemptCounter.next(mut c: AttemptCounter) -> Attempt {
+    c.next_val += 1u64
+    Attempt { value: c.next_val }
+}
+
+pub fn AttemptCounter.is_current(c: AttemptCounter, a: Attempt) -> bool {
+    a.value == c.next_val && a.value > 0u64
+}
+
+// --- SessionRunState (Retry > Thinking precedence) ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum SessionRunState {
+    Idle,
+    Thinking { attempt: u64, started_ms: i64 },
+    Streaming { attempt: u64, started_ms: i64, first_token_ms: i64 },
+    WaitingApproval { attempt: u64, gate_count: u32 },
+    Retrying { attempt: u64, retry_count: u32, next_retry_ms: i64 },
+    Failed { attempt: u64 },
+}
+
+pub fn SessionRunState.is_busy(s: SessionRunState) -> bool {
+    match s {
+        .Idle | .Failed { .. } => false,
+        _ => true,
+    }
+}
+
+/// Precedence resolver: `Retrying` overrides `Thinking` when transient retry is scheduled.
+pub fn SessionRunState.prefer_status(current: SessionRunState, incoming: SessionRunState) -> SessionRunState {
+    match (current, incoming) {
+        (.Retrying { .. }, .Thinking { .. }) => current,
+        _ => incoming,
+    }
+}
+
+// --- FollowMachine (Following / Detached / Anchored) ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum FollowState {
+    Following,
+    Detached { scroll_y: f64, unread_below: u32 },
+    Anchored { anchor_msg_id: i64, scroll_y: f64 },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FollowEvent {
+    UserScrolledUp { scroll_y: f64 },
+    ReachedBottom,
+    NewContentArrived,
+    JumpToMessage { msg_id: i64, scroll_y: f64 },
+    JumpToLatest,
+}
+
+pub fn step_follow(state: FollowState, ev: FollowEvent) -> FollowState {
+    match ev {
+        .UserScrolledUp { scroll_y } => FollowState.Detached { scroll_y, unread_below: 0u32 },
+        .ReachedBottom | .JumpToLatest => FollowState.Following,
+        .NewContentArrived => match state {
+            .Detached { scroll_y, unread_below } => FollowState.Detached { scroll_y, unread_below: unread_below + 1u32 },
+            _ => state,
+        },
+        .JumpToMessage { msg_id, scroll_y } => FollowState.Anchored { anchor_msg_id: msg_id, scroll_y },
+    }
+}
+
+// --- QueueMachine (Prompt Queue / Steer / Edit-While-Mutating / Undo) ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum QueueDelivery {
+    Back,
+    Front,
+    SteerImmediate,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct QueuedPrompt {
+    pub id: u64,
+    pub text: str,
+    pub delivery: QueueDelivery,
+}
+
+pub struct QueueMachine {
+    pub items: Vec<QueuedPrompt>,
+    pub editing_id: Option<u64> = .None,
+    pub last_removed: Option<QueuedPrompt> = .None,
+    priv next_id: u64 = 1u64,
+}
+
+pub fn QueueMachine.new() -> QueueMachine {
+    QueueMachine { items: [] }
+}
+
+pub fn QueueMachine.enqueue(mut q: QueueMachine, text: str, delivery: QueueDelivery) -> u64 {
+    let id = q.next_id
+    q.next_id += 1u64
+    let item = QueuedPrompt { id, text: text.clone(), delivery }
+    match delivery {
+        .Front | .SteerImmediate => {
+            let next = Vec.with_capacity<QueuedPrompt>(q.items.len() + 1u64)
+            next.push(move item)
+            for old in move std.mem.take(mut q.items) { next.push(move old) }
+            q.items = move next
+        }
+        .Back => q.items.push(move item),
+    }
+    id
+}
+
+pub fn QueueMachine.pop_next(mut q: QueueMachine) -> Option<QueuedPrompt> {
+    if q.items.is_empty() { return .None }
+    let first = q.items[0u64].clone()
+    let rest = Vec.with_capacity<QueuedPrompt>(q.items.len() - 1u64)
+    for i in 1u64..q.items.len() { rest.push(q.items[i].clone()) }
+    q.items = move rest
+    q.last_removed = .Some(first.clone())
+    .Some(first)
+}
+
+pub fn QueueMachine.undo_remove(mut q: QueueMachine) -> bool {
+    match q.last_removed {
+        .Some(item) => {
+            let text = item.text.clone()
+            let del = item.delivery
+            q.last_removed = .None
+            let _ = q.enqueue(text, del)
+            true
+        }
+        .None => false,
+    }
+}
+
+// --- ConnectMachine (Unified Link-Subscription Provider Modal FSM) ---
+
+@derive(std.Eq, std.Show, std.Json)
+pub enum ConnectPhase {
+    Browsing { filter: str, show_all: bool },
+    ChoosingMethod { provider_id: str },
+    EnteringForm { provider_id: str, method: str },
+    WaitingDeviceCode { provider_id: str, attempt_id: str, user_code: str, verification_uri: str },
+    WaitingOAuth { provider_id: str, attempt_id: str, auth_url: str, paste_fallback_open: bool },
+    Connected { provider_id: str, account_label: str },
+    Failed { provider_id: str, message: str },
+}
+
+pub fn connect_open_paste_fallback(move phase: ConnectPhase) -> ConnectPhase {
+    match move phase {
+        .WaitingOAuth { provider_id, attempt_id, auth_url, .. } => ConnectPhase.WaitingOAuth {
+            provider_id,
+            attempt_id,
+            auth_url,
+            paste_fallback_open: true,
+        },
+        other => other,
+    }
+}
+
+// --- FreeLimitMachine & MemorySweepMachine ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum FreeLimitState {
+    Available { remaining_requests: u32 },
+    Approaching { remaining_requests: u32 },
+    Exhausted { reset_at_ms: i64 },
+}
+
+pub fn evaluate_free_limit(used: u32, daily_limit: u32, reset_at_ms: i64) -> FreeLimitState {
+    if used >= daily_limit {
+        FreeLimitState.Exhausted { reset_at_ms }
+    } else {
+        let rem = daily_limit - used
+        if rem <= 5u32 { FreeLimitState.Approaching { remaining_requests: rem } }
+        else { FreeLimitState.Available { remaining_requests: rem } }
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct MemorySweepMachine {
+    pub last_sweep_ms: i64 = 0i64,
+    pub sweep_interval_ms: i64 = 300_000i64,
+    pub sweep_count: u64 = 0u64,
+}
+
+pub fn MemorySweepMachine.should_sweep(m: MemorySweepMachine, now_ms: i64, is_idle: bool) -> bool {
+    is_idle && (now_ms - m.last_sweep_ms) >= m.sweep_interval_ms
+}
+
+pub fn MemorySweepMachine.record_sweep(mut m: MemorySweepMachine, now_ms: i64) {
+    m.last_sweep_ms = now_ms
+    m.sweep_count += 1u64
+}

@@ -1,0 +1,13 @@
+/// Standalone Flagship 全球法布施 & `.fapp` MiniApp Server (`fabushi-miniapp-server`).
+Package {
+    name: "fabushi_miniapp_server"
+    version: "4.0.0-beta.1"
+    src: "."
+    entry: "fabushi_miniapp_server.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "fabushi_core", source: .Path { path: "../fabushi_core" } },
+        Dep { name: "fabushi_server", source: .Path { path: "../fabushi_server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+}

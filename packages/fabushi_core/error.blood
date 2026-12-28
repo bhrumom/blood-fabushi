@@ -1,0 +1,66 @@
+/// Canonical typed error algebra for Fabushi with deterministic HTTP status & machine codes.
+namespace fabushi_core
+
+@derive(std.Eq, std.Show, std.Json)
+pub enum FabushiError {
+    Auth { message: str },
+    AuthFailed { message: str },
+    GenerationFenced { expected: u64, actual: u64 },
+    NotFound { resource: str },
+    PtsSequenceGap { chat_id: i64, expected_pts: u64, received_pts: u64 },
+    SnapshotRequired { chat_id: i64 },
+    PermissionDenied { message: str },
+    ApprovalRequired { gate_id: str, reason: str },
+    Validation { message: str },
+    NonceConflict { nonce: str },
+    RateLimited { retry_after_secs: u64, limit_name: str },
+    QuotaExceeded { message: str },
+    PaymentRequired { message: str },
+    StateStale { expected_epoch: u64, actual_epoch: u64 },
+    GuardrailBlocked { code: str, message: str },
+    Database { message: str },
+    Network { message: str },
+    Serialization { message: str },
+    Unavailable { subsystem: str, message: str },
+    Internal { message: str },
+}
+
+pub fn FabushiError.http_status(e: FabushiError) -> u16 {
+    match e {
+        .Auth { .. } | .AuthFailed { .. } => 401u16,
+        .PaymentRequired { .. } => 402u16,
+        .PermissionDenied { .. } | .ApprovalRequired { .. } | .GuardrailBlocked { .. } => 403u16,
+        .NotFound { .. } => 404u16,
+        .NonceConflict { .. } | .GenerationFenced { .. } | .StateStale { .. } => 409u16,
+        .Validation { .. } | .Serialization { .. } => 400u16,
+        .RateLimited { .. } | .QuotaExceeded { .. } => 429u16,
+        .Unavailable { .. } => 503u16,
+        .PtsSequenceGap { .. } | .SnapshotRequired { .. } => 409u16,
+        .Database { .. } | .Network { .. } | .Internal { .. } => 500u16,
+    }
+}
+
+pub fn FabushiError.error_code(e: FabushiError) -> str {
+    match e {
+        .Auth { .. } => "unauthorized",
+        .AuthFailed { .. } => "auth_failed",
+        .GenerationFenced { .. } => "generation_fenced",
+        .NotFound { .. } => "not_found",
+        .PtsSequenceGap { .. } => "pts_sequence_gap",
+        .SnapshotRequired { .. } => "snapshot_required",
+        .PermissionDenied { .. } => "forbidden",
+        .ApprovalRequired { .. } => "approval_required",
+        .Validation { .. } => "validation_error",
+        .NonceConflict { .. } => "nonce_conflict",
+        .RateLimited { .. } => "rate_limited",
+        .QuotaExceeded { .. } => "quota_exceeded",
+        .PaymentRequired { .. } => "payment_required",
+        .StateStale { .. } => "state_stale",
+        .GuardrailBlocked { code, .. } => code.clone(),
+        .Database { .. } => "database_error",
+        .Network { .. } => "network_error",
+        .Serialization { .. } => "serialization_error",
+        .Unavailable { .. } => "unavailable",
+        .Internal { .. } => "internal_error",
+    }
+}

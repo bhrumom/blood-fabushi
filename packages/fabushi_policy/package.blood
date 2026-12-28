@@ -1,0 +1,11 @@
+/// Pure-Blood security, SSRF, URL confinement, 28-method CDP allowlist,
+/// anti-detection fingerprint policy, and random-nonce BrowserHostFacts fencing (`caps: []`).
+Package {
+    name: "fabushi_policy"
+    version: "4.0.0-beta.1"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "fabushi_core", source: .Path { path: "../fabushi_core" } }
+    ]
+}

@@ -1,0 +1,64 @@
+/// Unit, stub-HTTP, and MCP stdio tests for `fabushi_cli`.
+namespace fabushi_cli
+
+test "cli covers all 38 command families and executes offline evaluators cleanly" {
+    assert all_cli_command_families().len() == 38u64
+    provide { http.Client.Stub(.empty()) } {
+        let opts: CliGlobalOptions = CliGlobalOptions { output: .Json, local_mode: true }
+
+        let v: CliOutput = execute_cli(opts.clone(), ["version"])
+        assert v.exit_code == 0u8 && v.stdout.contains("4.0.0-beta.1")
+
+        let sc: CliOutput = execute_cli(opts.clone(), ["scenes"])
+        assert sc.exit_code == 0u8 && sc.stdout.contains("world-slices-xxl")
+
+        let app: CliOutput = execute_cli(opts.clone(), ["app"])
+        assert app.exit_code == 0u8 && app.stdout.contains("diamond")
+
+        let probe: CliOutput = execute_cli(opts.clone(), ["ui-probe"])
+        assert probe.exit_code == 0u8 && probe.stdout.contains("52")
+
+        let bad_ssrf: CliOutput = execute_cli(opts.clone(), ["browser", "check-url", "http://169.254.169.254/latest/meta-data"])
+        assert bad_ssrf.exit_code == 2u8
+
+        let bad_cmd: CliOutput = execute_cli(opts.clone(), ["guardrail", "check-cmd", "rm -rf /"])
+        assert bad_cmd.exit_code == 2u8
+
+        let good_brand: CliOutput = execute_cli(opts.clone(), ["guardrail", "check-brand", "https://connect.ombhrum.com"])
+        assert good_brand.exit_code == 0u8
+    }
+}
+
+test "cli HTTP commands work against http.Client.Stub" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/v1/status", 200u16, r#"{"ok":true,"version":"4.0.0-beta.1"}"#)
+        http.ClientStubCtrl.on_get("/api/v1/chats", 200u16, r#"{"chats":[{"id":1001,"title":"AI"}]}"#)
+        let opts: CliGlobalOptions = CliGlobalOptions { server_url: "http://127.0.0.1:8080", token: "tok_test" }
+        let st: CliOutput = execute_cli(opts.clone(), ["status"])
+        assert st.exit_code == 0u8 && st.stdout.contains("4.0.0-beta.1")
+
+        let ch: CliOutput = execute_cli(opts, ["chat", "list"])
+        assert ch.exit_code == 0u8 && ch.stdout.contains("1001")
+    }
+}
+
+test "cli MCP stdio server handles initialize and tools/call over Stdio.Capture" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#
+        )
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        )
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fabushi.list_worlds"}}"#
+        )
+        std.sys.Stdio.Capture.feed_text("\n")
+        let rc: u8 = run_mcp_stdio_server()
+        assert rc == 0u8
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("FBWLD002")
+    }
+}

@@ -1,0 +1,90 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build & Package (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+            blood_asset: blood-v0.0.25-x86_64-linux.tar.gz
+          - os: macos-15
+            target: macos-arm64
+            blood_asset: blood-v0.0.25-aarch64-darwin.tar.gz
+    env:
+      BLOOD_VERSION: "0.0.25"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.local/blood"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${{ matrix.blood_asset }}" \
+            | tar -xz -C "$HOME/.local/blood" --strip-components=1
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Verify Workspace & Build Release Binaries
+        shell: bash
+        run: |
+          blood check
+          blood test
+          TAG="${GITHUB_REF_NAME}"
+          PKG="blood-fabushi-${TAG}-${{ matrix.target }}"
+          mkdir -p "release/${PKG}"
+          blood build --release fabushi_server.main -o "release/${PKG}/fabushi-server"
+          blood build --release fabushi_miniapp_server.main -o "release/${PKG}/fabushi-miniapp-server"
+          blood build --release fabushi_desktop.main -o "release/${PKG}/fabushi-desktop"
+          blood build --release fabushi_tui.main -o "release/${PKG}/fabushi-tui"
+          blood build --release fabushi_cli.main -o "release/${PKG}/fabushi-cli"
+          blood build --release fabushi_remote_daemon.main -o "release/${PKG}/fabushi-remote-daemon"
+          blood build --release fabushi_verify.main -o "release/${PKG}/fabushi-verify"
+          cp README.md docker-compose.yml "release/${PKG}/"
+          cp -r deploy "release/${PKG}/"
+          (cd release && tar -czf "${PKG}.tar.gz" "${PKG}")
+          (cd release && sha256sum "${PKG}.tar.gz" > "${PKG}.sha256")
+
+      - name: Upload Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            release/*.tar.gz
+            release/*.sha256
+
+  publish-release:
+    needs: build-release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Combine Checksums & Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat artifacts/*.sha256 > artifacts/SHA256SUMS.txt
+          PRERELEASE_FLAG=""
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            artifacts/*.tar.gz artifacts/SHA256SUMS.txt \
+            --title "Blood-Fabushi ${GITHUB_REF_NAME}" \
+            --generate-notes \
+            ${PRERELEASE_FLAG} || \
+          gh release upload "${GITHUB_REF_NAME}" \
+            artifacts/*.tar.gz artifacts/SHA256SUMS.txt --clobber

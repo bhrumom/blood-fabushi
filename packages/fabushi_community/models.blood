@@ -1,0 +1,246 @@
+/// Domain models for the fused Reddit+X Community Engine, Moments Recommender,
+/// and Unified AI Moderation Engine (`caps: []`, zero unsafe, zero I/O).
+namespace fabushi_community
+
+pub const EMBEDDING_DIM: u64 = 64u64
+
+/// Distinguishes human members from automated AI/service bots.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum ActorKind {
+    Human,
+    Bot,
+}
+
+/// Unified moderation visibility state across posts, comments, and communities.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum VisibilityState {
+    Public,
+    Unlisted,
+    Quarantined,
+    Removed,
+}
+
+pub fn VisibilityState.is_feed_visible(v: VisibilityState) -> bool {
+    v == .Public
+}
+
+pub fn VisibilityState.is_direct_accessible(v: VisibilityState) -> bool {
+    v == .Public || v == .Unlisted
+}
+
+/// Reddit-style vote state on a post or comment.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum VoteDirection {
+    Up,
+    Down,
+    None,
+}
+
+/// Feed sorting mode for community and global timelines.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum FeedSortMode {
+    ForYou,
+    Hot,
+    Best,
+    Rising,
+    Top,
+    New,
+}
+
+/// Moderation target category inside the unified review queue.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum ModTargetKind {
+    Post,
+    Comment,
+    Actor,
+    Community,
+}
+
+/// Lifecycle state of an item in the moderation queue.
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum ModQueueStatus {
+    Pending,
+    Approved,
+    Quarantined,
+    Removed,
+    Dismissed,
+}
+
+/// Registered community participant (Human or Bot) with karma and trust reputation.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CommunityActor {
+    pub actor_id: str,
+    pub handle: str,
+    pub display_name: str,
+    pub kind: ActorKind,
+    pub karma: i64 = 0i64,
+    pub trust_score: f64 = 0.5f64,
+    pub verified: bool = false,
+    pub bio: str = "",
+    pub bot_owner_id: Option<str> = .None,
+    pub created_at_ms: i64 = 0i64,
+    pub suspended: bool = false,
+}
+
+/// Community group (subreddit/channel hybrid) with membership counter and markdown wiki.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CommunityGroup {
+    pub slug: str,
+    pub title: str,
+    pub description: str,
+    pub member_count: u64 = 0u64,
+    pub wiki_md: str = "",
+    pub creator_id: str = "",
+    pub rules: Vec<str> = [],
+    pub created_at_ms: i64 = 0i64,
+    pub visibility: VisibilityState = .Public,
+}
+
+/// Fused Reddit+X post carrying votes, likes, reposts, tags, pins, awards, and bot-hop metadata.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CommunityPost {
+    pub id: str,
+    pub community_slug: str,
+    pub author_id: str,
+    pub title: str,
+    pub body: str,
+    pub tags: Vec<str> = [],
+    pub upvotes: u64 = 0u64,
+    pub downvotes: u64 = 0u64,
+    pub likes: u64 = 0u64,
+    pub reposts: u64 = 0u64,
+    pub comment_count: u64 = 0u64,
+    pub created_at_ms: i64 = 0i64,
+    pub visibility: VisibilityState = .Public,
+    pub pinned: bool = false,
+    pub award_count: u64 = 0u64,
+    pub bookmarks: u64 = 0u64,
+    pub quote_post_id: Option<str> = .None,
+    pub bot_hop_count: u32 = 0u32,
+}
+
+pub fn CommunityPost.net_votes(p: CommunityPost) -> i64 {
+    let up = if p.upvotes > 9_000_000_000_000_000_000u64 {
+        9_000_000_000_000_000_000i64
+    } else {
+        p.upvotes.to_i64()
+    }
+    let down = if p.downvotes > 9_000_000_000_000_000_000u64 {
+        9_000_000_000_000_000_000i64
+    } else {
+        p.downvotes.to_i64()
+    }
+    up - down
+}
+
+/// Threaded comment stored with lexicographically sortable materialized path (`000001.000002...`).
+@derive(std.Eq, std.Show, std.Json)
+pub struct CommunityComment {
+    pub id: str,
+    pub post_id: str,
+    pub author_id: str,
+    pub parent_id: Option<str> = .None,
+    pub path: str,
+    pub depth: u32 = 0u32,
+    pub body: str,
+    pub upvotes: u64 = 0u64,
+    pub downvotes: u64 = 0u64,
+    pub likes: u64 = 0u64,
+    pub created_at_ms: i64 = 0i64,
+    pub visibility: VisibilityState = .Public,
+    pub bot_hop_count: u32 = 0u32,
+}
+
+/// Moderation queue ticket generated either by user reports or by AutoMod spam detection.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModQueueItem {
+    pub id: str,
+    pub target_kind: ModTargetKind,
+    pub target_id: str,
+    pub reporter_id: str,
+    pub reason: str,
+    pub auto_flagged: bool = false,
+    pub spam_score: f64 = 0.0f64,
+    pub status: ModQueueStatus = .Pending,
+    pub assigned_visibility: VisibilityState = .Public,
+    pub reviewer_id: Option<str> = .None,
+    pub resolution_note: str = "",
+    pub created_at_ms: i64 = 0i64,
+    pub resolved_at_ms: i64 = 0i64,
+}
+
+/// User-tunable Moments / For-You recommender weights and MMR diversity controls.
+@derive(std.Eq, std.Show, std.Json)
+pub struct AlgoPrefs {
+    pub recency_weight: f64 = 0.25f64,
+    pub engagement_weight: f64 = 0.30f64,
+    pub interest_weight: f64 = 0.30f64,
+    pub social_weight: f64 = 0.15f64,
+    pub diversity_lambda: f64 = 0.70f64,
+    pub author_repeat_penalty: f64 = 0.35f64,
+    pub community_repeat_penalty: f64 = 0.25f64,
+    pub bot_content_weight: f64 = 0.85f64,
+    pub include_bots: bool = true,
+    pub max_consecutive_same_author: u32 = 1u32,
+    pub max_consecutive_same_community: u32 = 2u32,
+    pub half_life_hours: f64 = 18.0f64,
+}
+
+pub fn AlgoPrefs.default_prefs() -> AlgoPrefs {
+    AlgoPrefs {}
+}
+
+/// Ranked feed item returned by `rank_for_you_feed` with explainable stage score breakdown.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ScoredPost {
+    pub post_id: str,
+    pub score: f64,
+    pub relevance_score: f64,
+    pub engagement_score: f64,
+    pub recency_score: f64,
+    pub social_score: f64,
+    pub diversity_penalty: f64,
+}
+
+/// Aggregated trending hashtag entry over a rolling window.
+@derive(std.Eq, std.Show, std.Json)
+pub struct TrendingTag {
+    pub tag: str,
+    pub post_count: u64,
+    pub score: f64,
+}
+
+/// Result of AutoMod duplicate/spam screening.
+@derive(std.Eq, std.Show, std.Json)
+pub struct AutoModVerdict {
+    pub allowed: bool,
+    pub spam_score: f64,
+    pub duplicate_of: Option<str> = .None,
+    pub recommended_visibility: VisibilityState = .Public,
+    pub reason: str = "",
+}
+
+/// Decision returned by the Bot loop-hop and per-bot cooldown guard.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BotActionDecision {
+    pub allowed: bool,
+    pub reason: str = "",
+    pub retry_after_ms: i64 = 0i64,
+}
+
+/// 64-dimensional normalized user interest profile updated incrementally on engagement.
+pub struct UserInterestProfile {
+    pub actor_id: str,
+    pub vector: [f64; 64],
+    pub sample_count: u64 = 0u64,
+    pub updated_at_ms: i64 = 0i64,
+}
+
+pub fn UserInterestProfile.new(actor_id: str) -> UserInterestProfile {
+    UserInterestProfile {
+        actor_id: actor_id.clone(),
+        vector: [0.0f64; 64],
+        sample_count: 0u64,
+        updated_at_ms: 0i64,
+    }
+}

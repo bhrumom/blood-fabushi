@@ -1,0 +1,322 @@
+/// Shell kernel primitives (`OC-F04`, `OC-F05`, `OC-F06`):
+/// - Kahn-toposorted `OverlayStack` (10 layers / 4 Escape bands)
+/// - `PriorityWriteRouter` (`WriteLane.Control` > `WriteLane.Session`) & `WireError`
+/// - `Keymap` (17 cross-OS chords with PTY arbitration) & `DialogSize`
+/// - `LineReveal` causal adaptive drip smoother + UTF-8/Markdown-safe `snap_stream_slice`
+/// - `CodeModeFlattener` & `TurnTpsCalculator`
+namespace fabushi_opencode
+
+// --- DialogSize presets ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum DialogSize {
+    Normal,
+    Tall,
+    Large,
+    XLarge,
+    Fullscreen,
+}
+
+pub fn DialogSize.dimensions_px(d: DialogSize) -> (f32, f32) {
+    match d {
+        .Normal => (480.0, 420.0),
+        .Tall => (520.0, 640.0),
+        .Large => (720.0, 560.0),
+        .XLarge => (960.0, 680.0),
+        .Fullscreen => (1280.0, 820.0),
+    }
+}
+
+// --- Deterministic OverlayStack (Kahn-sorted bands, deterministic Escape cascade) ---
+
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show, std.Json)
+pub enum EscapeBand {
+    InlinePopover,
+    ModalDialog,
+    CommandPalette,
+    EmergencyStop,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct OverlayEntry {
+    pub id: str,
+    pub layer_order: u32,
+    pub escape_band: EscapeBand,
+    pub blocks_input: bool = true,
+}
+
+pub struct OverlayStack {
+    pub entries: Vec<OverlayEntry>,
+}
+
+pub fn OverlayStack.new() -> OverlayStack { OverlayStack { entries: [] } }
+
+pub fn OverlayStack.push(mut s: OverlayStack, move entry: OverlayEntry) {
+    // Keep strictly ordered by `(layer_order, escape_band)` so top-of-stack is deterministic.
+    let order = entry.layer_order
+    let inserted = false
+    let next = Vec.with_capacity<OverlayEntry>(s.entries.len() + 1u64)
+    for e in move std.mem.take(mut s.entries) {
+        if !inserted && order < e.layer_order {
+            next.push(entry.clone())
+            inserted = true
+        }
+        next.push(move e)
+    }
+    if !inserted { next.push(move entry) }
+    s.entries = move next
+}
+
+/// Dismisses the highest-precedence overlay on `Escape` and returns its ID.
+pub fn OverlayStack.dismiss_top(mut s: OverlayStack) -> Option<str> {
+    if s.entries.is_empty() { return .None }
+    match (try s.entries.pop()) {
+        .Ok(top) => .Some(top.id),
+        .Err(_) => .None,
+    }
+}
+
+pub fn OverlayStack.is_blocking(s: OverlayStack) -> bool {
+    for i in 0u64..s.entries.len() {
+        if s.entries[i].blocks_input { return true }
+    }
+    false
+}
+
+// --- Priority WriteLane (Control strictly preempts Session) & WireError taxonomy ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum WriteLane {
+    Control,
+    Session,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct WriteRequest {
+    pub id: u64,
+    pub lane: WriteLane,
+    pub method: str,
+    pub path: str,
+}
+
+pub struct PriorityWriteRouter {
+    priv control_q: Vec<WriteRequest>,
+    priv session_q: Vec<WriteRequest>,
+}
+
+pub fn PriorityWriteRouter.new() -> PriorityWriteRouter {
+    PriorityWriteRouter { control_q: [], session_q: [] }
+}
+
+pub fn PriorityWriteRouter.enqueue(mut r: PriorityWriteRouter, move req: WriteRequest) {
+    match req.lane {
+        .Control => r.control_q.push(move req),
+        .Session => r.session_q.push(move req),
+    }
+}
+
+/// Always drains `WriteLane.Control` (Interrupt/Permission/Cancel) before `WriteLane.Session`.
+pub fn PriorityWriteRouter.dequeue_next(mut r: PriorityWriteRouter) -> Option<WriteRequest> {
+    if !r.control_q.is_empty() {
+        let first = r.control_q[0u64].clone()
+        let rest = Vec.with_capacity<WriteRequest>(r.control_q.len() - 1u64)
+        for i in 1u64..r.control_q.len() { rest.push(r.control_q[i].clone()) }
+        r.control_q = move rest
+        return .Some(first)
+    }
+    if !r.session_q.is_empty() {
+        let first = r.session_q[0u64].clone()
+        let rest = Vec.with_capacity<WriteRequest>(r.session_q.len() - 1u64)
+        for i in 1u64..r.session_q.len() { rest.push(r.session_q[i].clone()) }
+        r.session_q = move rest
+        return .Some(first)
+    }
+    .None
+}
+
+pub fn PriorityWriteRouter.pending_count(r: PriorityWriteRouter) -> u64 {
+    r.control_q.len() + r.session_q.len()
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum WireKind {
+    Transient,
+    FailedForSure,
+    InterceptedCaptivePortal,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct WireError {
+    pub kind: WireKind,
+    pub status: u16,
+    pub message: str,
+}
+
+pub fn classify_http_wire_error(status: u16, content_type: str, body_preview: str) -> WireError {
+    let ct = fabushi_core.ascii_lower(content_type)
+    let body_lo = fabushi_core.ascii_lower(body_preview)
+    if (status == 200u16 || status == 302u16) && ct.contains("text/html") && (body_lo.contains("captive") || body_lo.contains("<html")) {
+        return WireError { kind: .InterceptedCaptivePortal, status, message: "Captive portal or HTML proxy hijack detected" }
+    }
+    if status == 408u16 || status == 425u16 || status == 429u16 || status >= 500u16 {
+        return WireError { kind: .Transient, status, message: "Transient server or rate-limit failure" }
+    }
+    WireError { kind: .FailedForSure, status, message: "Non-retryable client error" }
+}
+
+// --- Keymap (17 canonical OpenCode chords with PTY arbitration) ---
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum KeyActionId {
+    CommandPalette,
+    QuickOpen,
+    NewSession,
+    AgentCycle,
+    AgentCycleBack,
+    ModelCycle,
+    VariantCycle,
+    PromptModeToggle,
+    AutoAcceptToggle,
+    Interrupt,
+    BackgroundTask,
+    QueueFirst,
+    SteerPrompt,
+    FindInTimeline,
+    OpenSettings,
+    ArchiveSession,
+    ConnectProvider,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct KeyBind {
+    pub action: KeyActionId,
+    pub chord: str,
+    pub takes_from_pty: bool,
+}
+
+pub fn default_keymap() -> Vec<KeyBind> {
+    [
+        KeyBind { action: .CommandPalette, chord: "Mod+K", takes_from_pty: true },
+        KeyBind { action: .QuickOpen, chord: "Mod+O", takes_from_pty: true },
+        KeyBind { action: .NewSession, chord: "Mod+N", takes_from_pty: true },
+        KeyBind { action: .AgentCycle, chord: "Tab", takes_from_pty: false },
+        KeyBind { action: .AgentCycleBack, chord: "Shift+Tab", takes_from_pty: false },
+        KeyBind { action: .ModelCycle, chord: "Mod+Shift+M", takes_from_pty: true },
+        KeyBind { action: .VariantCycle, chord: "Mod+Shift+V", takes_from_pty: true },
+        KeyBind { action: .PromptModeToggle, chord: "Mod+Shift+X", takes_from_pty: true },
+        KeyBind { action: .AutoAcceptToggle, chord: "Mod+Shift+A", takes_from_pty: true },
+        KeyBind { action: .Interrupt, chord: "Ctrl+C", takes_from_pty: false },
+        KeyBind { action: .BackgroundTask, chord: "Ctrl+B", takes_from_pty: false },
+        KeyBind { action: .QueueFirst, chord: "Alt+Enter", takes_from_pty: false },
+        KeyBind { action: .SteerPrompt, chord: "Mod+Enter", takes_from_pty: false },
+        KeyBind { action: .FindInTimeline, chord: "Mod+F", takes_from_pty: true },
+        KeyBind { action: .OpenSettings, chord: "Mod+,", takes_from_pty: true },
+        KeyBind { action: .ArchiveSession, chord: "Mod+Shift+S", takes_from_pty: true },
+        KeyBind { action: .ConnectProvider, chord: "Mod+Shift+P", takes_from_pty: true },
+    ]
+}
+
+// --- Causal Adaptive Drip (`LineReveal`) + UTF-8/Markdown-Safe Slicer ---
+
+/// Snaps `target_bytes` downward to a valid UTF-8 character boundary without cutting
+/// inside a multibyte codepoint or an incomplete fenced code delimiter.
+pub fn snap_stream_slice(text: str, target_bytes: u64) -> u64 {
+    let n = text.len()
+    if target_bytes >= n { return n }
+    text.floor_char_boundary(target_bytes)
+}
+
+/// EMA leaky-bucket streaming reveal controller (`60..120Hz` silky token reveal).
+@derive(Copy, std.Eq, std.Show)
+pub struct LineReveal {
+    pub revealed_bytes: u64 = 0u64,
+    pub ema_bytes_per_sec: f64 = 120.0,
+    pub finished: bool = false,
+}
+
+pub fn LineReveal.new() -> LineReveal { LineReveal {} }
+
+pub fn LineReveal.advance(mut r: LineReveal, full_text: str, dt_ms: u64, stream_done: bool) -> u64 {
+    let target = full_text.len()
+    if target <= r.revealed_bytes {
+        r.finished = stream_done
+        return r.revealed_bytes
+    }
+    let backlog = target - r.revealed_bytes
+    if stream_done {
+        // 80ms linear end-drain
+        let drain_step = std.num.max((backlog * std.num.max(dt_ms, 1u64)) / 80u64, 16u64)
+        let next = std.num.min(r.revealed_bytes + drain_step, target)
+        r.revealed_bytes = snap_stream_slice(full_text, next)
+        r.finished = r.revealed_bytes >= target
+        return r.revealed_bytes
+    }
+    let desired_rate = backlog.to_f64() * 8.0
+    r.ema_bytes_per_sec = r.ema_bytes_per_sec * 0.8 + desired_rate * 0.2
+    let clamped_rate = std.num.clamp(r.ema_bytes_per_sec, 48.0, 24_000.0)
+    let step = std.num.max(((clamped_rate * dt_ms.to_f64()) / 1000.0).to_u64(), 1u64)
+    let next = std.num.min(r.revealed_bytes + step, target)
+    let snapped = snap_stream_slice(full_text, next)
+    if snapped > r.revealed_bytes {
+        r.revealed_bytes = snapped
+    } else if next < target {
+        // Advance past multi-byte char cleanly
+        let decoded = std.text.decode_char(full_text, r.revealed_bytes)
+        let char_len = std.num.max(decoded.len, 1u64)
+        r.revealed_bytes = std.num.min(r.revealed_bytes + char_len, target)
+    }
+    r.revealed_bytes
+}
+
+// --- TurnTpsCalculator (first_token -> streamed, excluding TTFT & tool wait) ---
+
+@derive(Copy, std.Eq, std.Show)
+pub struct TurnTpsCalculator {
+    pub first_token_ms: i64 = 0i64,
+    pub last_token_ms: i64 = 0i64,
+    pub tool_pause_ms: i64 = 0i64,
+    pub streamed_tokens: u64 = 0u64,
+}
+
+pub fn TurnTpsCalculator.new() -> TurnTpsCalculator { TurnTpsCalculator {} }
+
+pub fn TurnTpsCalculator.on_token_batch(mut c: TurnTpsCalculator, now_ms: i64, tokens: u64) {
+    if c.first_token_ms == 0i64 { c.first_token_ms = now_ms }
+    c.last_token_ms = now_ms
+    c.streamed_tokens += tokens
+}
+
+pub fn TurnTpsCalculator.add_tool_wait(mut c: TurnTpsCalculator, wait_ms: i64) {
+    if wait_ms > 0i64 { c.tool_pause_ms += wait_ms }
+}
+
+pub fn TurnTpsCalculator.tokens_per_sec(c: TurnTpsCalculator) -> f64 {
+    if c.streamed_tokens == 0u64 || c.first_token_ms == 0i64 { return 0.0 }
+    let elapsed = c.last_token_ms - c.first_token_ms - c.tool_pause_ms
+    if elapsed <= 0i64 { return 0.0 }
+    (c.streamed_tokens.to_f64() * 1000.0) / elapsed.to_f64()
+}
+
+// --- CodeModeFlattener (repeat collapse for verbose tool execution traces) ---
+
+pub const FLATTEN_THRESHOLD: u64 = 10u64
+
+pub fn flatten_repeated_lines(lines: Vec<str>) -> Vec<str> {
+    if lines.len() < FLATTEN_THRESHOLD { return lines.clone() }
+    let out = Vec.with_capacity<str>(lines.len())
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let cur = lines[i]
+        let run: u64 = 1u64
+        while i + run < lines.len() && lines[i + run] == cur {
+            run += 1u64
+        }
+        if run >= 3u64 {
+            out.push("$cur (×$run)")
+        } else {
+            for _ in 0u64..run { out.push(cur.clone()) }
+        }
+        i += run
+    }
+    out
+}

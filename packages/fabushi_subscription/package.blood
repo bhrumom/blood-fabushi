@@ -1,0 +1,12 @@
+/// Pure-Blood Paid Subscription, Billing, 3-Window Go Allowance, Atomic 2-Phase Reserve/Capture,
+/// Multi-Rail Payment Verification, Scoped fb_sk_* API Keys, 6-Audience Budgets, BYOK,
+/// and MiniApp OAuth/Payments/Entitlements (`caps: []`, zero unsafe).
+Package {
+    name: "fabushi_subscription"
+    version: "4.0.0-beta.1"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "fabushi_core", source: .Path { path: "../fabushi_core" } }
+    ]
+}

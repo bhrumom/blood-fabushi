@@ -1,0 +1,296 @@
+/// Architectural guardrail verifier and hot-path benchmark runner for Blood-Fabushi.
+namespace fabushi_verify
+
+@derive(Eq, Show, std.Json)
+pub struct GuardrailReport {
+    pub zero_unsafe_ok: bool
+    pub zero_cli_desktop_dep_ok: bool
+    pub zero_telegram_dc_ok: bool
+    pub r5_layout_constants_ok: bool
+    pub brand_canonical_ok: bool
+    pub feature_parity_counts_ok: bool
+    pub files_scanned: u64
+    pub violations: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BenchmarkEntry {
+    pub name: str
+    pub iterations: u64
+    pub total_ns: u64
+    pub ns_per_op: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VerifySummary {
+    pub version: str
+    pub all_passed: bool
+    pub guardrails: GuardrailReport
+    pub benchmarks: Vec<BenchmarkEntry>
+}
+
+priv fn check_r5_layout_constants() -> bool {
+    fabushi_ui_specs.NAV_RAIL_WIDTH == 52.0f32
+        && fabushi_ui_specs.OPENBOT_PAGE_RAIL_WIDTH == 52.0f32
+        && fabushi_ui_specs.CHAT_SIDEBAR_DEFAULT_WIDTH == 288.0f32
+        && fabushi_ui_specs.ROW_HEIGHT == 62.0f32
+        && fabushi_ui_specs.CONTEXT_INSPECTOR_DRAWER_WIDTH == 320.0f32
+        && fabushi_ui_specs.MSG_MIN_WIDTH == 160.0f32
+        && fabushi_ui_specs.MSG_MAX_WIDTH == 430.0f32
+}
+
+priv fn check_feature_parity_counts() -> bool {
+    let providers: u64 = fabushi_harness.builtin_provider_presets().len()
+    let drivers: u64 = fabushi_harness.builtin_link_subscription_drivers().len()
+    let worlds: u64 = fabushi_fworld.builtin_world_catalog().len()
+    let sutras: u64 = fabushi_harness.flagship_dharma_sutras().len()
+    let broadcasts: u64 = fabushi_harness.flagship_broadcast_presets().len()
+    let cdp_methods: u64 = fabushi_policy.allowed_cdp_methods().len()
+    let themes: u64 = fabushi_ui_specs.all_theme_presets().len()
+    providers == 51u64
+        && drivers == 12u64
+        && worlds == 14u64
+        && sutras == 8u64
+        && broadcasts == 4u64
+        && cdp_methods == 28u64
+        && themes == 11u64
+}
+
+priv fn scan_source_tree(packages_dir: str, mut report: GuardrailReport) needs { std.sys.Fs } {
+    let u_pfx: str = "std."
+    let u_sfx: str = "Unsafe"
+    let unsafe_tok: str = "${u_pfx}${u_sfx}"
+    let t_pfx: str = "https://"
+    let t_sfx: str = "api.telegram.org"
+    let tg_api_tok: str = "${t_pfx}${t_sfx}"
+
+    let pkg_entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(packages_dir)
+    let .Some(pkg_entries) = pkg_entries_opt else { return }
+
+    for pkg_ent in pkg_entries {
+        let pkg_path: str = "${packages_dir}/${pkg_ent.name}"
+        let files_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(pkg_path)
+        let .Some(files) = files_opt else { continue }
+        for f in files {
+            if !f.name.ends_with(".blood") { continue }
+            let full_path: str = "${pkg_path}/${f.name}"
+            let content_opt: Option<str> = try std.sys.Fs.read_text(full_path)
+            let .Some(content) = content_opt else { continue }
+            report.files_scanned += 1u64
+
+            if pkg_ent.name != "fabushi_verify" {
+                for line in content.lines() {
+                    let trimmed: str = line.trim()
+                    if trimmed.starts_with("//") { continue }
+                    if trimmed.contains(unsafe_tok) {
+                        report.zero_unsafe_ok = false
+                        report.violations.push("Unsafe capability reference found in ${full_path}")
+                        break
+                    }
+                }
+            }
+            if !f.name.ends_with("_tests.blood") && f.name != "brand.blood" && pkg_ent.name != "fabushi_verify" {
+                for line in content.lines() {
+                    let trimmed: str = line.trim()
+                    if trimmed.starts_with("//") { continue }
+                    if trimmed.contains(tg_api_tok) {
+                        report.zero_telegram_dc_ok = false
+                        report.violations.push("Forbidden external DC URL in ${full_path}")
+                        break
+                    }
+                }
+            }
+            if pkg_ent.name == "fabushi_cli" && f.name == "package.blood" {
+                for line in content.lines() {
+                    let trimmed: str = line.trim()
+                    if trimmed.starts_with("//") { continue }
+                    if trimmed.contains("fabushi_desktop") || trimmed.contains("name: \"ui\"") {
+                        report.zero_cli_desktop_dep_ok = false
+                        report.violations.push("fabushi_cli must NOT depend on fabushi_desktop or pkg/ui")
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn run_guardrails(packages_dir: str) -> GuardrailReport needs { std.sys.Fs } {
+    let report: GuardrailReport = GuardrailReport {
+        zero_unsafe_ok: true,
+        zero_cli_desktop_dep_ok: true,
+        zero_telegram_dc_ok: true,
+        r5_layout_constants_ok: check_r5_layout_constants(),
+        brand_canonical_ok: fabushi_core.BRAND_NAME == "Fabushi"
+            && fabushi_core.DEFAULT_SERVER_URL == "https://connect.ombhrum.com"
+            && !fabushi_core.is_forbidden_outbound_url(fabushi_core.DEFAULT_SERVER_URL),
+        feature_parity_counts_ok: check_feature_parity_counts(),
+        files_scanned: 0u64,
+        violations: [],
+    }
+    if !report.r5_layout_constants_ok {
+        report.violations.push("R5 layout constants mismatch")
+    }
+    if !report.brand_canonical_ok {
+        report.violations.push("Canonical Fabushi brand/origin invariant failed")
+    }
+    if !report.feature_parity_counts_ok {
+        report.violations.push("Feature parity counts mismatch (expected 51/12/14/8/4/28/11)")
+    }
+    scan_source_tree(packages_dir, mut report)
+    report
+}
+
+pub fn run_benchmarks() -> Vec<BenchmarkEntry> needs { std.sys.Clock } {
+    let out: Vec<BenchmarkEntry> = []
+
+    // 1. FastDialogIndex O(1) lookup across 10,000 dialogs.
+    let idx: fabushi_opencode.FastDialogIndex = fabushi_opencode.FastDialogIndex.with_capacity(10_000u64)
+    for i in 0u64..10_000u64 {
+        idx.upsert(fabushi_opencode.IndexedDialog {
+            id: i + 1u64,
+            title: "Dialog #${i}",
+            preview: "Message preview ${i}",
+            unread_count: (i % 5u64).to_u32(),
+            pinned: i < 5u64,
+            last_activity_ts: 1735400000i64 + i.to_i64(),
+        })
+    }
+    let t0: u64 = std.sys.Clock.now()
+    let lookup_iters: u64 = 50_000u64
+    let sum_unread: u64 = 0u64
+    for i in 0u64..lookup_iters {
+        let cid: u64 = (i % 10_000u64) + 1u64
+        sum_unread += idx.unread_of(cid).to_u64()
+    }
+    let dt0: u64 = std.sys.Clock.now() - t0
+    if sum_unread == 0u64 { assert false }
+    out.push(BenchmarkEntry {
+        name: "FastDialogIndex O(1) lookup (10k dialogs)",
+        iterations: lookup_iters,
+        total_ns: dt0,
+        ns_per_op: dt0 / lookup_iters,
+    })
+
+    // 2. ViewportVirtualizer O(log N) Fenwick Tree scroll lookup across 100,000 rows.
+    let heights: Vec<f64> = []
+    for _ in 0u64..100_000u64 {
+        heights.push(62.0)
+    }
+    let virt: fabushi_opencode.ViewportVirtualizer = fabushi_opencode.ViewportVirtualizer.from_heights(heights)
+    let t1: u64 = std.sys.Clock.now()
+    let scroll_iters: u64 = 100_000u64
+    let row_acc: u64 = 0u64
+    for i in 0u64..scroll_iters {
+        let offset_px: f64 = ((i % 100_000u64) * 62u64).to_f64()
+        row_acc += virt.index_at_offset(offset_px)
+    }
+    let dt1: u64 = std.sys.Clock.now() - t1
+    if row_acc == 0u64 { assert false }
+    out.push(BenchmarkEntry {
+        name: "ViewportVirtualizer Fenwick O(log N) (100k rows)",
+        iterations: scroll_iters,
+        total_ns: dt1,
+        ns_per_op: dt1 / scroll_iters,
+    })
+
+    // 3. BM25F Progressive Tool Catalog search.
+    let catalog: fabushi_harness.FabushiToolCatalog = fabushi_harness.FabushiToolCatalog.new()
+    catalog.register(fabushi_harness.ToolSpec { name: "send_message", summary: "Send message", description: "Send IM chat message", tags: "im message send", schema_json: "{}", tier: .DirectCore })
+    catalog.register(fabushi_harness.ToolSpec { name: "search_messages", summary: "Search messages", description: "Search chat dialogs", tags: "search message", schema_json: "{}", tier: .DirectCore })
+    catalog.register(fabushi_harness.ToolSpec { name: "browser_navigate", summary: "Navigate browser", description: "Navigate browser under SSRF policy", tags: "browser web", schema_json: "{}", tier: .Deferred })
+    let t2: u64 = std.sys.Clock.now()
+    let bm_iters: u64 = 1_000u64
+    let hit_acc: u64 = 0u64
+    for _ in 0u64..bm_iters {
+        let hits: Vec<fabushi_harness.ToolSearchHit> = catalog.search_bm25f("send message search browser", 5u64)
+        hit_acc += hits.len()
+    }
+    let dt2: u64 = std.sys.Clock.now() - t2
+    if hit_acc == 0u64 { assert false }
+    out.push(BenchmarkEntry {
+        name: "BM25F 2-Tier Tool Catalog Search",
+        iterations: bm_iters,
+        total_ns: dt2,
+        ns_per_op: dt2 / bm_iters,
+    })
+
+    // 4. 5-bit 63-bar Voice Waveform encode + decode round-trip.
+    let bars: Vec<u8> = []
+    for i in 0u64..63u64 { bars.push((i % 32u64).to_u8()) }
+    let t3: u64 = std.sys.Clock.now()
+    let wf_iters: u64 = 50_000u64
+    let wf_acc: u64 = 0u64
+    for _ in 0u64..wf_iters {
+        let enc: Vec<u8> = fabushi_media.encode_waveform_5bit(bars.view_of())
+        let dec: Vec<f32> = fabushi_media.decode_waveform_5bit(enc.view_of(), 63u64)
+        wf_acc += dec.len()
+    }
+    let dt3: u64 = std.sys.Clock.now() - t3
+    if wf_acc == 0u64 { assert false }
+    out.push(BenchmarkEntry {
+        name: "5-bit 63-bar Voice Waveform Encode+Decode",
+        iterations: wf_iters,
+        total_ns: dt3,
+        ns_per_op: dt3 / wf_iters,
+    })
+
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        let packages_dir: str = "packages"
+        let json_mode: bool = false
+        let i: u64 = 0u64
+        while i < args.len() {
+            if args[i] == "--json" {
+                json_mode = true
+                i += 1u64
+            } else if args[i] == "--packages-dir" && i + 1u64 < args.len() {
+                packages_dir = args[i + 1u64].clone()
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        let g: GuardrailReport = run_guardrails(packages_dir)
+        let b: Vec<BenchmarkEntry> = run_benchmarks()
+        let all_ok: bool = g.zero_unsafe_ok
+            && g.zero_cli_desktop_dep_ok
+            && g.zero_telegram_dc_ok
+            && g.r5_layout_constants_ok
+            && g.brand_canonical_ok
+            && g.feature_parity_counts_ok
+            && g.violations.len() == 0u64
+        let summary: VerifySummary = VerifySummary {
+            version: fabushi_core.APP_VERSION,
+            all_passed: all_ok,
+            guardrails: g,
+            benchmarks: b,
+        }
+        if json_mode {
+            let encoded: str = std.json.encode_pretty(summary)
+            let _ = try std.sys.Stdio.write_out("${encoded}\n")
+        } else {
+            let _ = try std.sys.Stdio.write_out("=== Blood-Fabushi ${summary.version} Guardrail & Benchmark Report ===\n")
+            let _ = try std.sys.Stdio.write_out("Files scanned: ${summary.guardrails.files_scanned}\n")
+            let _ = try std.sys.Stdio.write_out("Zero std.Unsafe: ${summary.guardrails.zero_unsafe_ok}\n")
+            let _ = try std.sys.Stdio.write_out("Zero CLI->Desktop Dep: ${summary.guardrails.zero_cli_desktop_dep_ok}\n")
+            let _ = try std.sys.Stdio.write_out("Zero-Telegram-DC Purity: ${summary.guardrails.zero_telegram_dc_ok}\n")
+            let _ = try std.sys.Stdio.write_out("R5 Layout Constants: ${summary.guardrails.r5_layout_constants_ok}\n")
+            let _ = try std.sys.Stdio.write_out("Canonical Fabushi Brand: ${summary.guardrails.brand_canonical_ok}\n")
+            let _ = try std.sys.Stdio.write_out("Feature Parity Counts (51/12/14/8/4/28/11): ${summary.guardrails.feature_parity_counts_ok}\n")
+            for v in summary.guardrails.violations {
+                let _ = try std.sys.Stdio.write_out("  VIOLATION: ${v}\n")
+            }
+            let _ = try std.sys.Stdio.write_out("\nHot-Path Benchmarks:\n")
+            for bm in summary.benchmarks {
+                let _ = try std.sys.Stdio.write_out("  • ${bm.name}: ${bm.ns_per_op} ns/op (${bm.iterations} iters, ${bm.total_ns / 1_000_000u64} ms total)\n")
+            }
+            let _ = try std.sys.Stdio.write_out("\nOVERALL: ${if summary.all_passed { "PASS" } else { "FAIL" }}\n")
+        }
+        if summary.all_passed { 0u8 } else { 1u8 }
+    }
+}

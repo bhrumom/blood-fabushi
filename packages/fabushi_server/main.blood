@@ -1,0 +1,151 @@
+/// Entrypoint for `fabushi-server` (`fabushi_server.main`) and reusable runner
+/// `fabushi_server.run_miniapp_server()` invoked by `fabushi_miniapp_server.main`.
+namespace fabushi_server
+
+priv fn parse_server_args(args: Vec<str>) -> (ServerStartConfig, bool) {
+    let cfg: ServerStartConfig = ServerStartConfig {}
+    let show_help: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            show_help = true
+            i += 1u64
+        } else if a == "--host" && i + 1u64 < args.len() {
+            cfg.host = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--port" && i + 1u64 < args.len() {
+            let p_opt: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            if p_opt is .Some(p) && p <= 65535u64 {
+                cfg.port = p.to_u16()
+            }
+            i += 2u64
+        } else if a == "--db" && i + 1u64 < args.len() {
+            cfg.db_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--memory-db" {
+            cfg.in_memory_db = true
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    (cfg, show_help)
+}
+
+priv fn serve_with_store(
+    st_mux: std.sync.Mutex<ServerState>,
+    move srv: http.BoundServer,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+    provide {
+        LiveServerStore(st_mux),
+        FabushiExchange,
+        http.Ticker.None,
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+    } {
+        let sig_opt: Option<std.sys.SignalWatcher> = try std.sys.Signals.open([.Int, .Term])
+        match sig_opt {
+            .Some(signals) => {
+                defer { let _ = try signals.close() }
+                let _: Option<()> = try srv.run_on_signals(signals)
+            }
+            .None => {
+                let _: Option<()> = try srv.run()
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        let (cfg, show_help): (ServerStartConfig, bool) = parse_server_args(args)
+        if show_help {
+            let _ = try std.sys.Stdio.write_out(
+                "fabushi-server ${fabushi_core.APP_VERSION} — Pure-Blood Unified Server\nUsage: fabushi-server [--host 0.0.0.0|127.0.0.1] [--port 8080] [--db PATH | --memory-db]\n"
+            )
+            return 0u8
+        }
+        if std.sys.Env.var("FABUSHI_PORT") is .Some(ep) && cfg.port == 8080u16 {
+            let p_opt: Option<u64> = try std.num.parse_u64(ep)
+            if p_opt is .Some(p) && p <= 65535u64 { cfg.port = p.to_u16() }
+        }
+        if std.sys.Env.var("FABUSHI_DB_PATH") is .Some(dp) && cfg.db_path == "./data/fabushi.db" {
+            cfg.db_path = dp
+        }
+        if std.sys.Env.var("FABUSHI_TURN_SECRET") is .Some(ts) {
+            cfg.turn_secret = ts
+        }
+        if std.sys.Env.var("FABUSHI_PUBLIC_ORIGIN") is .Some(po) {
+            cfg.public_origin = po
+        }
+
+        let state_opt: Option<ServerState> = try ServerState.new(cfg.clone())
+        let .Some(state) = state_opt else {
+            std.sys.Stdio.eprintln("fabushi-server error: failed to open bsqlite database at ${cfg.db_path}")
+            return 1u8
+        }
+        let st_mux: std.sync.Mutex<ServerState> = std.sync.Mutex.new<ServerState>(move state)
+        defer { std.sync.Mutex.into_inner<ServerState>(move st_mux).close() }
+
+        let addr_u32: u32 = if cfg.host == "127.0.0.1" || cfg.host == "localhost" { http.LOOPBACK } else { http.ANY_ADDR }
+        let bind_cfg: http.ServerConfig = http.ServerConfig {
+            addr: addr_u32,
+            port: cfg.port,
+            drain_ms: 3_000u64,
+        }
+        let bound_opt: Option<(http.BoundServer, http.ServerHandle)> = try http.BoundServer.bind(move bind_cfg)
+        let .Some((srv, handle)) = bound_opt else {
+            std.sys.Stdio.eprintln("fabushi-server error: failed to bind ${cfg.host}:${cfg.port}")
+            return 1u8
+        }
+        let actual_port: u16 = handle.port()
+        std.sys.Stdio.eprintln("fabushi-server ${fabushi_core.APP_VERSION} listening on http://${cfg.host}:${actual_port} (db=${cfg.db_path})")
+        serve_with_store(st_mux, move srv)
+        handle.release()
+        0u8
+    }
+}
+
+/// Standalone Flagship 全球法布施 & `.fapp` MiniApp Server runner (invoked by `fabushi_miniapp_server.main`).
+pub fn run_miniapp_server() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+    let args: Vec<str> = std.os.args()
+    let port: u16 = 8090u16
+    let host: str = "0.0.0.0"
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--help" || args[i] == "-h" {
+            let _ = try std.sys.Stdio.write_out(
+                "fabushi-miniapp-server ${fabushi_core.APP_VERSION} — Flagship 全球法布施 & .fapp Host\nUsage: fabushi-miniapp-server [--host 0.0.0.0|127.0.0.1] [--port 8090]\n"
+            )
+            return 0u8
+        } else if args[i] == "--port" && i + 1u64 < args.len() {
+            let p_opt: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            if p_opt is .Some(p) && p <= 65535u64 { port = p.to_u16() }
+            i += 2u64
+        } else if args[i] == "--host" && i + 1u64 < args.len() {
+            host = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    if std.sys.Env.var("FABUSHI_MINIAPP_PORT") is .Some(ep) && port == 8090u16 {
+        let p_opt: Option<u64> = try std.num.parse_u64(ep)
+        if p_opt is .Some(p) && p <= 65535u64 { port = p.to_u16() }
+    }
+    let addr_u32: u32 = if host == "127.0.0.1" || host == "localhost" { http.LOOPBACK } else { http.ANY_ADDR }
+    std.sys.Stdio.eprintln("fabushi-miniapp-server ${fabushi_core.APP_VERSION} listening on http://${host}:${port}")
+    provide { MiniAppServerApp } {
+        let _: Option<()> = try {
+            let listener: std.os.Fd = http.listen_on(addr_u32, port)?
+            defer { let _ = try std.sys.Net.close(move listener) }
+            let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term])?
+            defer { let _ = try signals.close() }
+            http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+        }
+    }
+    0u8
+}

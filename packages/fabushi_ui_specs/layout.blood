@@ -1,0 +1,276 @@
+/// Canonical shell layout constants and responsive column-width calculator shared
+/// across Desktop GPU UI, TUI, and headless CLI UI probe verification.
+namespace fabushi_ui_specs
+
+// --- Canonical Fabushi Shell Layout Constants (R5 parity with gpui-fabushi) ---
+
+pub const NAV_RAIL_WIDTH: f32 = 52.0
+pub const OPENBOT_PAGE_RAIL_WIDTH: f32 = 52.0
+pub const CHAT_SIDEBAR_DEFAULT_WIDTH: f32 = 288.0
+pub const CHAT_SIDEBAR_MIN_WIDTH: f32 = 128.0
+pub const CHAT_SIDEBAR_MAX_WIDTH: f32 = 400.0
+pub const CHAT_SIDEBAR_COMPACT_WIDTH: f32 = 88.0
+pub const ROW_HEIGHT: f32 = 62.0
+pub const CONTEXT_INSPECTOR_DRAWER_WIDTH: f32 = 320.0
+pub const MSG_MIN_WIDTH: f32 = 160.0
+pub const MSG_MAX_WIDTH: f32 = 430.0
+pub const SHELL_NARROW_BREAKPOINT_PX: f32 = 720.0
+pub const INSPECTOR_RESPONSIVE_THRESHOLD_PX: f32 = 1080.0
+pub const OPENBOT_HEADER_HEIGHT: f32 = 38.0
+pub const SETTINGS_PANEL_DEFAULT_WIDTH: f32 = 360.0
+pub const BROWSER_PANEL_DEFAULT_WIDTH: f32 = 440.0
+pub const FEED_PANEL_DEFAULT_WIDTH: f32 = 460.0
+
+priv const MEDIUM_SIDEBAR_COMPACT_THRESHOLD_PX: f32 = 840.0
+priv const MESSAGE_HORIZONTAL_GUTTER_PX: f32 = 48.0
+priv const PRO_MIN_TARGET_PX: f32 = 32.0
+
+// --- Responsive Breakpoints & Placement Enums ---
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum ShellBreakpoint {
+    Narrow,
+    Medium,
+    Wide,
+}
+
+pub fn ShellBreakpoint.as_str(bp: ShellBreakpoint) -> str {
+    match bp {
+        .Narrow => "narrow",
+        .Medium => "medium",
+        .Wide => "wide",
+    }
+}
+
+/// Classifies a window width into `Narrow` (<720), `Medium` (720..<1080), or `Wide` (>=1080).
+pub fn ShellBreakpoint.from_width(window_w: f32) -> ShellBreakpoint {
+    let w = sanitize_dim(window_w)
+    if w < SHELL_NARROW_BREAKPOINT_PX {
+        .Narrow
+    } else if w < INSPECTOR_RESPONSIVE_THRESHOLD_PX {
+        .Medium
+    } else {
+        .Wide
+    }
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum SidebarMode {
+    Hidden,
+    Compact,
+    Expanded,
+}
+
+pub fn SidebarMode.as_str(m: SidebarMode) -> str {
+    match m {
+        .Hidden => "hidden",
+        .Compact => "compact",
+        .Expanded => "expanded",
+    }
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum InspectorPlacement {
+    Closed,
+    OverlayDrawer,
+    DockedRight,
+}
+
+pub fn InspectorPlacement.as_str(p: InspectorPlacement) -> str {
+    match p {
+        .Closed => "closed",
+        .OverlayDrawer => "overlay_drawer",
+        .DockedRight => "docked_right",
+    }
+}
+
+/// Deterministic layout output for a given viewport, inspector toggle, and UX complexity mode.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct ResponsiveLayoutPlan {
+    pub window_width: f32,
+    pub window_height: f32,
+    pub breakpoint: ShellBreakpoint,
+    pub simple_mode: bool,
+    pub nav_rail_width: f32,
+    pub sidebar_mode: SidebarMode,
+    pub sidebar_collapsed: bool,
+    pub sidebar_width: f32,
+    pub main_pane_width: f32,
+    pub inspector_open: bool,
+    pub inspector_placement: InspectorPlacement,
+    pub inspector_width: f32,
+    pub inspector_docked_width: f32,
+    pub header_height: f32,
+    pub content_height: f32,
+    pub max_message_width: f32,
+    pub row_height: f32,
+    pub min_target_px: f32,
+    pub visible_row_capacity: u32,
+}
+
+priv fn sanitize_dim(v: f32) -> f32 {
+    if std.f32.is_finite(v) && v > 0.0 { v } else { 0.0 }
+}
+
+/// Clamps a user-requested sidebar width safely into `[CHAT_SIDEBAR_MIN_WIDTH, CHAT_SIDEBAR_MAX_WIDTH]`.
+pub fn clamp_sidebar_width(requested: f32) -> f32 {
+    if !std.f32.is_finite(requested) {
+        return CHAT_SIDEBAR_DEFAULT_WIDTH
+    }
+    std.f32.clamp(requested, CHAT_SIDEBAR_MIN_WIDTH, CHAT_SIDEBAR_MAX_WIDTH)
+}
+
+/// Computes the canonical message bubble max width for a given main pane width.
+pub fn compute_message_bubble_width(main_pane_width: f32) -> f32 {
+    let w = sanitize_dim(main_pane_width)
+    if w <= 0.0 { return 0.0 }
+    if w < MSG_MIN_WIDTH { return w }
+    let available = w - MESSAGE_HORIZONTAL_GUTTER_PX
+    std.f32.clamp(available, MSG_MIN_WIDTH, MSG_MAX_WIDTH)
+}
+
+/// Computes exact responsive column widths, sidebar collapse state, and inspector docking
+/// behavior using the default sidebar width (`CHAT_SIDEBAR_DEFAULT_WIDTH`).
+pub fn compute_layout_plan(
+    window_w: f32,
+    window_h: f32,
+    inspector_open: bool,
+    simple_mode: bool,
+) -> ResponsiveLayoutPlan {
+    let ux_mode: UxComplexityMode = if simple_mode { .Simple } else { .Pro }
+    compute_layout_plan_with_sidebar(
+        window_w,
+        window_h,
+        inspector_open,
+        ux_mode,
+        CHAT_SIDEBAR_DEFAULT_WIDTH,
+    )
+}
+
+/// Computes responsive layout metrics with an explicit preferred sidebar width.
+/// Guarantees `nav_rail_width + sidebar_width + main_pane_width + inspector_docked_width == sanitized_w`.
+pub fn compute_layout_plan_with_sidebar(
+    window_w: f32,
+    window_h: f32,
+    inspector_open: bool,
+    ux_mode: UxComplexityMode,
+    preferred_sidebar_w: f32,
+) -> ResponsiveLayoutPlan {
+    let simple_mode = ux_mode.is_simple()
+    let safe_w = sanitize_dim(window_w)
+    let safe_h = sanitize_dim(window_h)
+    let bp = ShellBreakpoint.from_width(safe_w)
+    let clamped_pref = clamp_sidebar_width(preferred_sidebar_w)
+
+    let nav_rail_width: f32 = match bp {
+        .Narrow => 0.0,
+        .Medium | .Wide => if simple_mode { OPENBOT_PAGE_RAIL_WIDTH } else { NAV_RAIL_WIDTH },
+    }
+
+    let sidebar_mode: SidebarMode = match bp {
+        .Narrow => .Hidden,
+        .Medium => if safe_w < MEDIUM_SIDEBAR_COMPACT_THRESHOLD_PX || simple_mode {
+            .Compact
+        } else {
+            .Expanded
+        },
+        .Wide => .Expanded,
+    }
+
+    let sidebar_collapsed: bool = match sidebar_mode {
+        .Expanded => false,
+        .Hidden | .Compact => true,
+    }
+
+    let sidebar_width: f32 = match sidebar_mode {
+        .Hidden => 0.0,
+        .Compact => CHAT_SIDEBAR_COMPACT_WIDTH,
+        .Expanded => match bp {
+            .Medium => {
+                let proportional = std.f32.floor(safe_w * 0.28)
+                let cap = std.f32.min(clamped_pref, CHAT_SIDEBAR_DEFAULT_WIDTH)
+                std.f32.clamp(proportional, CHAT_SIDEBAR_MIN_WIDTH, std.f32.max(CHAT_SIDEBAR_MIN_WIDTH, cap))
+            },
+            .Wide => {
+                // Keep at least MSG_MIN_WIDTH for the main pane when inspector is docked.
+                let reserved_inspector: f32 = if inspector_open { CONTEXT_INSPECTOR_DRAWER_WIDTH } else { 0.0 }
+                let max_for_sidebar = std.f32.max(
+                    CHAT_SIDEBAR_MIN_WIDTH,
+                    safe_w - nav_rail_width - reserved_inspector - MSG_MIN_WIDTH,
+                )
+                std.f32.min(clamped_pref, std.f32.min(CHAT_SIDEBAR_MAX_WIDTH, max_for_sidebar))
+            },
+            .Narrow => 0.0,
+        },
+    }
+
+    let inspector_placement: InspectorPlacement = if !inspector_open {
+        .Closed
+    } else {
+        match bp {
+            .Wide => .DockedRight,
+            .Medium | .Narrow => .OverlayDrawer,
+        }
+    }
+
+    let inspector_width: f32 = match inspector_placement {
+        .Closed => 0.0,
+        .OverlayDrawer => std.f32.min(CONTEXT_INSPECTOR_DRAWER_WIDTH, safe_w),
+        .DockedRight => CONTEXT_INSPECTOR_DRAWER_WIDTH,
+    }
+
+    let inspector_docked_width: f32 = match inspector_placement {
+        .DockedRight => inspector_width,
+        .Closed | .OverlayDrawer => 0.0,
+    }
+
+    let main_pane_width = std.f32.max(
+        0.0,
+        safe_w - nav_rail_width - sidebar_width - inspector_docked_width,
+    )
+
+    let min_target_px: f32 = if simple_mode { MIN_KID_FRIENDLY_TARGET_PX } else { PRO_MIN_TARGET_PX }
+    let header_height: f32 = if simple_mode {
+        std.f32.max(OPENBOT_HEADER_HEIGHT, MIN_KID_FRIENDLY_TARGET_PX)
+    } else {
+        OPENBOT_HEADER_HEIGHT
+    }
+    let content_height = std.f32.max(0.0, safe_h - header_height)
+    let visible_row_capacity: u32 = if ROW_HEIGHT > 0.0 {
+        std.f32.floor(content_height / ROW_HEIGHT).to_u32()
+    } else {
+        0u32
+    }
+
+    ResponsiveLayoutPlan {
+        window_width: safe_w,
+        window_height: safe_h,
+        breakpoint: bp,
+        simple_mode,
+        nav_rail_width,
+        sidebar_mode,
+        sidebar_collapsed,
+        sidebar_width,
+        main_pane_width,
+        inspector_open,
+        inspector_placement,
+        inspector_width,
+        inspector_docked_width,
+        header_height,
+        content_height,
+        max_message_width: compute_message_bubble_width(main_pane_width),
+        row_height: ROW_HEIGHT,
+        min_target_px,
+        visible_row_capacity,
+    }
+}
+
+/// Returns the default docked width for auxiliary panels (`settings`, `browser`, `feed`, `inspector`).
+pub fn panel_default_width(panel_kind: str) -> f32 {
+    let k = fabushi_core.ascii_lower(panel_kind.trim())
+    if k == "settings" { return SETTINGS_PANEL_DEFAULT_WIDTH }
+    if k == "browser" { return BROWSER_PANEL_DEFAULT_WIDTH }
+    if k == "feed" { return FEED_PANEL_DEFAULT_WIDTH }
+    if k == "inspector" || k == "context" { return CONTEXT_INSPECTOR_DRAWER_WIDTH }
+    CHAT_SIDEBAR_DEFAULT_WIDTH
+}

@@ -1,0 +1,17 @@
+/// Fabushi Remote Computer Daemon (`fabushi-remote-daemon`):
+/// Dual-mode host/guest remote control, CUA 3.0 execution bridge with KillSwitch &
+/// HumanInputArbiter, resumable 256 KiB chunked file transfer with path confinement,
+/// workspace teleportation, clipboard & trajectory bridge, and token rotation.
+Package {
+    name: "fabushi_remote_daemon"
+    version: "4.0.0-beta.1"
+    src: "."
+    entry: "fabushi_remote_daemon.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "fabushi_core", source: .Path { path: "../fabushi_core" } },
+        Dep { name: "fabushi_policy", source: .Path { path: "../fabushi_policy" } },
+        Dep { name: "fabushi_harness", source: .Path { path: "../fabushi_harness" }, caps: [.Clock, .Fs, .Random] },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+}

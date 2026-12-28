@@ -1,0 +1,116 @@
+/// Core domain identifiers, PeerId bit-packing, and provisional client message IDs.
+namespace fabushi_core
+
+/// Starting negative ID for client-side optimistic provisional messages.
+/// Server IDs are strictly positive (`1..=MAX_SERVER_MSG_ID`).
+pub const START_CLIENT_MSG_ID: i64 = -288_230_376_151_711_743i64
+pub const MAX_SERVER_MSG_ID: i64 = 72_057_594_037_927_935i64
+
+/// Peer type tags packed into the top byte of a 56-bit `PeerId` wire representation.
+pub const PEER_TAG_USER: u64 = 0u64
+pub const PEER_TAG_CHAT: u64 = 1u64
+pub const PEER_TAG_CHANNEL: u64 = 2u64
+pub const PEER_TAG_FAKE: u64 = 127u64
+pub const PEER_BARE_MASK: u64 = 0x0000_FFFF_FFFF_FFFFu64
+
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show, std.Json)
+pub struct UserId {
+    pub raw: u64,
+}
+
+pub fn UserId.new(raw: u64) -> UserId { UserId { raw } }
+pub fn UserId.is_valid(u: UserId) -> bool { u.raw > 0u64 }
+
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show, std.Json)
+pub struct ChatId {
+    pub raw: i64,
+}
+
+pub fn ChatId.new(raw: i64) -> ChatId { ChatId { raw } }
+pub fn ChatId.is_valid(c: ChatId) -> bool { c.raw != 0i64 }
+
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show, std.Json)
+pub struct ChannelId {
+    pub raw: u64,
+}
+
+pub fn ChannelId.new(raw: u64) -> ChannelId { ChannelId { raw } }
+
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show, std.Json)
+pub struct TopicId {
+    pub raw: i64,
+}
+
+pub fn TopicId.new(raw: i64) -> TopicId { TopicId { raw } }
+pub fn TopicId.general() -> TopicId { TopicId { raw: 1i64 } }
+
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show, std.Json)
+pub struct MsgId {
+    pub raw: i64,
+}
+
+pub fn MsgId.new(raw: i64) -> MsgId { MsgId { raw } }
+pub fn MsgId.is_server(m: MsgId) -> bool { m.raw > 0i64 && m.raw <= MAX_SERVER_MSG_ID }
+pub fn MsgId.is_provisional(m: MsgId) -> bool { m.raw < 0i64 }
+
+/// Allocates a deterministic negative provisional message ID from a monotonic offset.
+pub fn MsgId.provisional(offset: u64) -> MsgId {
+    let clamped = if offset > 2_000_000_000u64 { 2_000_000_000u64 } else { offset }
+    MsgId { raw: START_CLIENT_MSG_ID + clamped.to_i64() }
+}
+
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show, std.Json)
+pub enum PeerId {
+    User { id: u64 },
+    Chat { id: u64 },
+    Channel { id: u64 },
+    Fake { id: u64 },
+}
+
+pub fn PeerId.user(id: u64) -> PeerId { PeerId.User { id } }
+pub fn PeerId.chat(id: u64) -> PeerId { PeerId.Chat { id } }
+pub fn PeerId.channel(id: u64) -> PeerId { PeerId.Channel { id } }
+pub fn PeerId.fake(id: u64) -> PeerId { PeerId.Fake { id } }
+
+pub fn PeerId.bare_id(p: PeerId) -> u64 {
+    match p {
+        .User { id } => id,
+        .Chat { id } => id,
+        .Channel { id } => id,
+        .Fake { id } => id,
+    }
+}
+
+/// Packs `PeerId` into the canonical 56-bit `(tag << 48) | (bare_id & 0xFFFF_FFFF_FFFF)` encoding.
+pub fn PeerId.to_packed(p: PeerId) -> u64 {
+    let tag = match p {
+        .User { .. } => PEER_TAG_USER,
+        .Chat { .. } => PEER_TAG_CHAT,
+        .Channel { .. } => PEER_TAG_CHANNEL,
+        .Fake { .. } => PEER_TAG_FAKE,
+    }
+    (tag << 48u64) | (p.bare_id() & PEER_BARE_MASK)
+}
+
+/// Unpacks a 56-bit wire peer integer back into a typed `PeerId`.
+pub fn PeerId.from_packed(packed: u64) -> PeerId {
+    let tag = (packed >> 48u64) & 0xFFu64
+    let bare = packed & PEER_BARE_MASK
+    match tag {
+        0u64 => PeerId.User { id: bare },
+        1u64 => PeerId.Chat { id: bare },
+        2u64 => PeerId.Channel { id: bare },
+        _ => PeerId.Fake { id: bare },
+    }
+}
+
+/// Canonical globally unique message locator `(peer, msg_id)`.
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show, std.Json)
+pub struct MessageKey {
+    pub peer: PeerId,
+    pub msg_id: MsgId,
+}
+
+pub fn MessageKey.new(peer: PeerId, msg_id: MsgId) -> MessageKey {
+    MessageKey { peer, msg_id }
+}

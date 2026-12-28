@@ -1,0 +1,210 @@
+/// Unified Action Bus schema definitions shared by CLI, MCP, OpenAPI, and AI Harness.
+namespace fabushi_core
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum ActionCategory {
+    System,
+    Auth,
+    Messaging,
+    Media,
+    Calls,
+    Bots,
+    MiniApps,
+    Agent,
+    Browser,
+    Computer,
+    Workflow,
+    Proactive,
+    Community,
+    Federation,
+    Billing,
+    Moderation,
+}
+
+pub fn ActionCategory.as_str(cat: ActionCategory) -> str {
+    match cat {
+        .System => "system",
+        .Auth => "auth",
+        .Messaging => "messaging",
+        .Media => "media",
+        .Calls => "calls",
+        .Bots => "bots",
+        .MiniApps => "miniapps",
+        .Agent => "agent",
+        .Browser => "browser",
+        .Computer => "computer",
+        .Workflow => "workflow",
+        .Proactive => "proactive",
+        .Community => "community",
+        .Federation => "federation",
+        .Billing => "billing",
+        .Moderation => "moderation",
+    }
+}
+
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show, std.Json)
+pub enum RiskLevel {
+    Low,
+    Medium,
+    High,
+    CriticalDestructive,
+}
+
+pub fn RiskLevel.requires_explicit_approval(r: RiskLevel) -> bool {
+    match r {
+        .High | .CriticalDestructive => true,
+        _ => false,
+    }
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ActionArgSpec {
+    pub name: str,
+    pub arg_type: str,
+    pub required: bool = false,
+    pub description: str,
+    pub default_value: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ActionSpec {
+    pub name: str,
+    pub kebab_name: str,
+    pub category: ActionCategory,
+    pub risk_level: RiskLevel = .Low,
+    pub requires_approval: bool = false,
+    pub description: str,
+    pub args: Vec<ActionArgSpec> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ActionSchemaExport {
+    pub program_name: str,
+    pub version: str,
+    pub actions: Vec<ActionSpec>,
+}
+
+/// Builds the canonical Fabushi Action Bus registry exported to CLI, OpenAPI, and MCP.
+pub fn default_action_schema() -> ActionSchemaExport {
+    let actions: Vec<ActionSpec> = [
+        ActionSpec {
+            name: "chat.send",
+            kebab_name: "msg-send",
+            category: .Messaging,
+            risk_level: .Low,
+            requires_approval: false,
+            description: "Send a text or structured message to a chat or topic",
+            args: [
+                ActionArgSpec { name: "chat_id", arg_type: "integer", required: true, description: "Target chat ID" },
+                ActionArgSpec { name: "text", arg_type: "string", required: true, description: "Message text" },
+                ActionArgSpec { name: "topic_id", arg_type: "integer", required: false, description: "Optional forum topic ID" },
+            ],
+        },
+        ActionSpec {
+            name: "search.query",
+            kebab_name: "search",
+            category: .Messaging,
+            risk_level: .Low,
+            requires_approval: false,
+            description: "Search chats, messages, peers, channels, bots, and hashtags",
+            args: [
+                ActionArgSpec { name: "query", arg_type: "string", required: true, description: "Search query string" },
+                ActionArgSpec { name: "limit", arg_type: "integer", required: false, description: "Max results", default_value: .Some("20") },
+            ],
+        },
+        ActionSpec {
+            name: "agent.turn",
+            kebab_name: "agent-turn",
+            category: .Agent,
+            risk_level: .Medium,
+            requires_approval: false,
+            description: "Run an AI agent turn in Build, Plan, or Explore mode",
+            args: [
+                ActionArgSpec { name: "prompt", arg_type: "string", required: true, description: "User instruction" },
+                ActionArgSpec { name: "mode", arg_type: "string", required: false, description: "build|plan|explore", default_value: .Some("build") },
+            ],
+        },
+        ActionSpec {
+            name: "browser.navigate",
+            kebab_name: "browser-navigate",
+            category: .Browser,
+            risk_level: .Medium,
+            requires_approval: false,
+            description: "Navigate policy-confined browser tab to an allowed HTTPS origin",
+            args: [
+                ActionArgSpec { name: "url", arg_type: "string", required: true, description: "Target HTTPS URL" },
+            ],
+        },
+        ActionSpec {
+            name: "computer.exec",
+            kebab_name: "computer-exec",
+            category: .Computer,
+            risk_level: .High,
+            requires_approval: true,
+            description: "Execute a value-bound CUA action on a bound computer",
+            args: [
+                ActionArgSpec { name: "device_id", arg_type: "string", required: true, description: "Target device ID" },
+                ActionArgSpec { name: "action", arg_type: "string", required: true, description: "Action verb" },
+            ],
+        },
+        ActionSpec {
+            name: "workflow.run",
+            kebab_name: "workflow-run",
+            category: .Workflow,
+            risk_level: .Medium,
+            requires_approval: false,
+            description: "Trigger a zero-token or hybrid durable workflow",
+            args: [
+                ActionArgSpec { name: "workflow_id", arg_type: "string", required: true, description: "Workflow ID" },
+            ],
+        },
+        ActionSpec {
+            name: "proactive.schedule",
+            kebab_name: "proactive-schedule",
+            category: .Proactive,
+            risk_level: .Low,
+            requires_approval: false,
+            description: "Schedule a prospective butler commitment with Tier-0 watcher",
+            args: [
+                ActionArgSpec { name: "title", arg_type: "string", required: true, description: "Commitment title" },
+                ActionArgSpec { name: "goal", arg_type: "string", required: true, description: "Immutable standing goal" },
+            ],
+        },
+        ActionSpec {
+            name: "app.install",
+            kebab_name: "app-install",
+            category: .MiniApps,
+            risk_level: .High,
+            requires_approval: true,
+            description: "Verify Ed25519 signature and atomically install a .fapp MiniApp",
+            args: [
+                ActionArgSpec { name: "package_path", arg_type: "string", required: true, description: "Path to .fapp archive" },
+            ],
+        },
+        ActionSpec {
+            name: "federation.discover",
+            kebab_name: "federation-discover",
+            category: .Federation,
+            risk_level: .Low,
+            requires_approval: false,
+            description: "Discover Site-as-a-Bot capabilities via fabushi.site/v1 Tier 0-3 funnel",
+            args: [
+                ActionArgSpec { name: "domain", arg_type: "string", required: true, description: "External site domain" },
+            ],
+        },
+        ActionSpec {
+            name: "billing.summary",
+            kebab_name: "billing-summary",
+            category: .Billing,
+            risk_level: .Low,
+            requires_approval: false,
+            description: "Inspect subscription tier, 3-window Go allowance, credits, and budgets",
+            args: [],
+        },
+    ]
+    ActionSchemaExport {
+        program_name: BRAND_SLUG,
+        version: APP_VERSION,
+        actions,
+    }
+}

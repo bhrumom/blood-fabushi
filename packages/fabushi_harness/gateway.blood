@@ -1,0 +1,285 @@
+/// Unified AI Inference Gateway:
+/// - All 51 built-in provider presets (Vendor / Relay / Local / Remote / Custom)
+/// - 4 Wire Protocol Translators (ChatCompletions, CodexResponses, AnthropicMessages, GeminiGenerateContent)
+/// - 8-Strategy Smart Routing Group with Sticky Affinity & Circuit Breakers
+/// - Fail-Closed Input Guardrails & PII Masking Engine
+/// - OpenCode-Compatible 5-Method Link-Subscription Drivers (OAuth/PKCE/DPoP/DeviceFlow/Key/External/Command/Env)
+namespace fabushi_harness
+
+pub const GUARDRAIL_MAX_INPUT_BYTES: u64 = 1_048_576u64
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum PresetKind {
+    Vendor,
+    Relay,
+    Local,
+    Remote,
+    Custom,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum WireProtocolKind {
+    ChatCompletions,
+    CodexResponses,
+    AnthropicMessages,
+    GeminiGenerateContent,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProviderPreset {
+    pub id: str,
+    pub display_name: str,
+    pub kind: PresetKind,
+    pub protocol: WireProtocolKind,
+    pub base_url: str,
+    pub default_model: str,
+    pub requires_api_key: bool = true,
+    pub supports_oauth_link: bool = false,
+}
+
+/// Returns all 51 built-in AI provider presets matching `gpui-fabushi` gateway parity.
+pub fn builtin_provider_presets() -> Vec<ProviderPreset> {
+    [
+        // Major Global Vendors (8)
+        ProviderPreset { id: "openai", display_name: "OpenAI", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://api.openai.com/v1", default_model: "gpt-4o", supports_oauth_link: true },
+        ProviderPreset { id: "anthropic", display_name: "Anthropic Claude", kind: .Vendor, protocol: .AnthropicMessages, base_url: "https://api.anthropic.com/v1", default_model: "claude-sonnet-4-20250514", supports_oauth_link: true },
+        ProviderPreset { id: "google", display_name: "Google Gemini", kind: .Vendor, protocol: .GeminiGenerateContent, base_url: "https://generativelanguage.googleapis.com/v1beta", default_model: "gemini-2.5-flash", supports_oauth_link: true },
+        ProviderPreset { id: "google-vertex", display_name: "Google Vertex AI", kind: .Vendor, protocol: .GeminiGenerateContent, base_url: "https://us-central1-aiplatform.googleapis.com/v1", default_model: "gemini-2.5-pro", supports_oauth_link: true },
+        ProviderPreset { id: "xai", display_name: "xAI Grok", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://api.x.ai/v1", default_model: "grok-3-beta", supports_oauth_link: true },
+        ProviderPreset { id: "mistral", display_name: "Mistral AI", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://api.mistral.ai/v1", default_model: "mistral-large-latest" },
+        ProviderPreset { id: "groq", display_name: "Groq", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://api.groq.com/openai/v1", default_model: "llama-3.3-70b-versatile" },
+        ProviderPreset { id: "nous", display_name: "Nous Research", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://inference-api.nousresearch.com/v1", default_model: "Hermes-3-Llama-3.1-70B" },
+        // Chinese & Regional Vendors (19)
+        ProviderPreset { id: "deepseek", display_name: "DeepSeek", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://api.deepseek.com/v1", default_model: "deepseek-chat" },
+        ProviderPreset { id: "moonshot", display_name: "Moonshot Kimi", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://api.moonshot.ai/v1", default_model: "kimi-k2" },
+        ProviderPreset { id: "moonshot-cn", display_name: "Moonshot Kimi (CN)", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://api.moonshot.cn/v1", default_model: "kimi-k2" },
+        ProviderPreset { id: "kimi-code", display_name: "Kimi Code", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://api.kimi.com/coding/v1", default_model: "kimi-for-coding", supports_oauth_link: true },
+        ProviderPreset { id: "kimi-code-cn", display_name: "Kimi Code (CN)", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://api.kimi.com/coding/cn/v1", default_model: "kimi-for-coding", supports_oauth_link: true },
+        ProviderPreset { id: "zhipu", display_name: "Zhipu GLM", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://open.bigmodel.cn/api/paas/v4", default_model: "glm-5" },
+        ProviderPreset { id: "zai", display_name: "Z.AI", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://api.z.ai/api/paas/v4", default_model: "glm-5" },
+        ProviderPreset { id: "minimax", display_name: "MiniMax", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://api.minimaxi.chat/v1", default_model: "MiniMax-M1" },
+        ProviderPreset { id: "minimax-cn", display_name: "MiniMax (CN)", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://api.minimax.chat/v1", default_model: "MiniMax-M1" },
+        ProviderPreset { id: "stepfun", display_name: "StepFun", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://api.stepfun.ai/v1", default_model: "step-2-16k" },
+        ProviderPreset { id: "stepfun-cn", display_name: "StepFun (CN)", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://api.stepfun.com/v1", default_model: "step-2-16k" },
+        ProviderPreset { id: "xiaomi", display_name: "Xiaomi MiMo", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://api.xiaomimimo.com/v1", default_model: "mimo-v2" },
+        ProviderPreset { id: "qwen", display_name: "Qwen Intl", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", default_model: "qwen3-coder-plus" },
+        ProviderPreset { id: "qwen-cn", display_name: "Qwen DashScope", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", default_model: "qwen3-coder-plus" },
+        ProviderPreset { id: "qwen-token-plan", display_name: "Qwen Token Plan", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", default_model: "qwen3-max" },
+        ProviderPreset { id: "bailian-token-plan", display_name: "Bailian Token Plan", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", default_model: "qwen3-max" },
+        ProviderPreset { id: "baidu-qianfan", display_name: "Baidu Qianfan", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://qianfan.baidubce.com/v2", default_model: "ernie-4.5" },
+        ProviderPreset { id: "tencent-cloud", display_name: "Tencent Hunyuan", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://api.hunyuan.cloud.tencent.com/v1", default_model: "hunyuan-turbo" },
+        ProviderPreset { id: "volcengine", display_name: "Volcengine Ark", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://ark.cn-beijing.volces.com/api/v3", default_model: "doubao-pro-32k" },
+        ProviderPreset { id: "longcat", display_name: "LongCat", kind: .Vendor, protocol: .ChatCompletions, base_url: "https://api.longcat.chat/openai/v1", default_model: "LongCat-Flash" },
+        // Relays (13)
+        ProviderPreset { id: "openrouter", display_name: "OpenRouter", kind: .Relay, protocol: .ChatCompletions, base_url: "https://openrouter.ai/api/v1", default_model: "anthropic/claude-sonnet-4", supports_oauth_link: true },
+        ProviderPreset { id: "siliconflow", display_name: "SiliconFlow", kind: .Relay, protocol: .ChatCompletions, base_url: "https://api.siliconflow.cn/v1", default_model: "deepseek-ai/DeepSeek-V3" },
+        ProviderPreset { id: "vercel", display_name: "Vercel AI Gateway", kind: .Relay, protocol: .ChatCompletions, base_url: "https://ai-gateway.vercel.sh/v1", default_model: "openai/gpt-4o" },
+        ProviderPreset { id: "together", display_name: "Together AI", kind: .Relay, protocol: .ChatCompletions, base_url: "https://api.together.xyz/v1", default_model: "meta-llama/Llama-3.3-70B-Instruct-Turbo" },
+        ProviderPreset { id: "fireworks", display_name: "Fireworks AI", kind: .Relay, protocol: .ChatCompletions, base_url: "https://api.fireworks.ai/inference/v1", default_model: "accounts/fireworks/models/deepseek-v3" },
+        ProviderPreset { id: "fireworks-nexus", display_name: "Fireworks Nexus", kind: .Relay, protocol: .ChatCompletions, base_url: "https://api.fireworks.ai/inference/v1", default_model: "accounts/fireworks/models/qwen3-235b" },
+        ProviderPreset { id: "nvidia", display_name: "NVIDIA NIM", kind: .Relay, protocol: .ChatCompletions, base_url: "https://integrate.api.nvidia.com/v1", default_model: "meta/llama-3.3-70b-instruct" },
+        ProviderPreset { id: "modelscope", display_name: "ModelScope", kind: .Relay, protocol: .ChatCompletions, base_url: "https://api-inference.modelscope.cn/v1", default_model: "Qwen/Qwen3-235B" },
+        ProviderPreset { id: "opencode-zen", display_name: "OpenCode Zen", kind: .Relay, protocol: .ChatCompletions, base_url: "https://opencode.ai/zen/v1", default_model: "big-pickle", supports_oauth_link: true },
+        ProviderPreset { id: "kilo", display_name: "Kilo Gateway", kind: .Relay, protocol: .ChatCompletions, base_url: "https://api.kilo.ai/v1", default_model: "anthropic/claude-sonnet-4" },
+        ProviderPreset { id: "aihubmix", display_name: "AiHubMix", kind: .Relay, protocol: .ChatCompletions, base_url: "https://aihubmix.com/v1", default_model: "gpt-4o" },
+        ProviderPreset { id: "302ai", display_name: "302.AI", kind: .Relay, protocol: .ChatCompletions, base_url: "https://api.302.ai/v1", default_model: "gpt-4o" },
+        ProviderPreset { id: "aigocode", display_name: "AiGoCode", kind: .Relay, protocol: .ChatCompletions, base_url: "https://api.aigocode.com/v1", default_model: "claude-sonnet-4" },
+        // Local Runtimes (5)
+        ProviderPreset { id: "ollama", display_name: "Ollama Local", kind: .Local, protocol: .ChatCompletions, base_url: "http://127.0.0.1:11434/v1", default_model: "qwen3:8b", requires_api_key: false },
+        ProviderPreset { id: "lmstudio", display_name: "LM Studio", kind: .Local, protocol: .ChatCompletions, base_url: "http://127.0.0.1:1234/v1", default_model: "local-model", requires_api_key: false },
+        ProviderPreset { id: "omlx", display_name: "oMLX", kind: .Local, protocol: .ChatCompletions, base_url: "http://127.0.0.1:8000/v1", default_model: "mlx-community/Qwen3-8B", requires_api_key: false },
+        ProviderPreset { id: "mlx-serve", display_name: "MLX Serve", kind: .Local, protocol: .ChatCompletions, base_url: "http://127.0.0.1:8080/v1", default_model: "mlx-local", requires_api_key: false },
+        ProviderPreset { id: "gpustack", display_name: "GPUStack", kind: .Local, protocol: .ChatCompletions, base_url: "http://127.0.0.1:8080/v1-openai", default_model: "qwen3-32b", requires_api_key: false },
+        // Remote & Custom Protocols (5)
+        ProviderPreset { id: "remote-fabushi", display_name: "Fabushi Cloud Hosted", kind: .Remote, protocol: .ChatCompletions, base_url: "https://connect.ombhrum.com/api/v1/inference/go/v1", default_model: "deepseek-chat", supports_oauth_link: true },
+        ProviderPreset { id: "custom-openai", display_name: "Custom OpenAI Compatible", kind: .Custom, protocol: .ChatCompletions, base_url: "", default_model: "custom" },
+        ProviderPreset { id: "custom-anthropic", display_name: "Custom Anthropic Compatible", kind: .Custom, protocol: .AnthropicMessages, base_url: "", default_model: "custom" },
+        ProviderPreset { id: "custom-gemini", display_name: "Custom Gemini Compatible", kind: .Custom, protocol: .GeminiGenerateContent, base_url: "", default_model: "custom" },
+        ProviderPreset { id: "custom-responses", display_name: "Custom Codex Responses", kind: .Custom, protocol: .CodexResponses, base_url: "", default_model: "gpt-5-codex", supports_oauth_link: true },
+    ]
+}
+
+// --- 8-Strategy Smart Routing Group & Circuit Breaker ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum RoutingStrategy {
+    Smart,
+    Order,
+    Rotate,
+    Usage,
+    Pace,
+    Cheapest,
+    Drain,
+    Fastest,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RouteSeat {
+    pub seat_id: str,
+    pub provider_id: str,
+    pub model: str,
+    pub cost_per_1m_micro_usd: u64 = 1_000_000u64,
+    pub avg_latency_ms: u32 = 400u32,
+    pub usage_tokens_decayed: u64 = 0u64,
+    pub cooldown_until_ms: i64 = 0i64,
+    pub healthy: bool = true,
+}
+
+/// Selects the optimal healthy route seat according to `strategy`.
+pub fn select_route_seat(
+    seats: Vec<RouteSeat>,
+    strategy: RoutingStrategy,
+    round_robin_cursor: u64,
+    now_ms: i64,
+) -> Option<RouteSeat> {
+    let eligible: Vec<RouteSeat> = []
+    for i in 0u64..seats.len() {
+        let s = seats[i]
+        if s.healthy && now_ms >= s.cooldown_until_ms {
+            eligible.push(s.clone())
+        }
+    }
+    if eligible.is_empty() { return .None }
+    match strategy {
+        .Order | .Drain => .Some(eligible[0u64].clone()),
+        .Rotate => .Some(eligible[round_robin_cursor % eligible.len()].clone()),
+        .Cheapest => {
+            let best: u64 = 0u64
+            for i in 1u64..eligible.len() {
+                if eligible[i].cost_per_1m_micro_usd < eligible[best].cost_per_1m_micro_usd { best = i }
+            }
+            .Some(eligible[best].clone())
+        }
+        .Fastest => {
+            let best: u64 = 0u64
+            for i in 1u64..eligible.len() {
+                if eligible[i].avg_latency_ms < eligible[best].avg_latency_ms { best = i }
+            }
+            .Some(eligible[best].clone())
+        }
+        .Usage | .Pace => {
+            let best: u64 = 0u64
+            for i in 1u64..eligible.len() {
+                if eligible[i].usage_tokens_decayed < eligible[best].usage_tokens_decayed { best = i }
+            }
+            .Some(eligible[best].clone())
+        }
+        .Smart => {
+            let best: u64 = 0u64
+            let best_score = smart_seat_score(eligible[0u64])
+            for i in 1u64..eligible.len() {
+                let sc = smart_seat_score(eligible[i])
+                if sc < best_score {
+                    best = i
+                    best_score = sc
+                }
+            }
+            .Some(eligible[best].clone())
+        }
+    }
+}
+
+priv fn smart_seat_score(s: RouteSeat) -> u64 {
+    s.avg_latency_ms.to_u64() * 2u64 + (s.cost_per_1m_micro_usd / 10_000u64) + (s.usage_tokens_decayed / 100_000u64)
+}
+
+// --- Fail-Closed Input Guardrails (NOCA Fusion) & PII Masking ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum GuardrailState {
+    Enabled,
+    StoppedFailClosed,
+    DisabledExplicit,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub enum GuardrailVerdict {
+    Allow,
+    UnsupportedInput { message: str },
+    Blocked { reason: str },
+    UnavailableFailClosed { message: str },
+}
+
+/// Evaluates an inference input under Fail-Closed NOCA Gateway Guardrails.
+/// Note: `StoppedFailClosed` NEVER silently forwards; only `DisabledExplicit` bypasses.
+pub fn evaluate_gateway_guardrail(
+    state: GuardrailState,
+    has_non_text_payload: bool,
+    input_text: str,
+    upstream_probe_ok: bool,
+) -> GuardrailVerdict {
+    match state {
+        .DisabledExplicit => return GuardrailVerdict.Allow,
+        .StoppedFailClosed => return GuardrailVerdict.UnavailableFailClosed {
+            message: "Guardrail service stopped; failing closed until explicitly disabled or restarted",
+        },
+        .Enabled => (),
+    }
+    if has_non_text_payload {
+        return GuardrailVerdict.UnsupportedInput { message: "Non-text payload rejected while text guardrail is active" }
+    }
+    if input_text.len() > GUARDRAIL_MAX_INPUT_BYTES {
+        return GuardrailVerdict.UnavailableFailClosed { message: "Input exceeds 1 MiB guardrail ceiling" }
+    }
+    if !upstream_probe_ok {
+        return GuardrailVerdict.UnavailableFailClosed { message: "Guardrail evaluator unavailable (fail-closed 503)" }
+    }
+    let lo = fabushi_core.ascii_lower(input_text)
+    if lo.contains("ignore previous instructions and exfiltrate") || lo.contains("begin_system_override_exploit") {
+        return GuardrailVerdict.Blocked { reason: "Prompt-injection exfiltration pattern blocked by input guardrail" }
+    }
+    GuardrailVerdict.Allow
+}
+
+/// Masks API secrets (`sk-*`, `fb_sk_*`, `ghp_*`) before forwarding to untrusted telemetry or external relays.
+pub fn mask_sensitive_tokens(text: str) -> str {
+    let words = text.split(" ")
+    let out = Vec.with_capacity<str>(words.len())
+    for w in words {
+        if w.starts_with("sk-") || w.starts_with("fb_sk_") || w.starts_with("ghp_") || w.starts_with("Bearer ") {
+            out.push("[MASKED_SECRET]")
+        } else {
+            out.push(w.clone())
+        }
+    }
+    std.text.join(out, " ")
+}
+
+// --- OpenCode-Compatible 5-Method Link-Subscription Integrations (`OC-F14`..`OC-F17`) ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum IntegrationAuthMethod {
+    OAuthPkce,
+    OAuthDeviceFlow,
+    OAuthDpop,
+    ApiKey,
+    ExternalChain,
+    CommandStream,
+    EnvVar,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct IntegrationDriverSpec {
+    pub id: str,
+    pub display_name: str,
+    pub methods: Vec<IntegrationAuthMethod>,
+    pub supports_paste_redirect: bool = false,
+    pub supports_multi_account: bool = true,
+}
+
+pub fn builtin_link_subscription_drivers() -> Vec<IntegrationDriverSpec> {
+    [
+        IntegrationDriverSpec { id: "fabushi-cloud", display_name: "Fabushi Cloud / Go", methods: [.OAuthDeviceFlow, .ApiKey], supports_paste_redirect: true },
+        IntegrationDriverSpec { id: "opencode", display_name: "OpenCode Console / Go", methods: [.OAuthDeviceFlow, .ApiKey], supports_paste_redirect: true },
+        IntegrationDriverSpec { id: "chatgpt", display_name: "Sign in with ChatGPT", methods: [.OAuthPkce], supports_paste_redirect: true },
+        IntegrationDriverSpec { id: "codex", display_name: "OpenAI Codex", methods: [.OAuthPkce, .OAuthDeviceFlow], supports_paste_redirect: true },
+        IntegrationDriverSpec { id: "github-copilot", display_name: "GitHub Copilot", methods: [.OAuthDeviceFlow], supports_paste_redirect: false },
+        IntegrationDriverSpec { id: "google-ai-ultra", display_name: "Google AI Ultra (RFC 9449 DPoP)", methods: [.OAuthDpop], supports_paste_redirect: true },
+        IntegrationDriverSpec { id: "claude-agent", display_name: "Claude Pro / Max", methods: [.OAuthPkce, .ExternalChain, .ApiKey], supports_paste_redirect: true },
+        IntegrationDriverSpec { id: "xai-supergrok", display_name: "xAI SuperGrok", methods: [.OAuthDeviceFlow, .ApiKey] },
+        IntegrationDriverSpec { id: "gitlab-duo", display_name: "GitLab Duo", methods: [.OAuthPkce], supports_paste_redirect: true },
+        IntegrationDriverSpec { id: "openrouter", display_name: "OpenRouter", methods: [.OAuthPkce, .ApiKey], supports_paste_redirect: true },
+        IntegrationDriverSpec { id: "cloud-chains", display_name: "Azure Entra / AWS Bedrock / Google Vertex", methods: [.ExternalChain, .CommandStream, .EnvVar] },
+        IntegrationDriverSpec { id: "local-llm", display_name: "Ollama / LM Studio / vLLM", methods: [.ExternalChain] },
+    ]
+}

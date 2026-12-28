@@ -1,0 +1,486 @@
+/// Comprehensive unit and end-to-end tests for `fabushi_atproto`:
+/// - DID, Handle, NSID, Rkey, AT-URI, TID & monotonic TidClock
+/// - CIDv1 multihash (`0x01, 0x71, 0x12, 0x20, sha256`) & base32/hex display
+/// - Deterministic fanout-4 MST (history independence) & CARv1 round-trip + tamper detection
+/// - UTF-8 byte-span Facet (`Mention`, `Link`, `Tag`) extraction with CJK/emoji
+/// - Zero-hop PDS -> Relay/Jetstream -> AppView -> FeedGen -> Ozone Ed25519 label pipeline
+namespace fabushi_atproto
+
+test "DID, Handle, NSID, AtUri, and TID validate, parse, and sort deterministically" {
+    // DIDs
+    let d_plc = Did.parse("did:plc:ewvi7nxzyoun6zhxrhs64oiz")?
+    assert d_plc.method() == "plc" && d_plc.identifier() == "ewvi7nxzyoun6zhxrhs64oiz"
+    let d_web = Did.parse("did:web:connect.ombhrum.com")?
+    assert d_web.method() == "web" && d_web.identifier() == "connect.ombhrum.com"
+    let d_local = Did.parse("did:web:localhost%3A3000")?
+    assert d_local.method() == "web"
+    assert !is_valid_did("did:plc:tooshort")
+    assert !is_valid_did("did:plc:UPPERCASE000000000000000")
+    assert !is_valid_did("did:web:example.com/with/path")
+    assert !is_valid_did("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK")
+
+    // Handles (normalized to lowercase)
+    let h = Handle.parse("Alice.Connect.Ombhrum.COM")?
+    assert h.as_str() == "alice.connect.ombhrum.com"
+    assert !is_valid_handle("singlelabel")
+    assert !is_valid_handle("-bad.example.com")
+    assert !is_valid_handle("bad.123")
+    assert !is_valid_handle("bad..example.com")
+
+    // AT-URI parse & round-trip
+    let uri = AtUri.parse("at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2la3b4c5d6e")?
+    assert uri.authority == "did:plc:ewvi7nxzyoun6zhxrhs64oiz"
+    assert uri.collection == .Some("app.bsky.feed.post")
+    assert uri.rkey == .Some("3k2la3b4c5d6e")
+    assert uri.repo_path() == .Some("app.bsky.feed.post/3k2la3b4c5d6e")
+    assert uri.to_string() == "at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/3k2la3b4c5d6e"
+    assert (try AtUri.parse("https://connect.ombhrum.com/post/1")).is_err()
+    assert (try AtUri.parse("at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/badnsid/abc")).is_err()
+    assert (try AtUri.parse("at://did:plc:ewvi7nxzyoun6zhxrhs64oiz/app.bsky.feed.post/..")).is_err()
+
+    // TID generation, parsing, and strict lexicographical sort order
+    let t1 = Tid.from_parts(1_700_000_000_000_000u64, 7u16)?
+    let t2 = Tid.from_parts(1_700_000_000_000_001u64, 7u16)?
+    assert t1.as_str().len() == 13u64 && t2.as_str().len() == 13u64
+    assert std.text.cmp(t1.as_str(), t2.as_str()) == .Less
+    let parsed_t1 = Tid.parse(t1.as_str())?
+    assert parsed_t1.timestamp_us == 1_700_000_000_000_000u64 && parsed_t1.clock_id == 7u16
+    assert (try Tid.parse("short")).is_err()
+    assert (try Tid.parse("z3456789abcde")).is_err()
+
+    // Monotonic TidClock handles identical timestamps strictly increasing
+    let clk = TidClock.new(42u16)
+    let c1 = clk.next(1_750_000_000_000_000u64)?
+    let c2 = clk.next(1_750_000_000_000_000u64)?
+    assert std.text.cmp(c1.as_str(), c2.as_str()) == .Less
+}
+
+test "CIDv1 constructs canonical SHA-256 multihash, base32/hex displays, and verifies blocks" {
+    let payload = std.bytes.of_str("hello-atproto-dag-cbor")
+    let cid = CidV1.from_dag_cbor(payload.view_of())
+    let raw = cid.to_bytes()
+    assert raw.len() == 36u64
+    assert raw[0u64] == 0x01u8 && raw[1u64] == 0x71u8 && raw[2u64] == 0x12u8 && raw[3u64] == 0x20u8
+
+    let b32 = cid.to_base32()
+    assert b32.starts_with("bafyrei")
+    let parsed_b32 = CidV1.from_base32(b32)?
+    assert parsed_b32 == cid
+
+    let hex_full = cid.to_hex()
+    assert hex_full.len() == 72u64 && hex_full.starts_with("01711220")
+    assert cid.digest_hex().len() == 64u64
+
+    assert cid.verify_block(payload.view_of())
+    let tampered = std.bytes.of_str("hello-atproto-dag-cbor!")
+    assert !cid.verify_block(tampered.view_of())
+
+    // Untrusted/truncated CID bytes fail cleanly without trapping
+    assert (try CidV1.from_bytes(raw.view_of()[0u64..10u64])).is_err()
+    assert (try CidV1.from_base32("zNotBase32")).is_err()
+}
+
+test "MerkleSearchTree is history-independent and round-trips through CARv1 with integrity checks" {
+    let keys: Vec<str> = [
+        "app.bsky.feed.post/3k2la3b4c5d6a",
+        "app.bsky.feed.post/3k2la3b4c5d6b",
+        "app.bsky.feed.post/3k2la3b4c5d6c",
+        "app.bsky.feed.post/3k2la3b4c5d6d",
+        "app.bsky.feed.post/3k2la3b4c5d6e",
+        "app.bsky.feed.like/3k2la3b4c5d6f",
+        "app.fabushi.creation.item/3k2la3b4c5d6g",
+        "app.fabushi.bot.declaration/self",
+        "app.bsky.graph.follow/3k2la3b4c5d6h",
+        "app.bsky.feed.repost/3k2la3b4c5d6i",
+    ]
+    let vals: Vec<CidV1> = []
+    for i in 0u64..keys.len() {
+        let bs = std.bytes.of_str("val-$i-${keys[i]}")
+        vals.push(CidV1.from_dag_cbor(bs.view_of()))
+    }
+
+    // Tree A: insert in forward order
+    let tree_a = MerkleSearchTree.new()
+    for i in 0u64..keys.len() {
+        tree_a.put(keys[i], vals[i].clone())
+    }
+
+    // Tree B: insert in reverse order + extra temporary key then delete it
+    let tree_b = MerkleSearchTree.new()
+    let extra_cid = CidV1.from_dag_cbor(std.bytes.of_str("temp-deleted-record").view_of())
+    tree_b.put("app.bsky.feed.post/9999999999999", extra_cid)
+    let ri = keys.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        tree_b.put(keys[ri], vals[ri].clone())
+    }
+    let removed = tree_b.delete("app.bsky.feed.post/9999999999999")
+    assert removed.is_some()
+
+    // Exact history-independent determinism: identical root CID, blocks, and CARv1 bytes
+    let root_a = tree_a.root_cid()
+    let root_b = tree_b.root_cid()
+    assert root_a == root_b
+    assert tree_a.get(keys[3u64]) == .Some(vals[3u64].clone())
+    assert tree_a.len() == keys.len()
+
+    let car_a = tree_a.export_car_v1()
+    let car_b = tree_b.export_car_v1()
+    assert car_a == car_b
+
+    // Decode CARv1 and verify root node decodes cleanly as DAG-CBOR MstNode
+    let archive = decode_car_v1(car_a.view_of())?
+    assert archive.version == 1u64
+    assert archive.roots.len() == 1u64 && archive.roots[0u64] == root_a
+    assert archive.blocks.len() >= 1u64
+    assert archive.blocks[0u64].cid == root_a
+    let decoded_root = MstNode.decode_dag_cbor(archive.blocks[0u64].bytes.view_of())?
+    assert decoded_root.cid() == root_a
+
+    // Corrupting any byte in the CARv1 block payload fails verification (fail-closed)
+    let corrupted = car_a.clone()
+    let last_idx = corrupted.len() - 1u64
+    corrupted[last_idx] = corrupted[last_idx] ^ 0xFFu8
+    assert (try decode_car_v1(corrupted.view_of())).is_err()
+    assert (try decode_car_v1(car_a.view_of()[0u64..5u64])).is_err()
+}
+
+test "RichText Facet extractor computes exact UTF-8 byte spans across CJK, emoji, mentions, links, and tags" {
+    let text = "你好 🚀 @Alice.bsky.social check https://connect.ombhrum.com/post/1, (https://en.wikipedia.org/wiki/Sutra_(Buddhism)) #法布施 #BloodLang! skip user@example.com #12345"
+    let facets = extract_facets(text)
+    assert facets.len() == 5u64
+
+    // 1. Mention after multibyte CJK ("你好 " = 7 bytes) + rocket emoji ("🚀 " = 5 bytes) => byte 12
+    let f0 = facets[0u64]
+    assert f0.index.byte_start == 12u64
+    assert text[f0.index.byte_start..f0.index.byte_end] == "@Alice.bsky.social"
+    assert f0.features[0u64] == .Mention { handle: "alice.bsky.social", did: .None }
+
+    // 2. Link with trailing comma stripped
+    let f1 = facets[1u64]
+    assert text[f1.index.byte_start..f1.index.byte_end] == "https://connect.ombhrum.com/post/1"
+    assert f1.features[0u64] == .Link { uri: "https://connect.ombhrum.com/post/1" }
+
+    // 3. Link inside outer parens with balanced inner parens preserved
+    let f2 = facets[2u64]
+    assert text[f2.index.byte_start..f2.index.byte_end] == "https://en.wikipedia.org/wiki/Sutra_(Buddhism)"
+
+    // 4. CJK hashtag with exact UTF-8 byte span
+    let f3 = facets[3u64]
+    assert text[f3.index.byte_start..f3.index.byte_end] == "#法布施"
+    assert f3.features[0u64] == .Tag { tag: "法布施" }
+
+    // 5. ASCII hashtag with trailing '!' stripped (and user@example.com / #12345 excluded)
+    let f4 = facets[4u64]
+    assert text[f4.index.byte_start..f4.index.byte_end] == "#BloodLang"
+    assert f4.features[0u64] == .Tag { tag: "BloodLang" }
+}
+
+test "End-to-end PDS -> Relay/Jetstream -> AppView -> FeedGen -> Ozone Ed25519 pipeline" {
+    let alice_did = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+    let bob_did = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+    let bot_did = "did:plc:cccccccccccccccccccccccc"
+    let mod_did = "did:plc:dddddddddddddddddddddddd"
+    let labeler_did = "did:web:ozone.connect.ombhrum.com"
+    let feedgen_did = "did:web:feed.connect.ombhrum.com"
+    let pds_host = "pds.connect.ombhrum.com"
+
+    // --- 1. PDS account creation & repository operations ---
+    let pds = PdsRepoState.new()
+    let alice_acc = pds.create_account(alice_did, "Alice.Connect.Ombhrum.com", .Some("alice@ombhrum.com"), "aa", 1_000i64)?
+    assert alice_acc.handle.as_str() == "alice.connect.ombhrum.com"
+    let _ = pds.create_account(bob_did, "bob.connect.ombhrum.com", .None, "bb", 1_001i64)?
+    let _ = pds.create_account(bot_did, "dharma-bot.connect.ombhrum.com", .None, "cc", 1_002i64)?
+
+    // Duplicate handle rejected
+    assert (try pds.create_account("did:plc:eeeeeeeeeeeeeeeeeeeeeeee", "bob.connect.ombhrum.com", .None, "ee", 1_003i64)).is_err()
+
+    // Alice publishes post 1
+    let (post1, ev1) = pds.create_record(
+        alice_did,
+        NSID_POST,
+        .None,
+        r#"{"text":"Hello Fabushi federation! #BloodLang https://connect.ombhrum.com"}"#,
+        2_000i64,
+    )?
+    // Verify commit CARv1 emitted by PDS decodes and passes SHA-256 verification
+    let ev1_car = decode_car_v1(ev1.car_bytes.view_of())?
+    assert ev1_car.roots[0u64] == ev1.commit_cid
+
+    // Bob follows Alice, likes & reposts post1, and replies mentioning @alice.connect.ombhrum.com
+    let (_, ev2) = pds.create_record(bob_did, NSID_FOLLOW, .None, "{\"subject\":\"$alice_did\"}", 2_100i64)?
+    let post1_uri = post1.uri.to_string()
+    let post1_cid_b32 = post1.cid.to_base32()
+    let (like_rec, ev3) = pds.create_record(
+        bob_did,
+        NSID_LIKE,
+        .None,
+        "{\"subject\":{\"uri\":\"$post1_uri\",\"cid\":\"$post1_cid_b32\"}}",
+        2_200i64,
+    )?
+    let (_, ev4) = pds.create_record(
+        bob_did,
+        NSID_REPOST,
+        .None,
+        "{\"subject\":{\"uri\":\"$post1_uri\",\"cid\":\"$post1_cid_b32\"}}",
+        2_250i64,
+    )?
+    let (reply1, ev5) = pds.create_record(
+        bob_did,
+        NSID_POST,
+        .None,
+        "{\"text\":\"Welcome @alice.connect.ombhrum.com! #BloodLang\",\"reply\":{\"root\":{\"uri\":\"$post1_uri\"},\"parent\":{\"uri\":\"$post1_uri\"}}}",
+        2_300i64,
+    )?
+
+    // Bot publishes `app.fabushi.bot.declaration` and `app.fabushi.creation.item` in one atomic `apply_writes`
+    let ev6 = pds.apply_writes(
+        bot_did,
+        [
+            .Create {
+                collection: NSID_BOT_DECLARATION,
+                rkey: .Some("self"),
+                value_json: r#"{"displayName":"Dharma Assistant","description":"Pure-Blood AI Bot","capabilities":["search","sutra"],"endpointUrl":"https://connect.ombhrum.com/bots/dharma"}"#,
+            },
+            .Create {
+                collection: NSID_CREATION_ITEM,
+                rkey: .Some("meditation-timer"),
+                value_json: r#"{"title":"Zen Timer","description":"Native .fapp meditation timer","kind":"fapp","artifactCid":"bafyreiabc","tags":["meditation","zen"]}"#,
+            },
+        ],
+        .None,
+        2_400i64,
+    )?
+
+    // Test put_record with optimistic swap_record concurrency check + full repo CAR export
+    let (post2, ev7) = pds.create_record(alice_did, NSID_POST, .Some("custom-key-1"), r#"{"text":"Initial draft"}"#, 2_500i64)?
+    let wrong_cid = CidV1.from_dag_cbor(std.bytes.of_str("wrong").view_of())
+    assert (try pds.put_record(alice_did, NSID_POST, "custom-key-1", r#"{"text":"Stale"}"#, .Some(wrong_cid), 2_510i64)).is_err()
+    let (post2_upd, ev8) = pds.put_record(alice_did, NSID_POST, "custom-key-1", r#"{"text":"Updated post #Fabushi"}"#, .Some(post2.cid), 2_520i64)?
+    assert post2_upd.value_json == r#"{"text":"Updated post #Fabushi"}"#
+
+    let desc = pds.describe_repo(alice_did)?
+    assert desc.record_count == 2u64 && desc.collections.contains(NSID_POST)
+    let listed = pds.list_records(alice_did, NSID_POST, 1u64, .None, false)?
+    assert listed.records.len() == 1u64 && listed.cursor.is_some()
+    let listed_p2 = pds.list_records(alice_did, NSID_POST, 10u64, listed.cursor, false)?
+    assert listed_p2.records.len() == 1u64
+    let latest_c = pds.get_latest_commit(alice_did)?
+    assert latest_c.commit_cid == ev8.commit_cid
+    let full_car = pds.export_repo_car(alice_did)?
+    let full_archive = decode_car_v1(full_car.view_of())?
+    assert full_archive.roots[0u64] == latest_c.commit_cid
+
+    // --- 2. Relay / Jetstream ingestion, domain bans, Telegram purity, and cursor polling ---
+    let relay = RelayJetstream.new()
+    let _ = relay.ingest_commit(pds_host, ev1)?
+    let _ = relay.ingest_commit(pds_host, ev2)?
+    let _ = relay.ingest_commit(pds_host, ev3)?
+    let _ = relay.ingest_commit(pds_host, ev4)?
+    let _ = relay.ingest_commit(pds_host, ev5)?
+    let _ = relay.ingest_commit(pds_host, ev6)?
+    let _ = relay.ingest_commit(pds_host, ev7)?
+    let _ = relay.ingest_commit(pds_host, ev8)?
+    assert relay.latest_seq() == 8u64
+
+    // Zero-Telegram-DC purity and domain ban enforcement on Relay
+    assert (try relay.ingest_commit("api.telegram.org", ev1)).is_err()
+    relay.ban_domain("spam-pds.invalid")
+    assert relay.is_domain_banned("node1.spam-pds.invalid")
+    assert (try relay.ingest_commit("node1.spam-pds.invalid", ev1)).is_err()
+
+    // --- 3. AppView zero-hop ingestion & materialized queries ---
+    let appview = AppViewIndex.new()
+    let batch1 = relay.poll_since(0u64, 4u64)
+    assert batch1.len() == 4u64
+    appview.ingest_batch(batch1)
+    let batch2 = relay.poll_since(4u64, 10u64)
+    assert batch2.len() == 4u64
+    appview.ingest_batch(batch2)
+
+    // Timeline for Bob (sees Alice's posts + own reply)
+    let bob_tl = appview.get_timeline(bob_did, 20u64)
+    assert bob_tl.len() == 3u64
+
+    // Thread resolution (post1 has 1 reply; reply1 has 1 parent)
+    let thread = match appview.get_post_thread(post1_uri) {
+        .Some(t) => t,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: post1_uri.clone() },
+    }
+    assert thread.post.like_count == 1u64 && thread.post.repost_count == 1u64 && thread.post.reply_count == 1u64
+    assert thread.replies.len() == 1u64 && thread.replies[0u64].uri == reply1.uri.to_string()
+    assert appview.get_post_likes(post1_uri) == [bob_did.clone()]
+    assert appview.get_post_reposts(post1_uri) == [bob_did.clone()]
+    assert appview.get_followers(alice_did) == [bob_did.clone()]
+
+    // Notifications for Alice: Follow, Like, Repost, Reply, Mention (5 notifications!)
+    let alice_notifs = appview.list_notifications(alice_did, 20u64)
+    assert alice_notifs.len() == 5u64
+    let marked = appview.mark_notifications_read(alice_did, 3_000i64)
+    assert marked == 5u64
+
+    // Bookmarks & Drafts
+    appview.add_bookmark(bob_did, post1_uri, 2_600i64)
+    assert appview.list_bookmarks(bob_did).len() == 1u64
+    assert appview.remove_bookmark(bob_did, post1_uri)
+    assert appview.list_bookmarks(bob_did).is_empty()
+
+    let _ = appview.save_draft(alice_did, "d1", "Upcoming release notes", .None, 2_650i64)
+    assert appview.list_drafts(alice_did).len() == 1u64
+    assert appview.delete_draft(alice_did, "d1")
+
+    // Bot declaration & Creation item indexing
+    let bot_decl = match appview.get_bot_declaration_by_did(bot_did) {
+        .Some(b) => b,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "bot:$bot_did" },
+    }
+    assert bot_decl.display_name == "Dharma Assistant" && bot_decl.capabilities.len() == 2u64
+    let zen_creations = appview.list_creation_items(.Some(bot_did.clone()), .Some("ZEN"))
+    assert zen_creations.len() == 1u64 && zen_creations[0u64].title == "Zen Timer"
+    let creation_uri = zen_creations[0u64].uri.clone()
+    let creation_cid = zen_creations[0u64].cid.clone()
+
+    // Mutes filter viewer timeline cleanly
+    appview.mute_actor(bob_did, alice_did)
+    assert appview.get_timeline(bob_did, 20u64).len() == 1u64
+    assert appview.unmute_actor(bob_did, alice_did)
+    assert appview.get_timeline(bob_did, 20u64).len() == 3u64
+
+    // Delete like in PDS -> Relay -> AppView decrements like_count cleanly
+    let ev_unlike = pds.delete_record(bob_did, NSID_LIKE, like_rec.rkey, .Some(like_rec.cid.clone()), 2_700i64)?
+    let j_unlike = relay.ingest_commit(pds_host, ev_unlike)?
+    appview.ingest_event(j_unlike)
+    let p1_after = match appview.get_post(post1_uri) {
+        .Some(p) => p,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: post1_uri.clone() },
+    }
+    assert p1_after.like_count == 0u64
+
+    // --- 4. FeedGen custom skeletons & interaction scoring ---
+    let fg = FeedGenEngine.new(feedgen_did)?
+    let hot_uri = AtUri.new(feedgen_did, NSID_FEED_GENERATOR, "whats-hot")?
+    let tag_uri = AtUri.new(feedgen_did, NSID_FEED_GENERATOR, "blood-lang")?
+    let cre_uri = AtUri.new(feedgen_did, NSID_FEED_GENERATOR, "creations")?
+    fg.register_feed(FeedDescriptor {
+        uri: hot_uri.clone(),
+        display_name: "What's Hot",
+        description: "Engagement ranked",
+        algorithm: .EngagementRanked,
+    })
+    fg.register_feed(FeedDescriptor {
+        uri: tag_uri.clone(),
+        display_name: "Blood Language",
+        description: "Posts tagged #BloodLang",
+        algorithm: .TagFiltered { tag: "BloodLang" },
+    })
+    fg.register_feed(FeedDescriptor {
+        uri: cre_uri.clone(),
+        display_name: "Fabushi Creations",
+        description: "Creation store items",
+        algorithm: .CreationsOnly,
+    })
+    let fg_desc = fg.describe_feed_generator()
+    assert fg_desc.did == feedgen_did && fg_desc.feeds.len() == 3u64
+
+    // Post1 has 1 repost (5) + 1 reply (4) = 9, ranking #1 in EngagementRanked
+    let hot_skel = fg.get_feed_skeleton(appview, hot_uri.to_string(), .None, 10u64, .None)?
+    assert hot_skel.feed.len() == 3u64 && hot_skel.feed[0u64].post_uri == post1_uri
+
+    // Record RequestMore interaction on reply1 to boost it above post1
+    fg.record_interaction(FeedInteraction {
+        item_uri: reply1.uri.to_string(),
+        event: .RequestMore,
+        feed_context: .Some("engagement"),
+        viewer_did: alice_did.clone(),
+        created_at_ms: 2_800i64,
+    })
+    assert fg.interactions_for_item(reply1.uri.to_string()).len() == 1u64
+    let hot_boosted = fg.get_feed_skeleton(appview, hot_uri.to_string(), .None, 10u64, .None)?
+    assert hot_boosted.feed[0u64].post_uri == reply1.uri.to_string()
+
+    // TagFiltered feed matches posts containing #BloodLang (post1 + reply1)
+    let tag_skel = fg.get_feed_skeleton(appview, tag_uri.to_string(), .None, 1u64, .None)?
+    assert tag_skel.feed.len() == 1u64 && tag_skel.cursor == .Some("1")
+    let tag_skel_p2 = fg.get_feed_skeleton(appview, tag_uri.to_string(), .None, 10u64, tag_skel.cursor)?
+    assert tag_skel_p2.feed.len() == 1u64 && tag_skel_p2.cursor.is_none()
+
+    // CreationsOnly feed returns the bot's creation item
+    let cre_skel = fg.get_feed_skeleton(appview, cre_uri.to_string(), .None, 10u64, .None)?
+    assert cre_skel.feed.len() == 1u64 && cre_skel.feed[0u64].post_uri == creation_uri
+
+    // --- 5. Ozone Labeler: reports, moderation events, & cryptographic Ed25519 `creation-approved` ---
+    let seed: [u8; 32] = [
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x01u8,
+        0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8, 0x10u8,
+        0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8, 0x90u8,
+    ]
+    let ozone = OzoneLabeler.new(labeler_did, seed)?
+    let (approved_lbl, mod_ev) = ozone.approve_creation(
+        creation_uri,
+        creation_cid,
+        mod_did,
+        "Passed static purity & manifest review",
+        3_000i64,
+    )?
+    assert approved_lbl.val == LABEL_CREATION_APPROVED
+    assert mod_ev.action == .Label
+    assert ozone.verify_label(approved_lbl)
+    assert verify_signed_label_hex(approved_lbl, ozone.public_key_hex())
+    assert ozone.is_creation_approved(creation_uri, 3_100i64)
+
+    // Tampered label or wrong signing key MUST fail Ed25519 verification
+    let forged = SignedLabel {
+        ver: approved_lbl.ver,
+        src: approved_lbl.src.clone(),
+        uri: "at://did:plc:evil/app.fabushi.creation.item/malware",
+        cid: approved_lbl.cid.clone(),
+        val: approved_lbl.val.clone(),
+        neg: approved_lbl.neg,
+        cts_ms: approved_lbl.cts_ms,
+        exp_ms: approved_lbl.exp_ms,
+        sig_hex: approved_lbl.sig_hex.clone(),
+    }
+    assert !ozone.verify_label(forged)
+    let other_seed: [u8; 32] = [0x42u8; 32]
+    let other_pk = std.crypto.ed25519_public(other_seed)
+    assert !verify_signed_label(approved_lbl, other_pk)
+
+    // Moderation report -> Takedown -> Relay takedown -> AppView purge
+    let rep = ozone.create_report(alice_did, post1_uri, .Some(post1_cid_b32.clone()), .Spam, "Test spam report", 3_200i64)
+    assert rep.id == 1u64
+    let status_open = match ozone.get_subject_status(post1_uri) {
+        .Some(st) => st,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: post1_uri.clone() },
+    }
+    assert status_open.review_state == .Open && status_open.report_count == 1u64
+
+    let (_, td_labels) = ozone.emit_moderation_event(
+        .Takedown,
+        post1_uri,
+        .None,
+        mod_did,
+        "Confirmed violation",
+        ["!takedown"],
+        [],
+        3_300i64,
+    )?
+    assert td_labels.len() == 1u64 && ozone.verify_label(td_labels[0u64])
+    let status_td = match ozone.get_subject_status(post1_uri) {
+        .Some(st) => st,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: post1_uri.clone() },
+    }
+    assert status_td.takendown && status_td.review_state == .Closed
+
+    // Negating creation-approved revokes approval
+    let _ = ozone.emit_label(creation_uri, .None, LABEL_CREATION_APPROVED, true, 3_400i64, .None)?
+    assert !ozone.is_creation_approved(creation_uri, 3_500i64)
+
+    // Relay repo takedown blocks further commits and purges actor from AppView
+    let td_ev = relay.takedown_repo(bot_did, "policy-takedown", 3_600i64)
+    assert relay.is_repo_taken_down(bot_did)
+    assert (try relay.ingest_commit(pds_host, ev6)).is_err()
+    appview.ingest_event(td_ev)
+    assert appview.list_creation_items(.Some(bot_did.clone()), .None).is_empty()
+    assert appview.get_bot_declaration_by_did(bot_did).is_none()
+}

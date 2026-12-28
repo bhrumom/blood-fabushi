@@ -1,0 +1,18 @@
+/// Unit tests for `fabushi_verify`.
+namespace fabushi_verify
+
+test "guardrails and benchmarks pass cleanly" {
+    provide { std.sys.Host } {
+        let g: GuardrailReport = run_guardrails("packages")
+        assert g.zero_unsafe_ok
+        assert g.zero_cli_desktop_dep_ok
+        assert g.zero_telegram_dc_ok
+        assert g.r5_layout_constants_ok
+        assert g.brand_canonical_ok
+        assert g.feature_parity_counts_ok
+        assert g.violations.len() == 0u64
+
+        let bms: Vec<BenchmarkEntry> = run_benchmarks()
+        assert bms.len() == 4u64
+    }
+}

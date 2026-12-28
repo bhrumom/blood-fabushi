@@ -1,0 +1,637 @@
+/// Moments & Community Ranking Mathematics, 64-dim Deterministic Hashed Embeddings,
+/// 5-Stage For-You Feed Ranker with MMR Diversity Re-ranking, User Interest Profile Updates,
+/// and Trigram Jaccard AutoMod Similarity (`caps: []`, zero unsafe, zero I/O).
+namespace fabushi_community
+
+pub const WILSON_Z_95: f64 = 1.959963984540054f64
+pub const REDDIT_EPOCH_SECS: i64 = 1_134_028_003i64
+pub const REDDIT_DECAY_SECS: f64 = 45_000.0f64
+pub const RISING_AGE_BIAS_HOURS: f64 = 1.5f64
+pub const RISING_GRAVITY: f64 = 1.8f64
+
+priv const EMBED_SEED_A: u64 = 0x9E37_79B9_7F4A_7C15u64
+priv const EMBED_SEED_B: u64 = 0xBF58_476D_1CE4_E5B9u64
+priv const LN_2: f64 = 0.6931471805599453f64
+
+// --- Classic Ranking Math ---
+
+/// Computes the 95% confidence Wilson score lower bound for Bernoulli positive rate.
+/// Returns a value clamped in `[0.0, 1.0]`, returning `0.0` when `ups + downs == 0`.
+pub fn wilson_lower_bound(ups: u64, downs: u64) -> f64 {
+    let n = ups.to_f64() + downs.to_f64()
+    if n <= 0.0f64 || !std.f64.is_finite(n) {
+        return 0.0f64
+    }
+    let phat = ups.to_f64() / n
+    let z = WILSON_Z_95
+    let z2 = z * z
+    let denom = 1.0f64 + z2 / n
+    let center = phat + z2 / (2.0f64 * n)
+    let variance_term = (phat * (1.0f64 - phat) + z2 / (4.0f64 * n)) / n
+    let safe_var = std.f64.max(0.0f64, variance_term)
+    let margin = z * std.f64.sqrt(safe_var)
+    let raw = (center - margin) / denom
+    if std.f64.is_nan(raw) {
+        return 0.0f64
+    }
+    std.f64.clamp(raw, 0.0f64, 1.0f64)
+}
+
+/// Computes the classic Reddit Hot ranking score using base-10 log net votes + time epoch offset.
+pub fn reddit_hot_score(ups: u64, downs: u64, created_secs: i64) -> f64 {
+    let net = ups.to_f64() - downs.to_f64()
+    let abs_net = if net < 0.0f64 { 0.0f64 - net } else { net }
+    let order = std.f64.log10(std.f64.max(abs_net, 1.0f64))
+    let sign = if net > 0.0f64 {
+        1.0f64
+    } else if net < 0.0f64 {
+        -1.0f64
+    } else {
+        0.0f64
+    }
+    let seconds = created_secs.to_f64() - REDDIT_EPOCH_SECS.to_f64()
+    sign * order + seconds / REDDIT_DECAY_SECS
+}
+
+/// Computes velocity-weighted Rising score favoring fast-accumulating votes on fresh posts.
+pub fn rising_score(votes: u64, age_mins: f64) -> f64 {
+    if votes == 0u64 {
+        return 0.0f64
+    }
+    let safe_age = if std.f64.is_nan(age_mins) || age_mins < 0.0f64 {
+        0.0f64
+    } else {
+        age_mins
+    }
+    let age_hours = safe_age / 60.0f64
+    let denom = std.f64.pow(age_hours + RISING_AGE_BIAS_HOURS, RISING_GRAVITY)
+    if denom <= 0.0f64 || !std.f64.is_finite(denom) {
+        return 0.0f64
+    }
+    votes.to_f64() / denom
+}
+
+// --- 64-Dim Deterministic Hashed Token Embeddings ---
+
+/// Returns the zero 64-dimensional embedding vector.
+pub fn zero_embedding_64() -> [f64; 64] {
+    [0.0f64; 64]
+}
+
+/// L2-normalizes a 64-dimensional vector; returns the zero vector if norm is near zero.
+pub fn normalize_embedding_64(v: [f64; 64]) -> [f64; 64] {
+    let sum_sq = 0.0f64
+    for i in 0u64..64u64 {
+        let x = v[i]
+        if std.f64.is_finite(x) {
+            sum_sq += x * x
+        }
+    }
+    if sum_sq <= 1.0e-18f64 || !std.f64.is_finite(sum_sq) {
+        return [0.0f64; 64]
+    }
+    let inv_norm = 1.0f64 / std.f64.sqrt(sum_sq)
+    let out = [0.0f64; 64]
+    for i in 0u64..64u64 {
+        let x = v[i]
+        out[i] = if std.f64.is_finite(x) { x * inv_norm } else { 0.0f64 }
+    }
+    out
+}
+
+/// Returns `true` if a 64-dim embedding has non-zero L2 magnitude.
+pub fn embedding_is_nonzero(v: [f64; 64]) -> bool {
+    let sum_sq = 0.0f64
+    for i in 0u64..64u64 {
+        sum_sq += v[i] * v[i]
+    }
+    sum_sq > 1.0e-18f64
+}
+
+priv fn is_ascii_token_sep(b: u8) -> bool {
+    if b >= 128u8 {
+        return false
+    }
+    let is_alnum = (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+    !is_alnum
+}
+
+priv fn add_hashed_feature(mut vec: [f64; 64], feature: [u8], weight: f64) {
+    let h1 = std.hash.xxh64(feature, EMBED_SEED_A)
+    let h2 = std.hash.xxh64(feature, EMBED_SEED_B)
+    let idx1 = h1 & 63u64
+    let sign1 = if (h2 & 1u64) == 0u64 { 1.0f64 } else { -1.0f64 }
+    vec[idx1] += sign1 * weight
+
+    let idx2 = (h2 >> 1u64) & 63u64
+    let sign2 = if ((h1 >> 6u64) & 1u64) == 0u64 { 1.0f64 } else { -1.0f64 }
+    vec[idx2] += sign2 * (weight * 0.5f64)
+}
+
+priv fn tokenize_normalized(text: str) -> Vec<str> {
+    let lowered = fabushi_core.ascii_lower(text)
+    let n = lowered.len()
+    let tokens: Vec<str> = []
+    let start = 0u64
+    let in_tok = false
+    for i in 0u64..n {
+        let b = lowered.byte(i)
+        if is_ascii_token_sep(b) {
+            if in_tok && i > start {
+                tokens.push(lowered[start..i].clone())
+            }
+            in_tok = false
+        } else if !in_tok {
+            start = i
+            in_tok = true
+        }
+    }
+    if in_tok && n > start {
+        tokens.push(lowered[start..n].clone())
+    }
+    tokens
+}
+
+/// Computes a deterministic L2-normalized 64-dimensional signed feature-hash embedding
+/// combining unigrams, bigrams, and subword 3-grams for semantic similarity matching.
+pub fn embed_text_64(text: str) -> [f64; 64] {
+    let tokens = tokenize_normalized(text)
+    if tokens.is_empty() {
+        return [0.0f64; 64]
+    }
+    let acc = [0.0f64; 64]
+    let n = tokens.len()
+    for i in 0u64..n {
+        let tok = tokens[i]
+        let tok_bytes = std.bytes.of_str(tok)
+        add_hashed_feature(mut acc, tok_bytes.view_of(), 1.0f64)
+
+        // Subword 3-byte shingles improve morphological overlap for longer terms and UTF-8 runs.
+        let tlen = tok_bytes.len()
+        if tlen >= 4u64 {
+            let max_ng = std.num.min(tlen - 2u64, 24u64)
+            for j in 0u64..max_ng {
+                add_hashed_feature(mut acc, tok_bytes.view_of()[j..(j + 3u64)], 0.25f64)
+            }
+        }
+
+        // Token bigram captures short phrases and topic pairs.
+        if i > 0u64 {
+            let prev = tokens[i - 1u64]
+            let bigram = "$prev|$tok"
+            let bg_bytes = std.bytes.of_str(bigram)
+            add_hashed_feature(mut acc, bg_bytes.view_of(), 0.40f64)
+        }
+    }
+    normalize_embedding_64(acc)
+}
+
+/// Computes cosine similarity in `[-1.0, 1.0]` between two 64-dimensional vectors.
+/// Returns `0.0` if either vector has near-zero magnitude.
+pub fn cosine_similarity_64(a: [f64; 64], b: [f64; 64]) -> f64 {
+    let dot = 0.0f64
+    let norm_a = 0.0f64
+    let norm_b = 0.0f64
+    for i in 0u64..64u64 {
+        let va = a[i]
+        let vb = b[i]
+        dot += va * vb
+        norm_a += va * va
+        norm_b += vb * vb
+    }
+    if norm_a <= 1.0e-18f64 || norm_b <= 1.0e-18f64 {
+        return 0.0f64
+    }
+    let denom = std.f64.sqrt(norm_a) * std.f64.sqrt(norm_b)
+    if denom <= 1.0e-18f64 || !std.f64.is_finite(denom) {
+        return 0.0f64
+    }
+    let sim = dot / denom
+    if std.f64.is_nan(sim) {
+        return 0.0f64
+    }
+    std.f64.clamp(sim, -1.0f64, 1.0f64)
+}
+
+// --- User Interest Profile Updates ---
+
+/// Exponentially blends a content vector into a user's interest vector and re-normalizes.
+/// Positive `alpha` pulls toward `signal`; negative `alpha` nudges away from `signal`.
+pub fn blend_interest_vector(current: [f64; 64], signal: [f64; 64], alpha: f64) -> [f64; 64] {
+    if !embedding_is_nonzero(signal) || std.f64.is_nan(alpha) || alpha == 0.0f64 {
+        return current
+    }
+    let clamped = std.f64.clamp(alpha, -0.75f64, 0.75f64)
+    let abs_a = if clamped < 0.0f64 { 0.0f64 - clamped } else { clamped }
+    if !embedding_is_nonzero(current) {
+        if clamped > 0.0f64 {
+            return normalize_embedding_64(signal)
+        }
+        return [0.0f64; 64]
+    }
+    let out = [0.0f64; 64]
+    let keep = 1.0f64 - abs_a
+    for i in 0u64..64u64 {
+        out[i] = keep * current[i] + clamped * signal[i]
+    }
+    normalize_embedding_64(out)
+}
+
+/// Updates a `UserInterestProfile` in-place from interacted content text and signal weight.
+pub fn update_interest_profile(
+    mut profile: UserInterestProfile,
+    text: str,
+    signal_weight: f64,
+    now_ms: i64,
+) {
+    let vec = embed_text_64(text)
+    if !embedding_is_nonzero(vec) {
+        return
+    }
+    // Adaptive learning rate decays smoothly as the profile matures while staying responsive.
+    let base_lr = if profile.sample_count < 5u64 {
+        0.45f64
+    } else if profile.sample_count < 25u64 {
+        0.25f64
+    } else {
+        0.12f64
+    }
+    let alpha = std.f64.clamp(base_lr * signal_weight, -0.60f64, 0.60f64)
+    profile.vector = blend_interest_vector(profile.vector, vec, alpha)
+    profile.sample_count += 1u64
+    profile.updated_at_ms = now_ms
+}
+
+// --- 5-Stage For-You Feed Ranker with MMR Diversity Re-Ranking ---
+
+/// Personalization, social graph, and safety context supplied to `rank_for_you_feed`.
+pub struct ForYouContext {
+    pub viewer_id: str,
+    pub now_ms: i64,
+    pub interest_vec: [f64; 64],
+    pub followed_actors: Set<str>,
+    pub joined_communities: Set<str>,
+    pub muted_actors: Set<str>,
+    pub blocked_actors: Set<str>,
+    pub author_kinds: Map<str, ActorKind>,
+    pub author_trust: Map<str, f64>,
+    pub prefs: AlgoPrefs,
+}
+
+pub fn ForYouContext.new(viewer_id: str, now_ms: i64) -> ForYouContext {
+    ForYouContext {
+        viewer_id: viewer_id.clone(),
+        now_ms,
+        interest_vec: [0.0f64; 64],
+        followed_actors: Set.new<str>(),
+        joined_communities: Set.new<str>(),
+        muted_actors: Set.new<str>(),
+        blocked_actors: Set.new<str>(),
+        author_kinds: Map.new<str, ActorKind>(),
+        author_trust: Map.new<str, f64>(),
+        prefs: AlgoPrefs.default_prefs(),
+    }
+}
+
+priv struct HydratedCandidate {
+    pub post_id: str,
+    pub author_id: str,
+    pub community_slug: str,
+    pub embedding: [f64; 64],
+    pub base_score: f64,
+    pub relevance_score: f64,
+    pub engagement_score: f64,
+    pub recency_score: f64,
+    pub social_score: f64,
+    pub created_at_ms: i64,
+}
+
+priv fn post_embedding_text(p: CommunityPost) -> str {
+    let tags_str = std.text.join(p.tags, " ")
+    "${p.community_slug} ${p.title} ${p.body} $tags_str"
+}
+
+priv fn compute_recency_score(created_at_ms: i64, now_ms: i64, half_life_hours: f64) -> f64 {
+    let delta_ms = if now_ms > created_at_ms { now_ms - created_at_ms } else { 0i64 }
+    let age_hours = delta_ms.to_f64() / 3_600_000.0f64
+    let safe_hl = std.f64.max(half_life_hours, 0.5f64)
+    let decay = std.f64.exp((0.0f64 - LN_2) * age_hours / safe_hl)
+    std.f64.clamp(decay, 0.0f64, 1.0f64)
+}
+
+priv fn compute_engagement_score(p: CommunityPost) -> f64 {
+    let wilson = wilson_lower_bound(p.upvotes, p.downvotes)
+    let weighted_actions = p.likes.to_f64()
+        + 2.0f64 * p.reposts.to_f64()
+        + 1.5f64 * p.comment_count.to_f64()
+        + 3.0f64 * p.award_count.to_f64()
+        + 0.5f64 * p.bookmarks.to_f64()
+    // Log-compressed engagement normalized roughly into [0, 1] (~220 weighted actions -> ~0.9).
+    let velocity = std.f64.clamp(std.f64.log1p(weighted_actions) / 6.0f64, 0.0f64, 1.0f64)
+    0.55f64 * wilson + 0.45f64 * velocity
+}
+
+/// 5-stage Moments For-You feed ranker:
+/// 1. Candidate visibility, mute/block, and bot preference filtering
+/// 2. Content feature & 64-dim embedding hydration
+/// 3. Multi-signal scoring (Recency + Engagement + Semantic Interest + Social Affinity)
+/// 4. MMR diversity re-ranking with consecutive same-author / same-community penalties
+/// 5. Final truncation and explainable `ScoredPost` packaging
+pub fn rank_for_you_feed(
+    candidates: Vec<CommunityPost>,
+    ctx: ForYouContext,
+    limit: u64,
+) -> Vec<ScoredPost> {
+    if limit == 0u64 || candidates.is_empty() {
+        return []
+    }
+
+    let prefs = ctx.prefs
+    let has_interest = embedding_is_nonzero(ctx.interest_vec)
+
+    let w_rec = std.f64.max(0.0f64, prefs.recency_weight)
+    let w_eng = std.f64.max(0.0f64, prefs.engagement_weight)
+    let w_int = std.f64.max(0.0f64, prefs.interest_weight)
+    let w_soc = std.f64.max(0.0f64, prefs.social_weight)
+    let w_sum = w_rec + w_eng + w_int + w_soc
+    let inv_w = if w_sum > 1.0e-9f64 { 1.0f64 / w_sum } else { 0.25f64 }
+
+    // Stages 1, 2, 3: Filter -> Hydrate -> Score
+    let pool: Vec<HydratedCandidate> = []
+    for i in 0u64..candidates.len() {
+        let p = candidates[i]
+        // Stage 1: Visibility & safety filtering
+        if p.visibility != .Public {
+            continue
+        }
+        if ctx.blocked_actors.contains(p.author_id) || ctx.muted_actors.contains(p.author_id) {
+            continue
+        }
+        let author_kind = match ctx.author_kinds.lookup(p.author_id) {
+            .Some(k) => k,
+            .None => ActorKind.Human,
+        }
+        if author_kind == .Bot && !prefs.include_bots {
+            continue
+        }
+
+        // Stage 2: Feature & embedding hydration
+        let emb = embed_text_64(post_embedding_text(p))
+        let recency = compute_recency_score(p.created_at_ms, ctx.now_ms, prefs.half_life_hours)
+        let engagement = compute_engagement_score(p)
+        let relevance = if has_interest {
+            (cosine_similarity_64(ctx.interest_vec, emb) + 1.0f64) * 0.5f64
+        } else {
+            0.5f64
+        }
+
+        let social = 0.0f64
+        if ctx.followed_actors.contains(p.author_id) {
+            social += 0.55f64
+        }
+        if ctx.joined_communities.contains(p.community_slug) {
+            social += 0.30f64
+        }
+        let trust = match ctx.author_trust.lookup(p.author_id) {
+            .Some(t) => std.f64.clamp(t, 0.0f64, 1.0f64),
+            .None => 0.5f64,
+        }
+        social += 0.15f64 * trust
+        let social_clamped = std.f64.clamp(social, 0.0f64, 1.0f64)
+
+        // Stage 3: Weighted base score + bot weight + pin bonus
+        let base = (w_rec * recency + w_eng * engagement + w_int * relevance + w_soc * social_clamped) * inv_w
+        if author_kind == .Bot {
+            base = base * std.f64.clamp(prefs.bot_content_weight, 0.0f64, 2.0f64)
+        }
+        if p.pinned {
+            base += 0.05f64
+        }
+
+        pool.push(HydratedCandidate {
+            post_id: p.id.clone(),
+            author_id: p.author_id.clone(),
+            community_slug: p.community_slug.clone(),
+            embedding: emb,
+            base_score: base,
+            relevance_score: relevance,
+            engagement_score: engagement,
+            recency_score: recency,
+            social_score: social_clamped,
+            created_at_ms: p.created_at_ms,
+        })
+    }
+
+    if pool.is_empty() {
+        return []
+    }
+
+    // Stage 4 & 5: Iterative MMR diversity re-ranking and final packaging
+    let n = pool.len()
+    let target_len = std.num.min(limit, n)
+    let used = Vec.filled<bool>(n, false)
+    let selected_indices: Vec<u64> = Vec.with_capacity<u64>(target_len)
+    let author_counts: Map<str, u32> = Map.new<str, u32>()
+    let community_counts: Map<str, u32> = Map.new<str, u32>()
+    let results: Vec<ScoredPost> = Vec.with_capacity<ScoredPost>(target_len)
+
+    let lambda = std.f64.clamp(prefs.diversity_lambda, 0.0f64, 1.0f64)
+    let last_author = ""
+    let consec_author = 0u32
+    let last_community = ""
+    let consec_community = 0u32
+
+    for step in 0u64..target_len {
+        let _ = step
+        let best_idx = 0u64
+        let best_mmr = -1.0e30f64
+        let best_penalty = 0.0f64
+        let found = false
+
+        for i in 0u64..n {
+            if used[i] {
+                continue
+            }
+            let cand = pool[i]
+
+            // Content redundancy against already selected posts
+            let max_sim = 0.0f64
+            for s in 0u64..selected_indices.len() {
+                let sel_idx = selected_indices[s]
+                let sim = cosine_similarity_64(cand.embedding, pool[sel_idx].embedding)
+                if sim > max_sim {
+                    max_sim = sim
+                }
+            }
+
+            // Consecutive author & community repeat penalties + soft frequency damping
+            let repeat_penalty = 0.0f64
+            if !last_author.is_empty() && cand.author_id == last_author {
+                repeat_penalty += prefs.author_repeat_penalty
+                if consec_author >= prefs.max_consecutive_same_author {
+                    repeat_penalty += prefs.author_repeat_penalty
+                }
+            }
+            if !last_community.is_empty() && cand.community_slug == last_community {
+                repeat_penalty += prefs.community_repeat_penalty
+                if consec_community >= prefs.max_consecutive_same_community {
+                    repeat_penalty += prefs.community_repeat_penalty
+                }
+            }
+            let prior_author = match author_counts.lookup(cand.author_id) {
+                .Some(c) => c,
+                .None => 0u32,
+            }
+            let prior_comm = match community_counts.lookup(cand.community_slug) {
+                .Some(c) => c,
+                .None => 0u32,
+            }
+            repeat_penalty += 0.08f64 * prior_author.to_f64() + 0.05f64 * prior_comm.to_f64()
+
+            let mmr_div_penalty = (1.0f64 - lambda) * max_sim + repeat_penalty
+            let mmr_score = lambda * cand.base_score - mmr_div_penalty
+
+            let is_better = if !found {
+                true
+            } else if mmr_score > best_mmr {
+                true
+            } else if mmr_score == best_mmr && cand.created_at_ms > pool[best_idx].created_at_ms {
+                true
+            } else {
+                false
+            }
+            if is_better {
+                best_idx = i
+                best_mmr = mmr_score
+                best_penalty = mmr_div_penalty
+                found = true
+            }
+        }
+
+        if !found {
+            break
+        }
+        used[best_idx] = true
+        selected_indices.push(best_idx)
+        let chosen = pool[best_idx]
+
+        if chosen.author_id == last_author {
+            consec_author += 1u32
+        } else {
+            last_author = chosen.author_id.clone()
+            consec_author = 1u32
+        }
+        if chosen.community_slug == last_community {
+            consec_community += 1u32
+        } else {
+            last_community = chosen.community_slug.clone()
+            consec_community = 1u32
+        }
+
+        let prev_ac = match author_counts.lookup(chosen.author_id) {
+            .Some(c) => c,
+            .None => 0u32,
+        }
+        author_counts.insert(chosen.author_id.clone(), prev_ac + 1u32)
+
+        let prev_cc = match community_counts.lookup(chosen.community_slug) {
+            .Some(c) => c,
+            .None => 0u32,
+        }
+        community_counts.insert(chosen.community_slug.clone(), prev_cc + 1u32)
+
+        results.push(ScoredPost {
+            post_id: chosen.post_id.clone(),
+            score: best_mmr,
+            relevance_score: chosen.relevance_score,
+            engagement_score: chosen.engagement_score,
+            recency_score: chosen.recency_score,
+            social_score: chosen.social_score,
+            diversity_penalty: best_penalty,
+        })
+    }
+
+    results
+}
+
+// --- Trigram Jaccard Similarity for AutoMod Duplicate / Spam Detection ---
+
+priv fn normalize_for_trigrams(s: str) -> Vec<u64> {
+    let lowered = fabushi_core.ascii_lower(s.trim())
+    let out: Vec<u64> = []
+    let pending_space = false
+    for c in lowered.chars() {
+        let code: u64 = c.to_u64()
+        let is_ws = code == 32u64 || code == 9u64 || code == 10u64 || code == 13u64
+        if is_ws {
+            if !out.is_empty() {
+                pending_space = true
+            }
+        } else {
+            if pending_space {
+                out.push(32u64)
+                pending_space = false
+            }
+            out.push(code)
+        }
+    }
+    out
+}
+
+priv fn pack_scalar_trigram(c0: u64, c1: u64, c2: u64) -> u64 {
+    let a = (c0 & 0x1F_FFFFu64) << 42u64
+    let b = (c1 & 0x1F_FFFFu64) << 21u64
+    let c = c2 & 0x1F_FFFFu64
+    a | b | c
+}
+
+priv fn extract_trigram_set(chars: Vec<u64>) -> Set<u64> {
+    let set = Set.new<u64>()
+    let n = chars.len()
+    if n == 0u64 {
+        return set
+    }
+    if n == 1u64 {
+        let _ = set.insert(pack_scalar_trigram(32u64, chars[0u64], 32u64))
+        return set
+    }
+    if n == 2u64 {
+        let _ = set.insert(pack_scalar_trigram(32u64, chars[0u64], chars[1u64]))
+        let _ = set.insert(pack_scalar_trigram(chars[0u64], chars[1u64], 32u64))
+        return set
+    }
+    for i in 0u64..(n - 2u64) {
+        let _ = set.insert(pack_scalar_trigram(chars[i], chars[i + 1u64], chars[i + 2u64]))
+    }
+    set
+}
+
+/// Computes exact Unicode-scalar trigram Jaccard similarity in `[0.0, 1.0]`
+/// for AutoMod near-duplicate and spam campaign detection.
+pub fn trigram_jaccard_similarity(a: str, b: str) -> f64 {
+    let ca = normalize_for_trigrams(a)
+    let cb = normalize_for_trigrams(b)
+    if ca.is_empty() || cb.is_empty() {
+        return 0.0f64
+    }
+    let set_a = extract_trigram_set(ca)
+    let set_b = extract_trigram_set(cb)
+    if set_a.is_empty() || set_b.is_empty() {
+        return 0.0f64
+    }
+    let inter = 0u64
+    let a_items = set_a.items_view()
+    for i in 0u64..a_items.len() {
+        if set_b.contains(a_items[i]) {
+            inter += 1u64
+        }
+    }
+    let union = set_a.len() + set_b.len() - inter
+    if union == 0u64 {
+        return 0.0f64
+    }
+    std.f64.clamp(inter.to_f64() / union.to_f64(), 0.0f64, 1.0f64)
+}

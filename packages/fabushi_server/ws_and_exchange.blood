@@ -1,0 +1,230 @@
+/// Unified `http.Exchange` layer providing HTTP/1.1 catch-all routing, SSE event streams,
+/// and real RFC 6455 WebSocket upgrade (`GET /api/v1/ws`, `GET /api/v1/bots/ws`) via
+/// `Outcome.Upgrade` + `Exchange.on_upgrade` + `http.Duplex` + `http.ws_decode_frame`/`ws_encode_frame`.
+namespace fabushi_server
+
+pub service ServerStore {
+    fn handle_http(req: http.Request) -> http.Response;
+    fn record_ws_upgrade();
+    fn current_pts_val() -> i64;
+}
+
+pub layer LiveServerStore(st: std.sync.Mutex<ServerState>): ServerStore needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn handle_http(req: http.Request) -> http.Response {
+        std.sync.Mutex.with<ServerState, http.Response>(st, |mut s: ServerState| -> http.Response {
+            dispatch_http_request(mut s, req)
+        })
+    }
+
+    fn record_ws_upgrade() {
+        std.sync.Mutex.with<ServerState, ()>(st, |mut s: ServerState| {
+            s.ws_upgrades += 1u64
+        })
+    }
+
+    fn current_pts_val() -> i64 {
+        std.sync.Mutex.with<ServerState, i64>(st, |mut s: ServerState| -> i64 {
+            match try s.db.current_pts() { .Ok(v) => v, .Err(_) => 0i64 }
+        })
+    }
+}
+
+priv fn add_hdr_or(move head: http.ResponseHead, name: str, val: str) -> http.ResponseHead {
+    match try head.with_header(name, val) {
+        .Ok(h) => h
+        .Err(_) => http.ResponseHead.new(101u16)
+    }
+}
+
+/// Handle one upgraded RFC 6455 WebSocket connection over `http.Duplex`.
+/// Sends an initial JSON welcome/PTS frame, uses `std.sys.Poll` (`epoll`/`kqueue`) when
+/// the non-blocking socket reports `.Blocked`, decodes complete RFC 6455 frames (Ping -> Pong,
+/// Text JSON `WsClientFrame` -> `WsServerFrame` Pong/Ack), and exits cleanly on Close/EOF/idle timeout.
+priv fn drive_ws_duplex(move d: http.Duplex, current_pts: i64) needs { std.sys.Net, std.sys.Poll } {
+    let welcome: str = "{\"type\":\"sync_ready\",\"brand\":\"${fabushi_core.BRAND_NAME}\",\"version\":\"${fabushi_core.APP_VERSION}\",\"pts\":${current_pts}}"
+    let w_bytes: Vec<u8> = std.bytes.of_str(welcome)
+    let greeting: std.bytes.Bytes = http.ws_encode_frame(true, 1u8, w_bytes.view_of(), Option.None)
+    let (d1, _): (http.Duplex, http.DuplexFlow) = http.Duplex.write(move d, greeting.view_of())
+    let (d2, _): (http.Duplex, http.DuplexFlush) = http.Duplex.flush(move d1)
+
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cur: http.Duplex = move d2
+    let sock_fd: i32 = http.Duplex.fd(cur)
+    let poller: std.sys.Poller = match try std.sys.Poll.open() {
+        .Ok(p) => p
+        .Err(_) => {
+            http.Duplex.close(move cur)
+            return
+        }
+    }
+    let ready_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let ws_token: std.sys.Token = std.sys.Token { raw: 1u64 }
+    let registered: bool = match try std.sys.Poll.register(mut poller, sock_fd, ws_token, std.sys.Interest.of(.Readable)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+
+    let open: bool = true
+    let turns: u64 = 0u64
+    while open && turns < 256u64 {
+        turns += 1u64
+        let (next_d, flow): (http.Duplex, http.DuplexFlow) = http.Duplex.read(move cur, mut rx, 65_536u64)
+        cur = move next_d
+        if flow is .Ended || flow is .Failed { .. } {
+            open = false
+        } else if flow is .Blocked {
+            if registered {
+                ready_events.clear()
+                let n_ready: u64 = match try std.sys.Poll.wait(mut poller, mut ready_events, Option.Some(30_000_000_000u64)) {
+                    .Ok(n) => n
+                    .Err(_) => 0u64
+                }
+                if n_ready == 0u64 {
+                    open = false
+                }
+            } else {
+                open = false
+            }
+        } else {
+            let draining: bool = rx.len() > 0u64
+            while open && draining && rx.len() > 0u64 {
+                let dec: http.WsDecoded = http.ws_decode_frame(rx.view_of(), 65_536u64)
+                match move dec {
+                    .Frame { frame, consumed } => {
+                        let tail: Vec<u8> = []
+                        let s_slice: [u8] = rx.view_of()
+                        let k: u64 = consumed
+                        while k < s_slice.len() {
+                            tail.push(s_slice[k])
+                            k += 1u64
+                        }
+                        rx.clear()
+                        rx.push_bytes(tail.view_of())
+                        if frame.opcode == 8u8 {
+                            let cl: std.bytes.Bytes = http.ws_encode_frame(true, 8u8, b"", Option.None)
+                            let (dw, _): (http.Duplex, http.DuplexFlow) = http.Duplex.write(move cur, cl.view_of())
+                            let (df, _): (http.Duplex, http.DuplexFlush) = http.Duplex.flush(move dw)
+                            cur = move df
+                            open = false
+                        } else if frame.opcode == 9u8 {
+                            let pong: std.bytes.Bytes = http.ws_encode_frame(true, 10u8, frame.payload.view_of(), Option.None)
+                            let (dw, _): (http.Duplex, http.DuplexFlow) = http.Duplex.write(move cur, pong.view_of())
+                            let (df, _): (http.Duplex, http.DuplexFlush) = http.Duplex.flush(move dw)
+                            cur = move df
+                        } else if frame.opcode == 1u8 {
+                            let txt: str = std.text.from_utf8_slice(frame.payload.view_of()) ?? ""
+                            let reply_txt: str = if txt.contains("ping") {
+                                "{\"type\":\"pong\",\"pts\":${current_pts}}"
+                            } else {
+                                "{\"type\":\"ack\",\"pts\":${current_pts},\"echo_len\":${txt.len}}"
+                            }
+                            let r_bytes: Vec<u8> = std.bytes.of_str(reply_txt)
+                            let out_f: std.bytes.Bytes = http.ws_encode_frame(true, 1u8, r_bytes.view_of(), Option.None)
+                            let (dw, _): (http.Duplex, http.DuplexFlow) = http.Duplex.write(move cur, out_f.view_of())
+                            let (df, _): (http.Duplex, http.DuplexFlush) = http.Duplex.flush(move dw)
+                            cur = move df
+                        }
+                    }
+                    .Incomplete => {
+                        draining = false
+                    }
+                    _ => {
+                        open = false
+                    }
+                }
+            }
+        }
+    }
+    if registered {
+        let _ = try std.sys.Poll.deregister(mut poller, sock_fd)
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    http.Duplex.close(move cur)
+}
+
+pub layer FabushiExchange: http.Exchange needs { ServerStore, std.sys.Net, std.sys.Poll } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/api/v1/ws", 10u32, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
+        b.add(http.Method.Get, "/api/v1/bots/ws", 11u32, http.RoutePolicy { route_kind: http.RouteKind.Upgrade })?
+        b.add_stream(http.Method.Get, "/api/v1/events", 12u32)?
+        b.add(http.Method.Get, "/*rest", 100u32)?
+        b.add(http.Method.Post, "/*rest", 101u32)?
+        b.add(http.Method.Put, "/*rest", 102u32)?
+        b.add(http.Method.Patch, "/*rest", 103u32)?
+        b.add(http.Method.Delete, "/*rest", 104u32)?
+        b.add(http.Method.Options, "/*rest", 105u32)?
+        b.add(http.Method.Head, "/*rest", 106u32)?
+        b.add(http.Method.Get, "/", 107u32)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let rid: u32 = req.route_id()
+        if rid == 10u32 || rid == 11u32 {
+            let key_opt: Option<str> = req.header("Sec-WebSocket-Key")
+            let .Some(ws_key) = key_opt else {
+                return http.Outcome.Reply(http.Response.error_json(400u16, "missing_ws_key", "Sec-WebSocket-Key required for WebSocket upgrade"))
+            }
+            let accept: str = http.websocket_accept_key(ws_key)
+            let head0: http.ResponseHead = http.ResponseHead.new(101u16)
+            let head1: http.ResponseHead = add_hdr_or(move head0, "Upgrade", "websocket")
+            let head2: http.ResponseHead = add_hdr_or(move head1, "Connection", "Upgrade")
+            let head3: http.ResponseHead = add_hdr_or(move head2, "Sec-WebSocket-Accept", accept)
+            ServerStore.record_ws_upgrade()
+            return http.Outcome.Upgrade { head: move head3, flight: http.FlightId.new(rid.to_u64()) }
+        }
+        if rid == 12u32 {
+            return http.Outcome.Sse { head: http.ResponseHead.sse(), flight: http.FlightId.new(12u64) }
+        }
+        http.Outcome.Reply(ServerStore.handle_http(req))
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let duplex: http.Duplex = http.Duplex.from_detached(move detached)
+        let pts: i64 = ServerStore.current_pts_val()
+        drive_ws_duplex(move duplex, pts)
+        Option.None
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        let _ = try head.headers.set("X-Powered-By", "Blood-Fabushi/${fabushi_core.APP_VERSION}")
+        let _ = try head.headers.set("X-Content-Type-Options", "nosniff")
+    }
+}
+
+/// Standalone MiniApp Server `http.App` serving Flagship 全球法布施 (`com.fabushi.global-dharma`)
+/// and `.fapp` manifests with strict CSP sandbox headers.
+pub layer MiniAppServerApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/health", 1u32)?
+        b.add(http.Method.Get, "/", 2u32)?
+        b.add(http.Method.Get, "/manifest.json", 3u32)?
+        b.add(http.Method.Get, "/api/v1/dharma/sutras", 4u32)?
+        b.add(http.Method.Get, "/api/v1/dharma/broadcasts", 5u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(ans) { return ans }
+        let csp: str = "default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'self'"
+        match req.route_id() {
+            1u32 => http.Response.text(200u16, "{\"ok\":true,\"service\":\"fabushi-miniapp-server\",\"app\":\"com.fabushi.global-dharma\",\"version\":\"${fabushi_core.APP_VERSION}\"}")
+                .with_content_type("application/json"),
+            2u32 => http.Response.text(200u16,
+                "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>全球法布施 · Global Dharma</title></head><body><h1>全球法布施 (com.fabushi.global-dharma)</h1><p>Blood-Fabushi ${fabushi_core.APP_VERSION} Pure-Blood MiniApp Host — 8部经典 · 4组全球共修广播</p></body></html>"
+            ).with_content_type("text/html; charset=utf-8")
+                .with_header("Content-Security-Policy", csp)
+                .with_header("X-Content-Type-Options", "nosniff"),
+            3u32 => http.Response.json(200u16, fabushi_harness.FabushiAppManifestV1 {
+                app_id: "com.fabushi.global-dharma",
+                slug: "global-dharma",
+                name: "全球法布施 (Global Dharma)",
+                version: fabushi_core.APP_VERSION,
+                capabilities: ["ui:theme", "audio:play", "storage:local", "im:share"],
+            }).with_header("Content-Security-Policy", csp),
+            4u32 => http.Response.json(200u16, fabushi_harness.flagship_dharma_sutras())
+                .with_header("Content-Security-Policy", csp),
+            5u32 => http.Response.json(200u16, fabushi_harness.flagship_broadcast_presets())
+                .with_header("Content-Security-Policy", csp),
+            _ => http.Response.error_json(404u16, "not_found", "Unknown MiniApp endpoint"),
+        }
+    }
+}

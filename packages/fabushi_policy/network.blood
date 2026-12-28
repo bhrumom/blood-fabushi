@@ -1,0 +1,236 @@
+/// SSRF & Network Policy:
+/// - Permissive BSD `inet_aton` / WHATWG IPv4 parser catching decimal (`2130706433`),
+///   hex (`0x7f000001`), octal (`0177.0.0.1`), and short forms (`127.1`, `0`)
+/// - IPv6 loopback, ULA (`fc00::/7`), link-local (`fe80::/10`), AWS IMDS (`fd00:ec2::254`),
+///   and IPv4-mapped (`::ffff:127.0.0.1`) blocking
+/// - `file://` navigation ban, embedded credentials block, Windows DOS device guard
+namespace fabushi_policy
+
+@derive(std.Eq, std.Show, std.Json)
+pub enum PolicyVerdict {
+    Allow,
+    NeedsApproval { reason: str },
+    Deny { code: str, reason: str },
+}
+
+pub fn PolicyVerdict.is_allowed(v: PolicyVerdict) -> bool {
+    match v {
+        .Allow => true,
+        _ => false,
+    }
+}
+
+/// Parses a permissive BSD `inet_aton` / WHATWG IPv4 literal into `[u8; 4]` if valid.
+pub fn parse_permissive_ipv4(host: str) -> Option<[u8; 4]> {
+    let trimmed = host.trim()
+    if trimmed.is_empty() { return .None }
+    let parts = trimmed.split(".")
+    let count = parts.len()
+    if count == 0u64 || count > 4u64 { return .None }
+    let nums = Vec.with_capacity<u64>(count)
+    for p in parts {
+        if p.is_empty() { return .None }
+        let val = match parse_ipv4_part(p) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        nums.push(val)
+    }
+    let ip_u32: u64 = if count == 1u64 {
+        if nums[0u64] > 0xFFFF_FFFFu64 { return .None }
+        nums[0u64]
+    } else if count == 2u64 {
+        if nums[0u64] > 255u64 || nums[1u64] > 0x00FF_FFFFu64 { return .None }
+        (nums[0u64] << 24u64) | nums[1u64]
+    } else if count == 3u64 {
+        if nums[0u64] > 255u64 || nums[1u64] > 255u64 || nums[2u64] > 0xFFFFu64 { return .None }
+        (nums[0u64] << 24u64) | (nums[1u64] << 16u64) | nums[2u64]
+    } else {
+        if nums[0u64] > 255u64 || nums[1u64] > 255u64 || nums[2u64] > 255u64 || nums[3u64] > 255u64 { return .None }
+        (nums[0u64] << 24u64) | (nums[1u64] << 16u64) | (nums[2u64] << 8u64) | nums[3u64]
+    }
+    .Some([
+        ((ip_u32 >> 24u64) & 0xFFu64).to_u8(),
+        ((ip_u32 >> 16u64) & 0xFFu64).to_u8(),
+        ((ip_u32 >> 8u64) & 0xFFu64).to_u8(),
+        (ip_u32 & 0xFFu64).to_u8(),
+    ])
+}
+
+priv fn parse_ipv4_part(part: str) -> Option<u64> {
+    let lower = fabushi_core.ascii_lower(part)
+    let n = lower.len()
+    if n == 0u64 || n > 16u64 { return .None }
+    if lower.starts_with("0x") {
+        if n == 2u64 { return .None }
+        let acc: u64 = 0u64
+        for i in 2u64..n {
+            let b = lower.byte(i)
+            let d = match hex_digit_val(b) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            if acc > 0x0FFF_FFFFu64 { return .None }
+            acc = (acc << 4u64) | d
+        }
+        return .Some(acc)
+    }
+    if n > 1u64 && lower.byte(0u64) == 48u8 {
+        let acc: u64 = 0u64
+        for i in 1u64..n {
+            let b = lower.byte(i)
+            if b < 48u8 || b > 55u8 { return .None }
+            if acc > 0x1FFF_FFFFu64 { return .None }
+            acc = (acc << 3u64) | (b - 48u8).to_u64()
+        }
+        return .Some(acc)
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let b = lower.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        if acc > 429_496_729u64 { return .None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn hex_digit_val(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 { .Some((b - 48u8).to_u64()) }
+    else if b >= 97u8 && b <= 102u8 { .Some((b - 87u8).to_u64()) }
+    else { .None }
+}
+
+/// Returns `true` strictly for globally routable public IPv4 addresses (RFC 6890).
+pub fn is_public_ipv4(ip: [u8; 4]) -> bool {
+    let a = ip[0u64]
+    let b = ip[1u64]
+    let c = ip[2u64]
+    if a == 0u8 || a == 10u8 || a == 127u8 { return false }
+    if a == 100u8 && b >= 64u8 && b <= 127u8 { return false }
+    if a == 169u8 && b == 254u8 { return false }
+    if a == 172u8 && b >= 16u8 && b <= 31u8 { return false }
+    if a == 192u8 && b == 168u8 { return false }
+    if a == 192u8 && b == 0u8 && (c == 0u8 || c == 2u8) { return false }
+    if a == 198u8 && (b == 18u8 || b == 19u8) { return false }
+    if a == 198u8 && b == 51u8 && c == 100u8 { return false }
+    if a == 203u8 && b == 0u8 && c == 113u8 { return false }
+    if a >= 224u8 { return false }
+    true
+}
+
+/// Returns `true` if a host string refers to a private, loopback, metadata, or non-public target.
+pub fn is_private_or_special_host(host: str) -> bool {
+    let h = fabushi_core.ascii_lower(host.trim())
+    if h.is_empty() { return true }
+    let bare = if h.starts_with("[") && h.ends_with("]") && h.len() > 2u64 {
+        h[1u64..(h.len() - 1u64)].clone()
+    } else {
+        h.clone()
+    }
+    if bare == "localhost" || bare.ends_with(".localhost") || bare.ends_with(".local") || bare.ends_with(".internal") {
+        return true
+    }
+    if bare == "::1" || bare == "::" || bare == "0:0:0:0:0:0:0:1" { return true }
+    if bare.starts_with("fc") || bare.starts_with("fd") || bare.starts_with("fe8") || bare.starts_with("fe9") || bare.starts_with("fea") || bare.starts_with("feb") {
+        if bare.contains(":") { return true }
+    }
+    if bare.starts_with("::ffff:") && bare.len() > 7u64 {
+        let tail = bare[7u64..bare.len()].clone()
+        if parse_permissive_ipv4(tail) is .Some(ip) {
+            return !is_public_ipv4(ip)
+        }
+        return true
+    }
+    if bare.starts_with("64:ff9b:") || bare.starts_with("2002:") || bare.starts_with("2001:0:") || bare.starts_with("2001:db8:") {
+        return true
+    }
+    if parse_permissive_ipv4(bare) is .Some(ip) {
+        return !is_public_ipv4(ip)
+    }
+    false
+}
+
+/// Checks for Windows reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0-9`, `LPT0-9`).
+pub fn is_windows_dos_device_name(segment: str) -> bool {
+    let clean = fabushi_core.ascii_lower(segment.trim())
+    let dot = clean.find(".") ?? clean.len()
+    let base = clean[0u64..dot].clone()
+    if base == "con" || base == "prn" || base == "aux" || base == "nul" { return true }
+    if base.len() == 4u64 && (base.starts_with("com") || base.starts_with("lpt")) {
+        let d = base.byte(3u64)
+        if d >= 48u8 && d <= 57u8 { return true }
+    }
+    false
+}
+
+/// Validates a relative path against traversal (`..`), UNC/device paths, and Windows DOS names.
+pub fn validate_confined_relative_path(path: str) -> PolicyVerdict {
+    if path.is_empty() {
+        return PolicyVerdict.Deny { code: "empty_path", reason: "Path cannot be empty" }
+    }
+    if path.starts_with("/") || path.starts_with("\\") || path.contains(":\\") || path.contains(":/") {
+        return PolicyVerdict.Deny { code: "absolute_path", reason: "Absolute or UNC path rejected" }
+    }
+    let normalized = path.replace("\\", "/")
+    let segments = normalized.split("/")
+    for seg in segments {
+        if seg == ".." {
+            return PolicyVerdict.Deny { code: "path_traversal", reason: "Parent directory traversal rejected" }
+        }
+        if is_windows_dos_device_name(seg) {
+            return PolicyVerdict.Deny { code: "dos_device_name", reason: "Reserved DOS device name rejected: $seg" }
+        }
+    }
+    PolicyVerdict.Allow
+}
+
+/// Full SSRF & navigation confinement validator (`SafeHttpPolicy`).
+pub fn validate_outbound_url(url: str, allow_private_nets: bool, allow_http: bool) -> PolicyVerdict {
+    let trimmed = url.trim()
+    let lower = fabushi_core.ascii_lower(trimmed)
+    if lower.starts_with("file://") {
+        return PolicyVerdict.Deny { code: "file_scheme_banned", reason: "Raw file:// URLs are forbidden; use oc-preview://" }
+    }
+    if lower.starts_with("javascript:") || lower.starts_with("data:") || lower.starts_with("vbscript:") {
+        return PolicyVerdict.Deny { code: "unsafe_scheme", reason: "Non-network URL scheme blocked" }
+    }
+    if lower.starts_with("oc-preview://") {
+        return PolicyVerdict.Allow
+    }
+    let is_https = lower.starts_with("https://")
+    let is_http = lower.starts_with("http://")
+    if !is_https && !is_http {
+        return PolicyVerdict.Deny { code: "unsupported_scheme", reason: "Only https:// (or allowed http://) URLs are permitted" }
+    }
+    if is_http && !allow_http {
+        return PolicyVerdict.Deny { code: "insecure_http", reason: "Cleartext http:// blocked by default policy" }
+    }
+    let rest = if is_https { trimmed[8u64..trimmed.len()].clone() } else { trimmed[7u64..trimmed.len()].clone() }
+    let slash = rest.find("/") ?? rest.len()
+    let authority = rest[0u64..slash].clone()
+    if authority.contains("@") {
+        return PolicyVerdict.Deny { code: "embedded_credentials", reason: "Embedded credentials (user:pass@host) are forbidden" }
+    }
+    let host = extract_host_from_authority(authority)
+    if host.is_empty() {
+        return PolicyVerdict.Deny { code: "missing_host", reason: "URL missing valid host" }
+    }
+    if fabushi_core.is_forbidden_telegram_host(host) {
+        return PolicyVerdict.Deny { code: "forbidden_telegram_host", reason: "Zero-Telegram-DC purity violation: $host" }
+    }
+    if !allow_private_nets && is_private_or_special_host(host) {
+        return PolicyVerdict.Deny { code: "ssrf_private_host", reason: "Private, loopback, or metadata IP/host blocked: $host" }
+    }
+    PolicyVerdict.Allow
+}
+
+pub fn extract_host_from_authority(authority: str) -> str {
+    if authority.starts_with("[") {
+        let close = authority.find("]") ?? authority.len()
+        if close < authority.len() { authority[0u64..(close + 1u64)].clone() } else { authority.clone() }
+    } else {
+        let colon = authority.find(":") ?? authority.len()
+        authority[0u64..colon].clone()
+    }
+}

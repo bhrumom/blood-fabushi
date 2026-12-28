@@ -1,0 +1,55 @@
+/// Cryptographic session tokens and monotonic generation fencing for account isolation.
+namespace fabushi_core
+
+/// Lock-free monotonic generation fence preventing stale async callbacks or network
+/// responses from mutating state after an account switch or re-authentication.
+pub struct GenerationFence {
+    priv gen: std.sync.Atomic<u64>,
+}
+
+pub fn GenerationFence.new(initial: u64) -> GenerationFence {
+    GenerationFence { gen: std.sync.Atomic.new<u64>(initial) }
+}
+
+pub fn GenerationFence.current(f: GenerationFence) -> u64 {
+    f.gen.load(std.sync.Ordering.Acquire)
+}
+
+pub fn GenerationFence.advance(f: GenerationFence) -> u64 {
+    f.gen.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+}
+
+pub fn GenerationFence.is_valid(f: GenerationFence, ticket: u64) -> bool {
+    f.current() == ticket
+}
+
+/// Persistent session record storing only the SHA-256 hex digest of the bearer token.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SessionToken {
+    pub session_id: str,
+    pub user_id: UserId,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub device_name: str,
+    pub token_hash_hex: str,
+    pub account_generation: u64 = 1u64,
+}
+
+/// Computes lowercase hex SHA-256 of a raw bearer token string.
+pub fn hash_bearer_token(raw_token: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(raw_token).view_of())
+    std.enc.hex_32(digest)
+}
+
+pub fn SessionToken.is_expired(t: SessionToken, now_ms: i64) -> bool {
+    now_ms >= t.expires_at_ms
+}
+
+/// Constant-time verification of a candidate bearer token against the stored SHA-256 hash.
+pub fn SessionToken.verify_token(t: SessionToken, raw_token: str) -> bool {
+    let candidate = hash_bearer_token(raw_token)
+    let a = std.bytes.of_str(t.token_hash_hex)
+    let b = std.bytes.of_str(candidate)
+    if a.len() != b.len() { return false }
+    std.crypto.ct_eq(a.view_of(), b.view_of())
+}

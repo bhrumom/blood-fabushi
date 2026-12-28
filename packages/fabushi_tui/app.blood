@@ -1,0 +1,266 @@
+/// Retained-frame TUI state, layout, keyboard navigation, and rendering for `fabushi-tui`.
+namespace fabushi_tui
+
+@derive(Copy, Eq, Show)
+pub enum TuiTab {
+    Chats
+    AiWorkbench
+    Tasks
+    WorldsAndApps
+    BillingAndStatus
+}
+
+@derive(Copy, Eq, Show)
+pub enum TuiMsg {
+    SelectTab(TuiTab)
+    SelectDialog(u64)
+    ToggleSimplePro
+    ToggleLocale
+    ToggleTheme
+    SendQuickHello
+    CycleAgentMode
+    NextPreset
+    Quit
+}
+
+@derive(Eq, Show)
+pub struct TuiChatMessage {
+    pub sender: str
+    pub text: str
+    pub ts_label: str
+}
+
+pub struct TuiState {
+    pub active_tab: TuiTab = .Chats
+    pub ux_mode: fabushi_ui_specs.UxComplexityMode = .Simple
+    pub locale_zh: bool = true
+    pub dark_theme: bool = true
+    pub selected_dialog_idx: u64 = 0u64
+    pub dialogs: Vec<fabushi_opencode.IndexedDialog> = []
+    pub messages: Vec<TuiChatMessage> = []
+    pub agent_mode: fabushi_harness.AgentMode = .Build
+    pub preset_idx: u64 = 0u64
+    pub server_origin: str = "https://connect.ombhrum.com"
+    pub status_banner: str = ""
+}
+
+pub fn TuiState.new() -> TuiState {
+    let dialogs: Vec<fabushi_opencode.IndexedDialog> = [
+        fabushi_opencode.IndexedDialog {
+            id: 1001u64,
+            title: "AI 伙伴 · 法布施助手",
+            preview: "你好！我可以帮你写代码、读经典、做计划",
+            unread_count: 1u32,
+            pinned: true,
+            last_activity_ts: 1735400000i64,
+        },
+        fabushi_opencode.IndexedDialog {
+            id: 1002u64,
+            title: "全球法布施 · 公开社区",
+            preview: "《金刚经》每日共修广播进行中",
+            unread_count: 3u32,
+            pinned: true,
+            last_activity_ts: 1735399900i64,
+        },
+        fabushi_opencode.IndexedDialog {
+            id: 1003u64,
+            title: "OpenCode 工程频道",
+            preview: "Blood v0.0.25 零分配索引已通过压测",
+            unread_count: 0u32,
+            pinned: false,
+            last_activity_ts: 1735399800i64,
+        },
+    ]
+    let messages: Vec<TuiChatMessage> = [
+        TuiChatMessage {
+            sender: "Fabushi AI",
+            text: "欢迎使用 Blood-Fabushi v4.0.0-beta.1 纯血终端版！按 1-5 切换面板，m 切换简洁/专业模式，q 退出。",
+            ts_label: "15:50",
+        },
+        TuiChatMessage {
+            sender: "You",
+            text: "检查当前系统状态和 51 家模型网关。",
+            ts_label: "15:51",
+        },
+        TuiChatMessage {
+            sender: "Fabushi AI",
+            text: "全部 14 个核心引擎模块已就绪：IM 73项、ATProto 31项、OpenCode 36项、3D Worlds 14场景、零unsafe守卫通过。",
+            ts_label: "15:51",
+        },
+    ]
+    TuiState {
+        dialogs,
+        messages,
+        server_origin: fabushi_core.DEFAULT_SERVER_URL,
+    }
+}
+
+priv fn tab_title(tab: TuiTab, zh: bool) -> str {
+    match tab {
+        .Chats => if zh { "1 聊天" } else { "1 Chats" }
+        .AiWorkbench => if zh { "2 AI伙伴" } else { "2 AI Studio" }
+        .Tasks => if zh { "3 任务" } else { "3 Tasks" }
+        .WorldsAndApps => if zh { "4 发现" } else { "4 Explore" }
+        .BillingAndStatus => if zh { "5 设置" } else { "5 Status" }
+    }
+}
+
+pub fn update_tui(mut s: TuiState, msg: TuiMsg) -> tui.Action {
+    match msg {
+        .SelectTab(t) => {
+            s.active_tab = t
+            .Redraw
+        }
+        .SelectDialog(idx) => {
+            if idx < s.dialogs.len() {
+                s.selected_dialog_idx = idx
+            }
+            .Redraw
+        }
+        .ToggleSimplePro => {
+            s.ux_mode = match s.ux_mode {
+                .Simple => .Pro
+                .Pro => .Simple
+            }
+            s.status_banner = match s.ux_mode {
+                .Simple => if s.locale_zh { "已切换到简洁模式 (4 核心入口)" } else { "Switched to Simple Mode" }
+                .Pro => if s.locale_zh { "已切换到专业模式 (全量工作台)" } else { "Switched to Pro Mode" }
+            }
+            .Redraw
+        }
+        .ToggleLocale => {
+            s.locale_zh = !s.locale_zh
+            .Redraw
+        }
+        .ToggleTheme => {
+            s.dark_theme = !s.dark_theme
+            .Redraw
+        }
+        .SendQuickHello => {
+            let reply: str = if s.locale_zh { "你好，法布施！(终端快速发送)" } else { "Hello, Fabushi! (Quick Send)" }
+            s.messages.push(TuiChatMessage { sender: "You", text: reply, ts_label: "now" })
+            .Redraw
+        }
+        .CycleAgentMode => {
+            s.agent_mode = match s.agent_mode {
+                .Build => .Plan
+                .Plan => .Explore
+                .Explore => .Build
+            }
+            .Redraw
+        }
+        .NextPreset => {
+            let total: u64 = fabushi_harness.builtin_provider_presets().len()
+            if total > 0u64 {
+                s.preset_idx = (s.preset_idx + 1u64) % total
+            }
+            .Redraw
+        }
+        .Quit => .Quit
+    }
+}
+
+pub fn draw_tui(s: TuiState, mut v: tui.View<TuiMsg>) {
+    let mode_label: str = match s.ux_mode {
+        .Simple => if s.locale_zh { "简洁模式" } else { "Simple" }
+        .Pro => if s.locale_zh { "专业模式" } else { "Pro" }
+    }
+    v.col(tui.Box { padding: .all(1u8), gap: 1u8 }) { mut v =>
+        v.row(tui.Box { gap: 2u8 }) { mut v =>
+            v.text("${fabushi_core.BRAND_NAME} TUI ${fabushi_core.APP_VERSION}", .{ bold: true })
+            v.badge(mode_label, .{})
+            v.text(s.server_origin, .{ dim: true })
+        }
+        v.row(tui.Box { gap: 1u8 }) { mut v =>
+            v.button("tab_chats", tab_title(.Chats, s.locale_zh), .SelectTab(.Chats))
+            v.button("tab_ai", tab_title(.AiWorkbench, s.locale_zh), .SelectTab(.AiWorkbench))
+            if s.ux_mode is .Pro {
+                v.button("tab_tasks", tab_title(.Tasks, s.locale_zh), .SelectTab(.Tasks))
+            }
+            v.button("tab_explore", tab_title(.WorldsAndApps, s.locale_zh), .SelectTab(.WorldsAndApps))
+            v.button("tab_status", tab_title(.BillingAndStatus, s.locale_zh), .SelectTab(.BillingAndStatus))
+            v.button("btn_mode", if s.locale_zh { "[m]切换模式" } else { "[m]Mode" }, .ToggleSimplePro)
+        }
+        v.divider(.{})
+        match s.active_tab {
+            .Chats => {
+                v.text(if s.locale_zh { "会话列表" } else { "Dialogs" }, .{ bold: true })
+                for i in 0u64..s.dialogs.len() {
+                    let d: fabushi_opencode.IndexedDialog = s.dialogs[i].clone()
+                    let marker: str = if i == s.selected_dialog_idx { "> " } else { "  " }
+                    v.button("dlg_${i}", "${marker}${d.title} (${d.unread_count}) — ${d.preview}", .SelectDialog(i))
+                }
+                v.divider(.{})
+                v.text(if s.locale_zh { "消息流" } else { "Messages" }, .{ bold: true })
+                for m in s.messages {
+                    v.text("[${m.ts_label}] ${m.sender}: ${m.text}", .{})
+                }
+                v.button("btn_send", if s.locale_zh { "快捷发送问候" } else { "Quick Send Hello" }, .SendQuickHello)
+            }
+            .AiWorkbench => {
+                let presets: Vec<fabushi_harness.ProviderPreset> = fabushi_harness.builtin_provider_presets()
+                let preset_name: str = if s.preset_idx < presets.len() {
+                    presets[s.preset_idx].display_name.clone()
+                } else {
+                    "Fabushi Cloud"
+                }
+                let mode_str: str = match s.agent_mode {
+                    .Build => "Build"
+                    .Plan => "Plan"
+                    .Explore => "Explore"
+                }
+                v.text(if s.locale_zh { "AI 智能体工作台 (51 家模型预设)" } else { "AI Agent Workbench (51 Providers)" }, .{ bold: true })
+                v.text("Agent Mode: ${mode_str} | Active Provider (${s.preset_idx + 1u64}/${presets.len()}): ${preset_name}", .{})
+                v.row(tui.Box { gap: 1u8 }) { mut v =>
+                    v.button("btn_agent_mode", if s.locale_zh { "切换 Build/Plan/Explore" } else { "Cycle Mode" }, .CycleAgentMode)
+                    v.button("btn_next_preset", if s.locale_zh { "下一个模型厂商" } else { "Next Provider" }, .NextPreset)
+                }
+            }
+            .Tasks => {
+                v.text(if s.locale_zh { "零Token 14步工作流 & 主动管家" } else { "Zero-Token Workflows & Proactive Butler" }, .{ bold: true })
+                v.text("• Horvitz EU + GUM 4-way gate: ACTIVE", .{})
+                v.text("• Living Moments 24h coalescing: READY", .{})
+                v.text("• CUA 3.0 Freefall 12-lang Stop Guard: ARMED", .{})
+            }
+            .WorldsAndApps => {
+                let worlds: Vec<fabushi_fworld.FWorldCatalogEntry> = fabushi_fworld.builtin_world_catalog()
+                let sutras: Vec<fabushi_harness.DharmaSutraSpec> = fabushi_harness.flagship_dharma_sutras()
+                v.text(if s.locale_zh { "3D 世界 (.fworld v2) & 全球法布施 MiniApp" } else { "3D Worlds & Global Dharma MiniApp" }, .{ bold: true })
+                v.text("Flagship 3D Worlds loaded: ${worlds.len()} | Global Dharma Sutras: ${sutras.len()}", .{})
+                for i in 0u64..4u64 {
+                    if i < worlds.len() {
+                        v.text("  • ${worlds[i].title} (${worlds[i].slug}) — ${worlds[i].world_tris} tris", .{})
+                    }
+                }
+            }
+            .BillingAndStatus => {
+                let plans: Vec<fabushi_subscription.PlanSpec> = fabushi_subscription.catalog_plans()
+                let plan_name: str = if plans.len() > 2u64 { plans[2u64].display_name.clone() } else { "Fabushi Go Plus" }
+                v.text(if s.locale_zh { "订阅配额 & 系统状态" } else { "Subscription & System Status" }, .{ bold: true })
+                v.text("Plan: ${plan_name} | Tiers: ${plans.len()} | Windows: 5h / weekly / monthly", .{})
+                v.progress(.{ permille: 250u16 })
+                v.row(tui.Box { gap: 1u8 }) { mut v =>
+                    v.button("btn_locale", if s.locale_zh { "[l] 切换 English" } else { "[l] Switch 中文" }, .ToggleLocale)
+                    v.button("btn_theme", if s.dark_theme { "[t] Light Theme" } else { "[t] Dark Theme" }, .ToggleTheme)
+                }
+            }
+        }
+        if s.status_banner.len > 0u64 {
+            v.text(s.status_banner, .{ dim: true })
+        }
+        v.text(if s.locale_zh { "快捷键: 1-5 切换面板 | m 简洁/专业 | l 中/英 | q 退出" } else { "Keys: 1-5 tabs | m Simple/Pro | l zh/en | q quit" }, .{ dim: true })
+    }
+}
+
+pub fn handle_tui_key(mut s: TuiState, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('q', 0u8), ev) { return .Quit }
+    if tui.matches_chord(tui.chord('1', 0u8), ev) { return update_tui(mut s, .SelectTab(.Chats)) }
+    if tui.matches_chord(tui.chord('2', 0u8), ev) { return update_tui(mut s, .SelectTab(.AiWorkbench)) }
+    if tui.matches_chord(tui.chord('3', 0u8), ev) { return update_tui(mut s, .SelectTab(.Tasks)) }
+    if tui.matches_chord(tui.chord('4', 0u8), ev) { return update_tui(mut s, .SelectTab(.WorldsAndApps)) }
+    if tui.matches_chord(tui.chord('5', 0u8), ev) { return update_tui(mut s, .SelectTab(.BillingAndStatus)) }
+    if tui.matches_chord(tui.chord('m', 0u8), ev) { return update_tui(mut s, .ToggleSimplePro) }
+    if tui.matches_chord(tui.chord('l', 0u8), ev) { return update_tui(mut s, .ToggleLocale) }
+    if tui.matches_chord(tui.chord('t', 0u8), ev) { return update_tui(mut s, .ToggleTheme) }
+    .None
+}

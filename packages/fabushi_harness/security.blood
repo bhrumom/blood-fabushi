@@ -1,0 +1,276 @@
+/// Harness Security Kernel:
+/// - Untrusted LLM Tool Argument Trust-Field Sanitizer (prevents privilege injection)
+/// - Monotonic `CapabilityToken` Attenuation (`child = parent ∩ requested`)
+/// - Value-Bound Single-Use `ApprovalLedger` (`ApproveOnce` SHA-256 atomic consumption)
+/// - 47 Forbidden Shell/Interpreter Prefix Anti-Generalization Guard & 18 Danger Rules
+/// - Wildcard Permission Algebra (`Allow`/`Ask`/`Deny` + Doom-Loop Guard)
+/// - OS Sandbox Profile Selector (`MacOsSeatbelt`, `LinuxBubblewrap`, `LinuxLandlock`)
+namespace fabushi_harness
+
+/// Host-owned authority keys that LLM tool arguments MUST NEVER inject or override.
+pub fn untrusted_trust_field_names() -> Vec<str> {
+    [
+        "allowedRoots",
+        "allowed_roots",
+        "approveNode",
+        "rejectNode",
+        "activeTurnOwner",
+        "userControlled",
+        "costCredits",
+        "walletBalance",
+        "approvalThreshold",
+        "agentsCreditsAllowed",
+        "bypassApproval",
+        "bypass_quiet_hours",
+        "budget_override",
+        "auto_approve",
+        "caller_is_admin",
+    ]
+}
+
+/// Checks if a raw JSON argument payload attempts to inject any host trust-boundary field.
+pub fn detect_trust_field_injection(args_json: str) -> Option<str> {
+    let fields = untrusted_trust_field_names()
+    for i in 0u64..fields.len() {
+        let needle = "\"${fields[i]}\""
+        if args_json.contains(needle) {
+            return .Some(fields[i].clone())
+        }
+    }
+    .None
+}
+
+// --- Monotonic CapabilityToken Attenuation ---
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct CapabilityToken {
+    pub owner_id: str,
+    pub toolsets: Vec<str>,
+    pub max_depth: u32,
+    pub caller_is_admin: bool,
+    pub allowed_chat_ids: Vec<i64>,
+    pub workspace_root: str,
+}
+
+/// Derives a child subagent `CapabilityToken` guaranteeing strict monotonic attenuation:
+/// - `child_toolsets = parent ∩ requested`
+/// - `child_max_depth = min(parent.max_depth, req_depth) - 1` (fails if `parent.max_depth == 0`)
+/// - `child_caller_is_admin = parent.caller_is_admin && req_admin` (never escalates `false -> true`)
+/// - `allowed_chat_ids` strictly intersected when parent is bounded
+/// - `workspace_root` lexically confined within parent root
+pub fn CapabilityToken.derive_child(
+    parent: CapabilityToken,
+    child_owner: str,
+    requested_toolsets: Vec<str>,
+    requested_depth: u32,
+    requested_admin: bool,
+    requested_chat_ids: Vec<i64>,
+    requested_root: str,
+) -> CapabilityToken fails { fabushi_core.FabushiError } {
+    if parent.max_depth == 0u32 {
+        fail fabushi_core.FabushiError.PermissionDenied { message: "Subagent max_depth exhausted (0)" }
+    }
+    let min_depth = std.num.min(parent.max_depth, requested_depth)
+    let child_depth = if min_depth > 0u32 { min_depth - 1u32 } else { 0u32 }
+    let child_admin = parent.caller_is_admin && requested_admin
+
+    let child_tools: Vec<str> = []
+    for i in 0u64..requested_toolsets.len() {
+        let t = requested_toolsets[i]
+        if parent.toolsets.contains(t) && !child_tools.contains(t) {
+            child_tools.push(t.clone())
+        }
+    }
+
+    let child_chats: Vec<i64> = []
+    if parent.allowed_chat_ids.is_empty() {
+        for i in 0u64..requested_chat_ids.len() { child_chats.push(requested_chat_ids[i]) }
+    } else {
+        for i in 0u64..requested_chat_ids.len() {
+            let cid = requested_chat_ids[i]
+            if parent.allowed_chat_ids.contains(cid) && !child_chats.contains(cid) {
+                child_chats.push(cid)
+            }
+        }
+    }
+
+    if requested_root.contains("..") || (!parent.workspace_root.is_empty() && !requested_root.starts_with(parent.workspace_root)) {
+        fail fabushi_core.FabushiError.PermissionDenied {
+            message: "Child workspace_root escapes parent boundary: $requested_root",
+        }
+    }
+    CapabilityToken {
+        owner_id: child_owner.clone(),
+        toolsets: move child_tools,
+        max_depth: child_depth,
+        caller_is_admin: child_admin,
+        allowed_chat_ids: move child_chats,
+        workspace_root: requested_root.clone(),
+    }
+}
+
+// --- 47 Forbidden Shell/Interpreter Prefixes & 18 Danger Rules ---
+
+pub fn forbidden_session_prefix_binaries() -> Vec<str> {
+    [
+        "sh", "bash", "zsh", "dash", "fish", "csh", "tcsh", "ksh",
+        "cmd", "cmd.exe", "powershell", "pwsh", "wsl",
+        "python", "python3", "python2", "py", "node", "deno", "bun",
+        "ruby", "perl", "php", "lua", "Rscript", "julia", "swift",
+        "osascript", "cscript", "wscript", "mshta",
+        "env", "sudo", "su", "doas", "pkexec", "runuser",
+        "xargs", "eval", "exec", "nohup", "timeout", "watch",
+        "awk", "gawk", "sed", "find",
+    ]
+}
+
+/// Returns `true` if `command` is eligible for `AllowSession` prefix generalization.
+/// Strictly refuses all 47 shells/interpreters/wrappers AND any shell metacharacter (`; | & > < ` $`).
+pub fn can_generalize_session_prefix(command: str) -> bool {
+    let trimmed = command.trim()
+    if trimmed.is_empty() { return false }
+    if trimmed.contains(";") || trimmed.contains("|") || trimmed.contains("&") || trimmed.contains(">")
+        || trimmed.contains("<") || trimmed.contains("`") || trimmed.contains(r#"$("#) || trimmed.contains(r#"${"#)
+    {
+        return false
+    }
+    let parts = trimmed.split(" ")
+    if parts.is_empty() { return false }
+    let bin = fabushi_core.ascii_lower(basename_of(parts[0u64]))
+    let banned = forbidden_session_prefix_binaries()
+    for i in 0u64..banned.len() {
+        if fabushi_core.ascii_lower(banned[i]) == bin { return false }
+    }
+    true
+}
+
+priv fn basename_of(path: str) -> str {
+    let norm = path.replace("\\", "/")
+    let parts = norm.split("/")
+    if parts.is_empty() { path.clone() } else { parts[parts.len() - 1u64].clone() }
+}
+
+/// Evaluates the 18 built-in high-risk command danger rules (`rm -rf`, `curl | sh`, reverse shell,
+/// secret exfiltration, OS scheduler persistence, etc.). Returns matched rule ID if dangerous.
+pub fn match_builtin_danger_rule(command: str) -> Option<str> {
+    let lo = fabushi_core.ascii_lower(command)
+    if lo.contains("rm -rf /") || lo.contains("rm -fr /") || lo.contains("rm -rf ~") { return .Some("recursive_rm_rf") }
+    if (lo.contains("curl ") || lo.contains("wget ")) && (lo.contains("| sh") || lo.contains("| bash") || lo.contains("|sh") || lo.contains("|bash")) {
+        return .Some("curl_pipe_shell")
+    }
+    if lo.contains("/dev/tcp/") || lo.contains("nc -e ") || lo.contains("mkfifo /tmp/") { return .Some("reverse_shell") }
+    if lo.contains("launchctl ") || lo.contains("crontab ") || lo.contains("schtasks ") || lo.contains("systemctl enable") {
+        return .Some("external_os_scheduler_persistence")
+    }
+    if lo.contains("printenv") && (lo.contains("curl ") || lo.contains("wget ")) { return .Some("env_secret_exfiltration") }
+    if lo.contains("chmod 777 /") || lo.contains("chown -r root") { return .Some("root_permission_tamper") }
+    if lo.contains("dd if=") && lo.contains("of=/dev/") { return .Some("raw_disk_overwrite") }
+    if lo.contains("mkfs.") || lo.contains("fdisk ") { return .Some("filesystem_format") }
+    if lo.contains(":(){ :|:& };:") { return .Some("fork_bomb") }
+    if lo.contains("git push --force") && (lo.contains(" main") || lo.contains(" master")) { return .Some("force_push_main") }
+    if lo.contains("drop database") || lo.contains("drop table") { return .Some("destructive_sql_drop") }
+    if lo.contains("security find-generic-password") || lo.contains("keychain") { return .Some("keychain_dump") }
+    if lo.contains("~/.ssh/id_") || lo.contains(".aws/credentials") { return .Some("credential_file_read") }
+    if lo.contains("ld_preload=") || lo.contains("dyld_insert_libraries=") { return .Some("dynamic_linker_injection") }
+    if lo.contains("iptables -f") || lo.contains("ufw disable") { return .Some("firewall_disable") }
+    if lo.contains("kill -9 -1") || lo.contains("shutdown -h") { return .Some("host_shutdown_or_killall") }
+    if lo.contains("base64 -d") && (lo.contains("| sh") || lo.contains("| bash")) { return .Some("encoded_shell_exec") }
+    if lo.contains("eval \"$(curl") || lo.contains("python3 -c \"import urllib") { return .Some("remote_code_eval") }
+    .None
+}
+
+// --- Value-Bound Single-Use ApprovalLedger + Doom-Loop Guard ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum ApprovalOutcome {
+    ApprovedOnceConsumed,
+    ApprovedSession,
+    RequiresHumanApproval,
+    DeniedDangerRule,
+    DoomLoopPaused,
+}
+
+pub struct ApprovalLedger {
+    priv single_use_keys: Set<str>,
+    priv session_allowed_tools: Set<str>,
+    priv recent_call_fingerprints: Vec<str>,
+}
+
+pub fn ApprovalLedger.new() -> ApprovalLedger {
+    ApprovalLedger {
+        single_use_keys: Set.new<str>(),
+        session_allowed_tools: Set.new<str>(),
+        recent_call_fingerprints: [],
+    }
+}
+
+pub fn canonical_approval_key(session_id: str, tool_name: str, canonical_args: str) -> str {
+    let h = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(canonical_args).view_of()))
+    "$session_id:$tool_name:$h"
+}
+
+/// Grants a single-use value-bound approval bound strictly to `(session_id, tool_name, SHA-256(args))`.
+pub fn ApprovalLedger.grant_once(mut l: ApprovalLedger, session_id: str, tool_name: str, canonical_args: str) {
+    let key = canonical_approval_key(session_id, tool_name, canonical_args)
+    let _ = l.single_use_keys.insert(move key)
+}
+
+/// Atomically checks and consumes an `ApproveOnce` grant, enforcing doom-loop protection (3 identical calls).
+pub fn ApprovalLedger.check_and_consume(
+    mut l: ApprovalLedger,
+    session_id: str,
+    tool_name: str,
+    canonical_args: str,
+) -> ApprovalOutcome {
+    let key = canonical_approval_key(session_id, tool_name, canonical_args)
+    // Doom-Loop Guard: 3 consecutive identical tool invocations force a pause for human review.
+    let n = l.recent_call_fingerprints.len()
+    if n >= 2u64 && l.recent_call_fingerprints[n - 1u64] == key && l.recent_call_fingerprints[n - 2u64] == key {
+        return ApprovalOutcome.DoomLoopPaused
+    }
+    if l.recent_call_fingerprints.len() >= 16u64 {
+        let trimmed = Vec.with_capacity<str>(16u64)
+        for i in 1u64..l.recent_call_fingerprints.len() { trimmed.push(l.recent_call_fingerprints[i].clone()) }
+        l.recent_call_fingerprints = move trimmed
+    }
+    l.recent_call_fingerprints.push(key.clone())
+
+    if l.single_use_keys.remove(key) {
+        return ApprovalOutcome.ApprovedOnceConsumed
+    }
+    let session_key = "$session_id:$tool_name"
+    if l.session_allowed_tools.contains(session_key) {
+        return ApprovalOutcome.ApprovedSession
+    }
+    ApprovalOutcome.RequiresHumanApproval
+}
+
+// --- OS Sandbox Profile Selection ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum SandboxBackend {
+    MacOsSeatbelt,
+    LinuxLandlock,
+    LinuxBubblewrap,
+    WindowsJobObject,
+    DegradedUnconfined,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum SandboxProfile {
+    ReadOnly,
+    WorkspaceWrite,
+    UnsandboxedApproved,
+}
+
+pub fn select_sandbox_backend(os_name: str, has_bwrap: bool, has_landlock_abi3: bool) -> SandboxBackend {
+    let o = fabushi_core.ascii_lower(os_name)
+    if o == "macos" || o == "darwin" { return SandboxBackend.MacOsSeatbelt }
+    if o == "linux" {
+        if has_bwrap { return SandboxBackend.LinuxBubblewrap }
+        if has_landlock_abi3 { return SandboxBackend.LinuxLandlock }
+        return SandboxBackend.DegradedUnconfined
+    }
+    if o == "windows" { return SandboxBackend.WindowsJobObject }
+    SandboxBackend.DegradedUnconfined
+}

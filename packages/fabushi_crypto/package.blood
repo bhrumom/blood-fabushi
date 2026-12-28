@@ -1,0 +1,14 @@
+/// Production-structured Blood cryptography package:
+/// Argon2id password hashing, Split-Key V2, X25519 X3DH + Double Ratchet + Sender Keys,
+/// 333-emoji safety numbers, ChaCha20-Poly1305 User Vault & Device Trust Ring,
+/// RFC 5389 HMAC-SHA1 TURN tokens, and Ed25519 signing/verification.
+/// Note: Blood 0.0.25 std.crypto primitives are pre-alpha and unaudited.
+Package {
+    name: "fabushi_crypto"
+    version: "4.0.0-beta.1"
+    src: "."
+    caps: [.Random]
+    deps: [
+        Dep { name: "fabushi_core", source: .Path { path: "../fabushi_core" } }
+    ]
+}

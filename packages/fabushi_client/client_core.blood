@@ -1,0 +1,294 @@
+/// Client configuration, AccountScopeKey multi-account isolation, PTS Sync Coordinator
+/// with out-of-order gap buffering, Durable Optimistic Outbox, LocalStore, and WS Reconnect FSM.
+namespace fabushi_client
+
+pub const WS_HEARTBEAT_PING_INTERVAL_MS: i64 = 45_000i64
+pub const WS_PONG_LIVENESS_TIMEOUT_MS: i64 = 20_000i64
+pub const DEFAULT_OUTBOX_MAX_RETRIES: u32 = 10u32
+pub const OUTBOX_BASE_BACKOFF_MS: i64 = 500i64
+pub const OUTBOX_MAX_BACKOFF_MS: i64 = 30_000i64
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ClientConfig {
+    pub server_url: str = fabushi_core.DEFAULT_SERVER_URL,
+    pub device_name: str = "Fabushi Blood Desktop",
+    pub allow_private_ips: bool = false,
+    pub allow_insecure_http: bool = false,
+}
+
+/// Computes isolated per-`(server_url, user_id)` directory scope key (`<12-hex>_u<uid>`)
+/// so up to 6 concurrent accounts never collide in local storage or E2EE caches.
+pub fn account_scope_key(server_url: str, user_id: u64) -> str {
+    let norm = fabushi_core.ascii_lower(server_url.trim())
+    let h = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(norm).view_of()))
+    let prefix = h[0u64..12u64].clone()
+    "${prefix}_u$user_id"
+}
+
+// --- WebSocket Connection & Jittered Backoff Reconnect State Machine ---
+
+@derive(std.Eq, std.Show, std.Json)
+pub enum ConnectionStatus {
+    Connecting,
+    Connected { since_ms: i64 },
+    Reconnecting { attempt: u32, next_retry_ms: i64 },
+    Offline { reason: str },
+}
+
+pub struct WsReconnectState {
+    pub status: ConnectionStatus = .Offline { reason: "not_started" },
+    pub generation: u64 = 1u64,
+    pub last_ping_sent_ms: i64 = 0i64,
+    pub last_pong_recv_ms: i64 = 0i64,
+}
+
+pub fn WsReconnectState.new() -> WsReconnectState { WsReconnectState {} }
+
+/// Computes deterministic bounded exponential backoff (`1s * 2^min(attempt, 5)`, capped at 30s)
+/// with `±25%` jitter derived from `jitter_byte`.
+pub fn compute_reconnect_delay_ms(attempt: u32, jitter_byte: u8) -> i64 {
+    let shift = std.num.min(attempt, 5u32)
+    let base = std.num.min(1_000i64 << shift.to_i64(), 30_000i64)
+    let delta_pct = (jitter_byte.to_i64() % 51i64) - 25i64
+    let jittered = base + (base * delta_pct) / 100i64
+    std.num.clamp(jittered, 500i64, 30_000i64)
+}
+
+pub fn WsReconnectState.is_pong_overdue(s: WsReconnectState, now_ms: i64) -> bool {
+    s.last_ping_sent_ms > s.last_pong_recv_ms && (now_ms - s.last_ping_sent_ms) >= WS_PONG_LIVENESS_TIMEOUT_MS
+}
+
+// --- PTS Sequence Sync Coordinator with Out-of-Order Gap Buffering ---
+
+@derive(std.Eq, std.Show)
+pub enum SyncOutcome {
+    Contiguous { applied: Vec<fabushi_proto.PtsUpdate> },
+    Duplicate,
+    GapDetected { chat_id: i64, expected_from_pts: u64, received_pts: u64 },
+}
+
+pub struct ClientSyncCoordinator {
+    pub last_seen_pts: Map<i64, u64>,
+    priv gap_buffers: Map<i64, Vec<fabushi_proto.PtsUpdate>>,
+}
+
+pub fn ClientSyncCoordinator.new() -> ClientSyncCoordinator {
+    ClientSyncCoordinator {
+        last_seen_pts: Map.new<i64, u64>(),
+        gap_buffers: Map.new<i64, Vec<fabushi_proto.PtsUpdate>>(),
+    }
+}
+
+pub fn ClientSyncCoordinator.pts_of(c: ClientSyncCoordinator, chat_id: i64) -> u64 {
+    c.last_seen_pts.lookup(chat_id) ?? 0u64
+}
+
+/// Evaluates an incoming `PtsUpdate`: applies contiguous updates immediately (draining any
+/// newly contiguous buffered updates), drops duplicates, or buffers out-of-order gaps.
+pub fn ClientSyncCoordinator.ingest(mut c: ClientSyncCoordinator, move upd: fabushi_proto.PtsUpdate) -> SyncOutcome {
+    let cid = upd.chat_id
+    let cur = c.pts_of(cid)
+    if upd.is_stale_or_duplicate(cur) {
+        return SyncOutcome.Duplicate
+    }
+    if upd.is_continuous(cur) {
+        c.last_seen_pts.insert(cid, upd.pts)
+        let applied: Vec<fabushi_proto.PtsUpdate> = [move upd]
+        drain_contiguous_into(mut c, cid, mut applied)
+        return SyncOutcome.Contiguous { applied }
+    }
+    let received = upd.pts
+    let buf = match c.gap_buffers.remove(cid) {
+        .Some(v) => v,
+        .None => [],
+    }
+    buf.push(move upd)
+    c.gap_buffers.insert(cid, move buf)
+    SyncOutcome.GapDetected {
+        chat_id: cid,
+        expected_from_pts: cur + 1u64,
+        received_pts: received,
+    }
+}
+
+/// Applies difference updates fetched via `/api/v1/sync/get_difference` and drains buffered updates.
+pub fn ClientSyncCoordinator.apply_difference(
+    mut c: ClientSyncCoordinator,
+    chat_id: i64,
+    move diff_updates: Vec<fabushi_proto.PtsUpdate>,
+) -> Vec<fabushi_proto.PtsUpdate> {
+    let applied: Vec<fabushi_proto.PtsUpdate> = []
+    for u in move diff_updates {
+        let cur = c.pts_of(chat_id)
+        if !u.is_stale_or_duplicate(cur) {
+            c.last_seen_pts.insert(chat_id, u.pts)
+            applied.push(move u)
+        }
+    }
+    drain_contiguous_into(mut c, chat_id, mut applied)
+    applied
+}
+
+priv fn drain_contiguous_into(
+    mut c: ClientSyncCoordinator,
+    chat_id: i64,
+    mut applied: Vec<fabushi_proto.PtsUpdate>,
+) {
+    let progress = true
+    while progress {
+        progress = false
+        let buf = match c.gap_buffers.remove(chat_id) {
+            .Some(v) => v,
+            .None => return,
+        }
+        let remaining: Vec<fabushi_proto.PtsUpdate> = []
+        for u in move buf {
+            let cur = c.pts_of(chat_id)
+            if u.is_stale_or_duplicate(cur) {
+                continue
+            } else if u.is_continuous(cur) {
+                c.last_seen_pts.insert(chat_id, u.pts)
+                applied.push(move u)
+                progress = true
+            } else {
+                remaining.push(move u)
+            }
+        }
+        if !remaining.is_empty() {
+            c.gap_buffers.insert(chat_id, move remaining)
+        }
+    }
+}
+
+// --- Durable Optimistic Outbox + LocalStore ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum OutboxStatus {
+    Pending,
+    InFlight,
+    Delivered,
+    FailedPermanent,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct OutboxEntry {
+    pub provisional_msg_id: i64,
+    pub chat_id: i64,
+    pub client_nonce: str,
+    pub text: str,
+    pub retry_count: u32 = 0u32,
+    pub next_retry_ms: i64 = 0i64,
+    pub status: OutboxStatus = .Pending,
+    pub last_error: Option<str> = .None,
+}
+
+pub struct LocalStore {
+    pub dialogs: fabushi_opencode.FastDialogIndex,
+    pub messages_by_chat: Map<i64, Vec<fabushi_proto.MessageItem>>,
+    pub outbox: Vec<OutboxEntry>,
+    priv next_provisional_offset: u64 = 1u64,
+}
+
+pub fn LocalStore.new() -> LocalStore {
+    LocalStore {
+        dialogs: fabushi_opencode.FastDialogIndex.new(),
+        messages_by_chat: Map.new<i64, Vec<fabushi_proto.MessageItem>>(),
+        outbox: [],
+    }
+}
+
+/// Stages an optimistic provisional message locally and enqueues it in the durable outbox.
+pub fn LocalStore.stage_optimistic_text(
+    mut store: LocalStore,
+    chat_id: i64,
+    sender_id: u64,
+    client_nonce: str,
+    text: str,
+    now_ms: i64,
+) -> i64 {
+    let prov = fabushi_core.MsgId.provisional(store.next_provisional_offset)
+    store.next_provisional_offset += 1u64
+    let item = fabushi_proto.MessageItem {
+        id: prov.raw,
+        chat_id,
+        sender_id,
+        date_ms: now_ms,
+        flags: fabushi_core.MessageFlags.empty().with(fabushi_core.MSG_FLAG_OUT),
+        content: fabushi_proto.MessageContent.Text { text: text.clone(), entities: [] },
+        client_nonce: .Some(client_nonce.clone()),
+    }
+    store.upsert_message(move item)
+    store.outbox.push(OutboxEntry {
+        provisional_msg_id: prov.raw,
+        chat_id,
+        client_nonce: client_nonce.clone(),
+        text: text.clone(),
+    })
+    prov.raw
+}
+
+pub fn LocalStore.upsert_message(mut store: LocalStore, move msg: fabushi_proto.MessageItem) {
+    let cid = msg.chat_id
+    let list = match store.messages_by_chat.remove(cid) {
+        .Some(v) => v,
+        .None => [],
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0u64..list.len() {
+        let same_id = list[i].id == msg.id
+        let same_nonce = match (msg.client_nonce, list[i].client_nonce) {
+            (.Some(a), .Some(b)) => a == b,
+            _ => false,
+        }
+        if same_id || same_nonce {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    match found_idx {
+        .Some(idx) => { let _ = try Vec.replace(mut list, idx, move msg) },
+        .None => list.push(move msg),
+    }
+    store.messages_by_chat.insert(cid, move list)
+}
+
+/// Resets crashed `InFlight` outbox entries back to `Pending` on client startup.
+pub fn LocalStore.recover_in_flight_outbox(mut store: LocalStore) -> u64 {
+    let recovered: u64 = 0u64
+    for i in 0u64..store.outbox.len() {
+        if store.outbox[i].status == .InFlight {
+            store.outbox[i].status = .Pending
+            recovered += 1u64
+        }
+    }
+    recovered
+}
+
+/// Records an HTTP send failure: permanent (`400/403/404/409/422`) fails immediately;
+/// transient (`401/429/5xx`) schedules exponential backoff up to `DEFAULT_OUTBOX_MAX_RETRIES`.
+pub fn LocalStore.record_outbox_http_failure(
+    mut store: LocalStore,
+    client_nonce: str,
+    status_code: u16,
+    err_msg: str,
+    now_ms: i64,
+) -> OutboxStatus {
+    let is_perm = status_code == 400u16 || status_code == 403u16 || status_code == 404u16 || status_code == 409u16 || status_code == 422u16
+    for i in 0u64..store.outbox.len() {
+        if store.outbox[i].client_nonce == client_nonce {
+            store.outbox[i].last_error = .Some(err_msg.clone())
+            if is_perm || store.outbox[i].retry_count >= DEFAULT_OUTBOX_MAX_RETRIES {
+                store.outbox[i].status = .FailedPermanent
+                return .FailedPermanent
+            }
+            let r = store.outbox[i].retry_count
+            store.outbox[i].retry_count = r + 1u32
+            let shift = std.num.min(r, 6u32)
+            let backoff = std.num.min(OUTBOX_BASE_BACKOFF_MS << shift.to_i64(), OUTBOX_MAX_BACKOFF_MS)
+            store.outbox[i].next_retry_ms = now_ms + backoff
+            store.outbox[i].status = .Pending
+            return .Pending
+        }
+    }
+    .FailedPermanent
+}

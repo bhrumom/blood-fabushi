@@ -1,0 +1,437 @@
+/// Rich message models: all 24 entity types with UTF-16 boundary validation,
+/// all 24 message content variants, reply markups, headers, reactions, tombstones, and MessageItem.
+namespace fabushi_proto
+
+/// Standard round video note diameter in pixels.
+pub const VIDEO_NOTE_DIAMETER_PX: u32 = 240u32
+
+/// All 24 rich-text message entity kinds aligned with Fabushi wire protocol.
+@derive(std.Eq, std.Show, std.Json)
+pub enum MessageEntityType {
+    Bold,
+    Italic,
+    Underline,
+    Strikethrough,
+    Spoiler,
+    Code,
+    Pre { language: Option<str> },
+    Url,
+    TextUrl { url: str },
+    Mention,
+    Hashtag,
+    BotCommand,
+    CustomEmoji { document_id: u64 },
+    Blockquote { collapsed: bool },
+    MentionName { user_id: u64 },
+    Email,
+    Phone,
+    Cashtag,
+    BankCard,
+    FormattedDate { timestamp: i64, format: str },
+    DiffInsert,
+    DiffDelete,
+    DiffReplace,
+    Unknown,
+}
+
+/// UTF-16 code-unit span tagging a slice of message or caption text.
+@derive(std.Eq, std.Show, std.Json)
+pub struct MessageEntity {
+    pub offset: u32,
+    pub length: u32,
+    pub entity_type: MessageEntityType,
+}
+
+/// Computes the exact UTF-16 code-unit length of a UTF-8 string.
+pub fn utf16_len(text: str) -> u64 {
+    let units: u64 = 0u64
+    for ch in text.chars() {
+        units += if ch > 0xFFFFu32 { 2u64 } else { 1u64 }
+    }
+    units
+}
+
+/// Validates that every `MessageEntity` has positive length, lies within `text`'s UTF-16 length
+/// without integer overflow, and starts/ends strictly on UTF-16 scalar boundaries (never splitting
+/// a surrogate pair).
+pub fn validate_message_entities(text: str, entities: Vec<MessageEntity>) -> bool {
+    if entities.is_empty() { return true }
+    let boundaries: Vec<bool> = []
+    for ch in text.chars() {
+        boundaries.push(true)
+        if ch > 0xFFFFu32 {
+            boundaries.push(false)
+        }
+    }
+    boundaries.push(true)
+    let total_units = boundaries.len() - 1u64
+    let n = entities.len()
+    for i in 0u64..n {
+        let .Some(ent) = entities.get_view(i) else { return false }
+        if ent.length == 0u32 { return false }
+        let start = ent.offset.to_u64()
+        let span = ent.length.to_u64()
+        let end = match (try std.u64.checked_add(start, span)) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        if end > total_units { return false }
+        let start_ok = boundaries.get_cloned(start) ?? false
+        let end_ok = boundaries.get_cloned(end) ?? false
+        if !start_ok || !end_ok { return false }
+    }
+    true
+}
+
+/// All 24 message content variants covering text, rich media, voice, 240px video notes,
+/// interactive cards, HTML widgets, E2EE payloads, and generic media envelopes.
+@derive(std.Eq, std.Show, std.Json)
+pub enum MessageContent {
+    Text {
+        text: str,
+        entities: Vec<MessageEntity>,
+    },
+    Photo {
+        file_id: str,
+        width: u32,
+        height: u32,
+        size_bytes: u64,
+        thumb_file_id: Option<str>,
+        caption: str,
+        entities: Vec<MessageEntity>,
+    },
+    Video {
+        file_id: str,
+        width: u32,
+        height: u32,
+        duration_seconds: u32,
+        size_bytes: u64,
+        mime_type: str,
+        thumb_file_id: Option<str>,
+        supports_streaming: bool,
+        caption: str,
+        entities: Vec<MessageEntity>,
+    },
+    Audio {
+        file_id: str,
+        duration_seconds: u32,
+        title: Option<str>,
+        performer: Option<str>,
+        mime_type: str,
+        size_bytes: u64,
+        thumb_file_id: Option<str>,
+        caption: str,
+        entities: Vec<MessageEntity>,
+    },
+    Document {
+        file_id: str,
+        file_name: str,
+        mime_type: str,
+        size_bytes: u64,
+        thumb_file_id: Option<str>,
+        caption: str,
+        entities: Vec<MessageEntity>,
+    },
+    Voice {
+        file_id: str,
+        duration_seconds: u32,
+        waveform: Vec<u8>,
+        mime_type: str,
+        transcript: Option<str>,
+    },
+    VideoNote {
+        file_id: str,
+        duration_seconds: u32,
+        length_px: u32,
+        size_bytes: u64,
+        thumb_file_id: Option<str>,
+    },
+    Sticker {
+        file_id: str,
+        set_name: Option<str>,
+        emoji: Option<str>,
+        width: u32,
+        height: u32,
+        is_animated: bool,
+        is_video: bool,
+    },
+    Animation {
+        file_id: str,
+        width: u32,
+        height: u32,
+        duration_seconds: u32,
+        mime_type: str,
+        size_bytes: u64,
+        thumb_file_id: Option<str>,
+        caption: str,
+        entities: Vec<MessageEntity>,
+    },
+    Contact {
+        phone_number: str,
+        first_name: str,
+        last_name: Option<str>,
+        user_id: Option<u64>,
+        vcard: Option<str>,
+    },
+    Location {
+        latitude: f64,
+        longitude: f64,
+        horizontal_accuracy: Option<f64>,
+    },
+    LiveLocation {
+        latitude: f64,
+        longitude: f64,
+        heading: Option<u16>,
+        live_period_seconds: u32,
+        proximity_alert_radius: Option<u32>,
+        expires_at_ms: i64,
+    },
+    Venue {
+        latitude: f64,
+        longitude: f64,
+        title: str,
+        address: str,
+        provider: Option<str>,
+        provider_id: Option<str>,
+    },
+    WebPage {
+        url: str,
+        display_url: str,
+        site_name: Option<str>,
+        title: Option<str>,
+        description: Option<str>,
+        photo_file_id: Option<str>,
+        caption: str,
+        entities: Vec<MessageEntity>,
+    },
+    Dice {
+        emoji: str,
+        value: u8,
+    },
+    Call {
+        call_id: str,
+        is_video: bool,
+        duration_seconds: u32,
+        reason: str,
+    },
+    ServiceAction {
+        action: str,
+        actor_id: Option<u64>,
+        target_user_ids: Vec<u64>,
+        title: Option<str>,
+        detail: Option<str>,
+    },
+    HtmlWidget {
+        title: str,
+        html: str,
+        height_px: u32,
+        sandbox_id: Option<str>,
+        interactive: bool,
+    },
+    Poll {
+        poll: PollCard,
+    },
+    Todo {
+        todo: TodoCard,
+    },
+    Invoice {
+        invoice: InvoiceCard,
+    },
+    GenerativeCard {
+        card: GenerativeCard,
+    },
+    Encrypted {
+        ciphertext_b64: str,
+        nonce_b64: str,
+        sender_device_id: str,
+        algorithm: str,
+        key_epoch: u32,
+    },
+    Media {
+        file_id: str,
+        media_kind: str,
+        mime_type: str,
+        size_bytes: u64,
+        width: Option<u32>,
+        height: Option<u32>,
+        duration_seconds: Option<u32>,
+        caption: str,
+        entities: Vec<MessageEntity>,
+    },
+}
+
+/// Returns a canonical lowercase tag name for any `MessageContent` variant.
+pub fn MessageContent.kind_name(c: MessageContent) -> str {
+    match c {
+        .Text { .. } => "text",
+        .Photo { .. } => "photo",
+        .Video { .. } => "video",
+        .Audio { .. } => "audio",
+        .Document { .. } => "document",
+        .Voice { .. } => "voice",
+        .VideoNote { .. } => "video_note",
+        .Sticker { .. } => "sticker",
+        .Animation { .. } => "animation",
+        .Contact { .. } => "contact",
+        .Location { .. } => "location",
+        .LiveLocation { .. } => "live_location",
+        .Venue { .. } => "venue",
+        .WebPage { .. } => "web_page",
+        .Dice { .. } => "dice",
+        .Call { .. } => "call",
+        .ServiceAction { .. } => "service_action",
+        .HtmlWidget { .. } => "html_widget",
+        .Poll { .. } => "poll",
+        .Todo { .. } => "todo",
+        .Invoice { .. } => "invoice",
+        .GenerativeCard { .. } => "generative_card",
+        .Encrypted { .. } => "encrypted",
+        .Media { .. } => "media",
+    }
+}
+
+/// MiniApp launch descriptor attached to an inline or reply keyboard button.
+@derive(std.Eq, std.Show, std.Json)
+pub struct WebAppInfo {
+    pub url: str,
+}
+
+/// Clipboard copy payload attached to an inline button.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CopyTextButton {
+    pub text: str,
+}
+
+/// OAuth-style login URL descriptor for bot inline buttons.
+@derive(std.Eq, std.Show, std.Json)
+pub struct LoginUrl {
+    pub url: str,
+    pub forward_text: Option<str> = .None,
+    pub bot_username: Option<str> = .None,
+    pub request_write_access: bool = false,
+}
+
+/// Full inline keyboard button supporting all 8 action targets.
+@derive(std.Eq, std.Show, std.Json)
+pub struct InlineKeyboardButton {
+    pub text: str,
+    pub callback_data: Option<str> = .None,
+    pub url: Option<str> = .None,
+    pub web_app: Option<WebAppInfo> = .None,
+    pub switch_inline_query: Option<str> = .None,
+    pub switch_inline_query_current_chat: Option<str> = .None,
+    pub copy_text: Option<CopyTextButton> = .None,
+    pub login_url: Option<LoginUrl> = .None,
+    pub pay: bool = false,
+}
+
+/// Button inside a custom reply keyboard.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ReplyKeyboardButton {
+    pub text: str,
+    pub request_contact: bool = false,
+    pub request_location: bool = false,
+    pub web_app: Option<WebAppInfo> = .None,
+}
+
+/// Complete reply markup union attached to bot and interactive messages.
+@derive(std.Eq, std.Show, std.Json)
+pub enum ReplyMarkup {
+    InlineKeyboard {
+        rows: Vec<Vec<InlineKeyboardButton>>,
+    },
+    ReplyKeyboard {
+        rows: Vec<Vec<ReplyKeyboardButton>>,
+        resize_keyboard: bool,
+        one_time_keyboard: bool,
+        selective: bool,
+        input_field_placeholder: Option<str>,
+    },
+    ReplyKeyboardRemove {
+        remove_keyboard: bool,
+        selective: bool,
+    },
+    ForceReply {
+        force_reply: bool,
+        selective: bool,
+        input_field_placeholder: Option<str>,
+    },
+}
+
+/// Reply reference and optional partial quote metadata.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ReplyHeader {
+    pub reply_to_msg_id: i64,
+    pub reply_to_chat_id: Option<i64> = .None,
+    pub reply_to_topic_id: Option<i64> = .None,
+    pub quote_text: Option<str> = .None,
+    pub quote_entities: Vec<MessageEntity> = [],
+    pub quote_offset: Option<u32> = .None,
+}
+
+/// Provenance metadata for forwarded messages.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ForwardInfo {
+    pub from_user_id: Option<u64> = .None,
+    pub from_chat_id: Option<i64> = .None,
+    pub from_name: Option<str> = .None,
+    pub original_msg_id: Option<i64> = .None,
+    pub original_date_ms: i64 = 0i64,
+    pub post_author: Option<str> = .None,
+}
+
+/// Aggregated emoji or custom-emoji reaction counter on a message.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ReactionCount {
+    pub emoji: str,
+    pub custom_emoji_id: Option<u64> = .None,
+    pub count: u32,
+    pub chosen_by_me: bool = false,
+    pub recent_reactor_ids: Vec<u64> = [],
+}
+
+/// Authoritative tombstone record emitted when a message is deleted or revoked.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct DeleteTombstone {
+    pub chat_id: i64,
+    pub msg_id: i64,
+    pub deleted_at_ms: i64,
+    pub deleted_by: Option<u64> = .None,
+    pub revoke_for_all: bool = false,
+    pub pts: u64 = 0u64,
+}
+
+/// Canonical wire representation of a chat message.
+@derive(std.Eq, std.Show, std.Json)
+pub struct MessageItem {
+    pub id: i64,
+    pub chat_id: i64,
+    pub sender_id: u64,
+    pub topic_id: Option<i64> = .None,
+    pub date_ms: i64,
+    pub edit_date_ms: Option<i64> = .None,
+    pub flags: fabushi_core.MessageFlags = fabushi_core.MessageFlags { bits: 0u32 },
+    pub content: MessageContent,
+    pub reply_to: Option<ReplyHeader> = .None,
+    pub forward_info: Option<ForwardInfo> = .None,
+    pub reply_markup: Option<ReplyMarkup> = .None,
+    pub reactions: Vec<ReactionCount> = [],
+    pub views: Option<u32> = .None,
+    pub forwards: Option<u32> = .None,
+    pub grouped_id: Option<i64> = .None,
+    pub media_spoiler: bool = false,
+    pub invert_caption: bool = false,
+    pub ttl_seconds: Option<u32> = .None,
+    pub expires_at_ms: Option<i64> = .None,
+    pub effect_id: Option<u64> = .None,
+    pub client_nonce: Option<str> = .None,
+    pub via_bot_id: Option<u64> = .None,
+}
+
+/// Returns `true` if `msg` has expired relative to `now_ms`.
+pub fn MessageItem.is_expired_at(msg: MessageItem, now_ms: i64) -> bool {
+    match msg.expires_at_ms {
+        .Some(exp) => now_ms >= exp,
+        .None => false,
+    }
+}

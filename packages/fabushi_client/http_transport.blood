@@ -1,0 +1,57 @@
+/// Live HTTP transport helpers over Blood `pkg/http` for `fabushi_client` & `fabushi_cli`.
+namespace fabushi_client
+
+/// Performs a GET request to `<server_url><path>` with optional Bearer token, honoring
+/// `ClientConfig` policy (private IPs / cleartext HTTP only when explicitly enabled).
+pub fn http_get_json(cfg: ClientConfig, path: str, bearer_token: Option<str>) -> (u16, str)
+    needs { http.Client }
+    fails { fabushi_core.FabushiError }
+{
+    let base = trim_end_slash(cfg.server_url)
+    let url = "$base$path"
+    let req = http.ClientRequest.get(url)
+    if bearer_token is .Some(tok) {
+        if !tok.is_empty() {
+            req = match (try req.with_header("Authorization", "Bearer $tok")) {
+                .Ok(r) => r,
+                .Err(_) => fail fabushi_core.FabushiError.Validation { message: "Invalid Authorization header characters" },
+            }
+        }
+    }
+    let resp = match (try http.Client.execute(req)) {
+        .Ok(r) => r,
+        .Err(e) => fail fabushi_core.FabushiError.Network { message: "HTTP GET $path failed: $e" },
+    }
+    let text = std.bytes.to_str(resp.body.view_of()) ?? ""
+    (resp.status, text)
+}
+
+/// Performs a POST JSON request to `<server_url><path>` with optional Bearer token.
+pub fn http_post_json(cfg: ClientConfig, path: str, body_json: str, bearer_token: Option<str>) -> (u16, str)
+    needs { http.Client }
+    fails { fabushi_core.FabushiError }
+{
+    let base = trim_end_slash(cfg.server_url)
+    let url = "$base$path"
+    let req = http.ClientRequest.post(url).with_json_body(body_json)
+    if bearer_token is .Some(tok) {
+        if !tok.is_empty() {
+            req = match (try req.with_header("Authorization", "Bearer $tok")) {
+                .Ok(r) => r,
+                .Err(_) => fail fabushi_core.FabushiError.Validation { message: "Invalid Authorization header characters" },
+            }
+        }
+    }
+    let resp = match (try http.Client.execute(req)) {
+        .Ok(r) => r,
+        .Err(e) => fail fabushi_core.FabushiError.Network { message: "HTTP POST $path failed: $e" },
+    }
+    let text = std.bytes.to_str(resp.body.view_of()) ?? ""
+    (resp.status, text)
+}
+
+priv fn trim_end_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    s[0u64..end].clone()
+}

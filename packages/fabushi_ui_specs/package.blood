@@ -1,0 +1,13 @@
+/// Pure Layer-0 UI layout specs, Simple/Pro UX specs, theme & OKLab chat color presets,
+/// procedural animated backdrop scenes, deterministic avatar evaluator, Point-and-Chat
+/// capture fencing, and headless UI probe reports for Fabushi (`caps: []`).
+/// Shared cleanly by `fabushi_cli`, `fabushi_tui`, and `fabushi_desktop` with zero GUI deps.
+Package {
+    name: "fabushi_ui_specs"
+    version: "4.0.0-beta.1"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "fabushi_core", source: .Path { path: "../fabushi_core" } }
+    ]
+}

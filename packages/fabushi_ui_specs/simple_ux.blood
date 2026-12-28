@@ -1,0 +1,513 @@
+/// Simple/Pro UX complexity modes, kid-friendly ergonomics, primary navigation tabs,
+/// one-tap starter cards, composer specs, calm bilingual error translation, and `tr_str`.
+namespace fabushi_ui_specs
+
+// --- Kid-Friendly & Simple Mode Ergonomic Constants ---
+
+pub const MIN_KID_FRIENDLY_TARGET_PX: f32 = 48.0
+pub const FRIENDLY_CARD_RADIUS_PX: f32 = 16.0
+pub const SIMPLE_MODE_MAX_PRIMARY_TABS: u64 = 4u64
+
+// --- Bilingual String Selector ---
+
+/// Selects Chinese (`zh`) or English (`en`) copy based on `lang_id` (`zh`, `zh-CN`, `zh-TW`, `en`, etc.).
+pub fn tr_str(lang_id: str, zh: str, en: str) -> str {
+    let norm = fabushi_core.ascii_lower(lang_id.trim())
+    if norm.starts_with("zh") || norm == "cn" || norm == "chinese" {
+        zh.clone()
+    } else {
+        en.clone()
+    }
+}
+
+// --- UX Complexity Mode (Simple vs Pro) ---
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum UxComplexityMode {
+    Simple,
+    Pro,
+}
+
+pub fn UxComplexityMode.as_str(mode: UxComplexityMode) -> str {
+    match mode {
+        .Simple => "simple",
+        .Pro => "pro",
+    }
+}
+
+pub fn UxComplexityMode.from_str(raw: str) -> UxComplexityMode {
+    let norm = fabushi_core.ascii_lower(raw.trim())
+    if norm == "pro" || norm == "advanced" || norm == "expert" {
+        .Pro
+    } else {
+        .Simple
+    }
+}
+
+pub fn UxComplexityMode.is_simple(mode: UxComplexityMode) -> bool {
+    match mode {
+        .Simple => true,
+        .Pro => false,
+    }
+}
+
+pub fn UxComplexityMode.is_pro(mode: UxComplexityMode) -> bool {
+    match mode {
+        .Pro => true,
+        .Simple => false,
+    }
+}
+
+pub fn UxComplexityMode.toggle(mode: UxComplexityMode) -> UxComplexityMode {
+    match mode {
+        .Simple => .Pro,
+        .Pro => .Simple,
+    }
+}
+
+pub fn UxComplexityMode.label(mode: UxComplexityMode, lang_id: str) -> str {
+    match mode {
+        .Simple => tr_str(lang_id, "简洁模式", "Simple Mode"),
+        .Pro => tr_str(lang_id, "专业模式", "Pro Mode"),
+    }
+}
+
+// --- Simple Primary Tabs (Strictly <= 4) ---
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum SimplePrimaryTab {
+    Chat,
+    AiHelper,
+    Explore,
+    Settings,
+}
+
+pub fn SimplePrimaryTab.as_str(tab: SimplePrimaryTab) -> str {
+    match tab {
+        .Chat => "chat",
+        .AiHelper => "ai_helper",
+        .Explore => "explore",
+        .Settings => "settings",
+    }
+}
+
+pub fn SimplePrimaryTab.index(tab: SimplePrimaryTab) -> u64 {
+    match tab {
+        .Chat => 0u64,
+        .AiHelper => 1u64,
+        .Explore => 2u64,
+        .Settings => 3u64,
+    }
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SimpleTabSpec {
+    pub tab: SimplePrimaryTab,
+    pub id: str,
+    pub icon: str,
+    pub label_zh: str,
+    pub label_en: str,
+    pub hint_zh: str,
+    pub hint_en: str,
+    pub min_target_px: f32 = MIN_KID_FRIENDLY_TARGET_PX,
+}
+
+pub fn SimpleTabSpec.label(spec: SimpleTabSpec, lang_id: str) -> str {
+    tr_str(lang_id, spec.label_zh, spec.label_en)
+}
+
+pub fn SimpleTabSpec.hint(spec: SimpleTabSpec, lang_id: str) -> str {
+    tr_str(lang_id, spec.hint_zh, spec.hint_en)
+}
+
+/// Returns the canonical 4 primary navigation tabs for Simple mode with bilingual labels & hints.
+pub fn simple_primary_tabs() -> Vec<SimpleTabSpec> {
+    [
+        SimpleTabSpec {
+            tab: .Chat,
+            id: "chat",
+            icon: "💬",
+            label_zh: "聊天",
+            label_en: "Chat",
+            hint_zh: "和家人、朋友以及群组轻松发消息",
+            hint_en: "Chat easily with family, friends, and groups",
+            min_target_px: MIN_KID_FRIENDLY_TARGET_PX,
+        },
+        SimpleTabSpec {
+            tab: .AiHelper,
+            id: "ai_helper",
+            icon: "✨",
+            label_zh: "AI 助手",
+            label_en: "AI Helper",
+            hint_zh: "提问、画画、讲故事、学习探索的好帮手",
+            hint_en: "Ask questions, draw, hear stories, and learn together",
+            min_target_px: MIN_KID_FRIENDLY_TARGET_PX,
+        },
+        SimpleTabSpec {
+            tab: .Explore,
+            id: "explore",
+            icon: "🧭",
+            label_zh: "探索",
+            label_en: "Explore",
+            hint_zh: "发现精选社区、小应用与每日灵感",
+            hint_en: "Discover curated communities, mini-apps, and daily ideas",
+            min_target_px: MIN_KID_FRIENDLY_TARGET_PX,
+        },
+        SimpleTabSpec {
+            tab: .Settings,
+            id: "settings",
+            icon: "⚙️",
+            label_zh: "设置",
+            label_en: "Settings",
+            hint_zh: "调整简洁/专业模式、外观主题、字体与语言",
+            hint_en: "Adjust Simple/Pro mode, theme, text size, and language",
+            min_target_px: MIN_KID_FRIENDLY_TARGET_PX,
+        },
+    ]
+}
+
+// --- One-Tap Starter Cards ---
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct OneTapStarterCard {
+    pub id: str,
+    pub icon: str,
+    pub title_zh: str,
+    pub title_en: str,
+    pub subtitle_zh: str,
+    pub subtitle_en: str,
+    pub prompt_zh: str,
+    pub prompt_en: str,
+    pub target_tab: SimplePrimaryTab,
+    pub card_radius_px: f32 = FRIENDLY_CARD_RADIUS_PX,
+    pub min_height_px: f32 = MIN_KID_FRIENDLY_TARGET_PX,
+}
+
+pub fn OneTapStarterCard.title(card: OneTapStarterCard, lang_id: str) -> str {
+    tr_str(lang_id, card.title_zh, card.title_en)
+}
+
+pub fn OneTapStarterCard.subtitle(card: OneTapStarterCard, lang_id: str) -> str {
+    tr_str(lang_id, card.subtitle_zh, card.subtitle_en)
+}
+
+pub fn OneTapStarterCard.prompt(card: OneTapStarterCard, lang_id: str) -> str {
+    tr_str(lang_id, card.prompt_zh, card.prompt_en)
+}
+
+/// Returns the 4 canonical one-tap starter cards for zero-friction onboarding in Simple mode.
+pub fn default_starter_cards() -> Vec<OneTapStarterCard> {
+    [
+        OneTapStarterCard {
+            id: "starter_draw",
+            icon: "🎨",
+            title_zh: "画一张画",
+            title_en: "Draw a Picture",
+            subtitle_zh: "说出脑海里的画面，立刻变成缤纷插画",
+            subtitle_en: "Describe what you imagine and turn it into colorful art",
+            prompt_zh: "请帮我画一张温暖明亮的童话森林插画，有好奇的小狐狸和发光的萤火虫。",
+            prompt_en: "Draw a warm, bright fairytale forest illustration with a curious little fox and glowing fireflies.",
+            target_tab: .AiHelper,
+            card_radius_px: FRIENDLY_CARD_RADIUS_PX,
+            min_height_px: MIN_KID_FRIENDLY_TARGET_PX,
+        },
+        OneTapStarterCard {
+            id: "starter_story",
+            icon: "📖",
+            title_zh: "讲个故事",
+            title_en: "Tell a Story",
+            subtitle_zh: "听一个温柔有趣的冒险或睡前小故事",
+            subtitle_en: "Listen to a gentle, imaginative adventure or bedtime story",
+            prompt_zh: "给我讲一个关于勇敢小海龟探索星光大海的温馨故事，适合全家一起听。",
+            prompt_en: "Tell me a heartwarming story about a brave little sea turtle exploring a starlit ocean.",
+            target_tab: .AiHelper,
+            card_radius_px: FRIENDLY_CARD_RADIUS_PX,
+            min_height_px: MIN_KID_FRIENDLY_TARGET_PX,
+        },
+        OneTapStarterCard {
+            id: "starter_learn",
+            icon: "🌟",
+            title_zh: "十万个为什么",
+            title_en: "Curiosity Lab",
+            subtitle_zh: "用简单有趣的话解答生活中的神奇问题",
+            subtitle_en: "Friendly, easy-to-follow answers to everyday wonders",
+            prompt_zh: "为什么天空白天是蓝色的，到了傍晚云朵会变成金色和粉色？请用通俗有趣的话讲给我听。",
+            prompt_en: "Why is the sky blue in the daytime while sunset clouds turn gold and pink? Explain simply and playfully.",
+            target_tab: .AiHelper,
+            card_radius_px: FRIENDLY_CARD_RADIUS_PX,
+            min_height_px: MIN_KID_FRIENDLY_TARGET_PX,
+        },
+        OneTapStarterCard {
+            id: "starter_hello",
+            icon: "👋",
+            title_zh: "和朋友打招呼",
+            title_en: "Say Hello",
+            subtitle_zh: "快速开始一段对话，送出一句暖心问候",
+            subtitle_en: "Start a chat right away with a warm, friendly greeting",
+            prompt_zh: "你好呀！今天过得怎么样？",
+            prompt_en: "Hi there! How is your day going?",
+            target_tab: .Chat,
+            card_radius_px: FRIENDLY_CARD_RADIUS_PX,
+            min_height_px: MIN_KID_FRIENDLY_TARGET_PX,
+        },
+    ]
+}
+
+// --- Composer Spec ---
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SimpleComposerSpec {
+    pub mode: UxComplexityMode,
+    pub min_height_px: f32,
+    pub button_target_px: f32,
+    pub corner_radius_px: f32,
+    pub placeholder_zh: str,
+    pub placeholder_en: str,
+    pub send_label_zh: str,
+    pub send_label_en: str,
+    pub show_voice_button: bool,
+    pub show_attach_button: bool,
+    pub show_slash_command_hints: bool,
+    pub show_model_picker: bool,
+    pub show_token_counter: bool,
+    pub show_tool_trace_toggle: bool,
+    pub enter_to_send: bool,
+}
+
+pub fn SimpleComposerSpec.placeholder(spec: SimpleComposerSpec, lang_id: str) -> str {
+    tr_str(lang_id, spec.placeholder_zh, spec.placeholder_en)
+}
+
+pub fn SimpleComposerSpec.send_label(spec: SimpleComposerSpec, lang_id: str) -> str {
+    tr_str(lang_id, spec.send_label_zh, spec.send_label_en)
+}
+
+/// Returns mode-appropriate composer geometry and progressive-disclosure controls.
+pub fn composer_spec_for_mode(mode: UxComplexityMode) -> SimpleComposerSpec {
+    match mode {
+        .Simple => SimpleComposerSpec {
+            mode: .Simple,
+            min_height_px: 56.0,
+            button_target_px: MIN_KID_FRIENDLY_TARGET_PX,
+            corner_radius_px: FRIENDLY_CARD_RADIUS_PX,
+            placeholder_zh: "输入想说的话，或点下面卡片马上开始…",
+            placeholder_en: "Type a message, or tap a card to get started…",
+            send_label_zh: "发送",
+            send_label_en: "Send",
+            show_voice_button: true,
+            show_attach_button: true,
+            show_slash_command_hints: false,
+            show_model_picker: false,
+            show_token_counter: false,
+            show_tool_trace_toggle: false,
+            enter_to_send: true,
+        },
+        .Pro => SimpleComposerSpec {
+            mode: .Pro,
+            min_height_px: 40.0,
+            button_target_px: 32.0,
+            corner_radius_px: 10.0,
+            placeholder_zh: "输入消息、/命令 或 @助手…",
+            placeholder_en: "Message, /command, or @assistant…",
+            send_label_zh: "发送",
+            send_label_en: "Send",
+            show_voice_button: true,
+            show_attach_button: true,
+            show_slash_command_hints: true,
+            show_model_picker: true,
+            show_token_counter: true,
+            show_tool_trace_toggle: true,
+            enter_to_send: true,
+        },
+    }
+}
+
+// --- Calm Bilingual Error Translator ---
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum FriendlyErrorKind {
+    NetworkTimeout,
+    AuthRequired,
+    BillingRequired,
+    RateLimited,
+    ServerUnavailable,
+    PermissionSandbox,
+    Unknown,
+}
+
+pub fn FriendlyErrorKind.code(kind: FriendlyErrorKind) -> str {
+    match kind {
+        .NetworkTimeout => "network_timeout",
+        .AuthRequired => "auth_required",
+        .BillingRequired => "billing_required",
+        .RateLimited => "rate_limited",
+        .ServerUnavailable => "server_unavailable",
+        .PermissionSandbox => "permission_sandbox",
+        .Unknown => "unknown",
+    }
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FriendlyErrorNotice {
+    pub kind: FriendlyErrorKind,
+    pub code: str,
+    pub title_zh: str,
+    pub title_en: str,
+    pub message_zh: str,
+    pub message_en: str,
+    pub action_zh: str,
+    pub action_en: str,
+    pub retryable: bool,
+}
+
+pub fn FriendlyErrorNotice.title(n: FriendlyErrorNotice, lang_id: str) -> str {
+    tr_str(lang_id, n.title_zh, n.title_en)
+}
+
+pub fn FriendlyErrorNotice.message(n: FriendlyErrorNotice, lang_id: str) -> str {
+    tr_str(lang_id, n.message_zh, n.message_en)
+}
+
+pub fn FriendlyErrorNotice.action(n: FriendlyErrorNotice, lang_id: str) -> str {
+    tr_str(lang_id, n.action_zh, n.action_en)
+}
+
+priv fn contains_any(haystack: str, needles: Vec<str>) -> bool {
+    for i in 0u64..needles.len() {
+        if haystack.contains(needles[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Translates raw backend, network, billing, auth, rate-limit, server, or sandbox errors
+/// into calm, non-alarming bilingual prose suitable for Simple and Pro modes alike.
+pub fn translate_friendly_error(raw_error: str) -> FriendlyErrorNotice {
+    let norm = fabushi_core.ascii_lower(raw_error.trim())
+
+    // 1. Auth / 401
+    if contains_any(norm, [
+        "401", "unauthorized", "unauthenticated", "invalid token", "token expired",
+        "auth_failed", "auth failed", "session expired", "login required", "bad credentials",
+    ]) {
+        return FriendlyErrorNotice {
+            kind: .AuthRequired,
+            code: FriendlyErrorKind.AuthRequired.code(),
+            title_zh: "需要重新登录",
+            title_en: "Sign-in Needed",
+            message_zh: "你的登录状态已过期，重新登录后就可以继续刚才的内容啦。",
+            message_en: "Your session has expired. Sign in again to pick up right where you left off.",
+            action_zh: "重新登录",
+            action_en: "Sign In Again",
+            retryable: false,
+        }
+    }
+
+    // 2. Billing / 402
+    if contains_any(norm, [
+        "402", "payment_required", "payment required", "insufficient credits",
+        "billing", "quota_exceeded", "quota exceeded", "allowance", "subscription required",
+        "out of credits",
+    ]) {
+        return FriendlyErrorNotice {
+            kind: .BillingRequired,
+            code: FriendlyErrorKind.BillingRequired.code(),
+            title_zh: "当前额度已用完",
+            title_en: "Plan Allowance Reached",
+            message_zh: "当前套餐额度或积分暂时不足，可以查看订阅额度或切换到可用模型继续使用。",
+            message_en: "Your current plan allowance or credits have run out. Check your plan or switch to an available model to continue.",
+            action_zh: "查看订阅与额度",
+            action_en: "View Plan & Credits",
+            retryable: false,
+        }
+    }
+
+    // 3. Rate limit / 429
+    if contains_any(norm, [
+        "429", "rate_limited", "rate limit", "too many requests", "throttl", "retry_after",
+        "slow down",
+    ]) {
+        return FriendlyErrorNotice {
+            kind: .RateLimited,
+            code: FriendlyErrorKind.RateLimited.code(),
+            title_zh: "操作太快啦，稍微歇一下",
+            title_en: "Taking a Short Breather",
+            message_zh: "刚才发送的请求有点密集，稍等几秒再试一次就会恢复顺畅。",
+            message_en: "Too many requests were sent in a short moment. Wait a few seconds and try again.",
+            action_zh: "稍后重试",
+            action_en: "Try Again Soon",
+            retryable: true,
+        }
+    }
+
+    // 4. Permission / sandbox / guardrail / 403
+    if contains_any(norm, [
+        "403", "permission", "forbidden", "sandbox", "denied", "guardrail",
+        "approval_required", "approval required", "blocked", "ssrf", "not allowed",
+        "capability",
+    ]) {
+        return FriendlyErrorNotice {
+            kind: .PermissionSandbox,
+            code: FriendlyErrorKind.PermissionSandbox.code(),
+            title_zh: "该操作受到安全保护",
+            title_en: "Protected by Safety Guard",
+            message_zh: "为了保护你的设备与数据安全，这项操作需要额外确认或不在当前允许范围内。",
+            message_en: "To keep your device and data safe, this action needs extra permission or is outside the allowed sandbox.",
+            action_zh: "查看权限与安全",
+            action_en: "Review Permissions",
+            retryable: false,
+        }
+    }
+
+    // 5. 5xx / server errors
+    if contains_any(norm, [
+        "500", "502", "503", "504", "internal_error", "internal server", "bad gateway",
+        "service unavailable", "unavailable", "server error", "overloaded",
+        "upstream error", "upstream failed", "upstream unavailable",
+    ]) {
+        return FriendlyErrorNotice {
+            kind: .ServerUnavailable,
+            code: FriendlyErrorKind.ServerUnavailable.code(),
+            title_zh: "服务暂时有点忙",
+            title_en: "Service Is Briefly Busy",
+            message_zh: "服务器正在短暂恢复中，你的内容都安全保留着，稍后再试一次即可。",
+            message_en: "The server is recovering from a brief hiccup. Your content is safe—please try again shortly.",
+            action_zh: "重新尝试",
+            action_en: "Retry",
+            retryable: true,
+        }
+    }
+
+    // 6. Network / timeout
+    if contains_any(norm, [
+        "timeout", "timed out", "network", "offline", "connection refused", "connection reset",
+        "dns", "unreachable", "broken pipe", "eof", "socket", "tls", "connect failed",
+        "dial tcp",
+    ]) {
+        return FriendlyErrorNotice {
+            kind: .NetworkTimeout,
+            code: FriendlyErrorKind.NetworkTimeout.code(),
+            title_zh: "网络连接好像开小差了",
+            title_en: "Connection Interrupted",
+            message_zh: "暂时连不上服务器，请检查网络或代理连接后再试一次。",
+            message_en: "Could not reach the server right now. Please check your internet connection and try again.",
+            action_zh: "重试连接",
+            action_en: "Retry Connection",
+            retryable: true,
+        }
+    }
+
+    // 7. Calm fallback
+    FriendlyErrorNotice {
+        kind: .Unknown,
+        code: FriendlyErrorKind.Unknown.code(),
+        title_zh: "出了点小状况",
+        title_en: "Something Unexpected Happened",
+        message_zh: "刚才的操作没有顺利完成，可以再试一次；如果反复出现，请打开诊断信息查看详情。",
+        message_en: "That action did not finish smoothly. Please try again, or open diagnostics if it keeps happening.",
+        action_zh: "再试一次",
+        action_en: "Try Again",
+        retryable: true,
+    }
+}

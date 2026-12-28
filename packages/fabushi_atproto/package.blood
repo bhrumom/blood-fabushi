@@ -1,0 +1,12 @@
+/// Pure Layer-0 ATProto / Bluesky Federation + Moderation engine (`caps: []`):
+/// DID/Handle/AtUri/TID, CIDv1, deterministic fanout-4 MST, CARv1 codec, UTF-8 Facets,
+/// embeddable PDS, Relay/Jetstream, AppView, FeedGen, and Ed25519 Ozone Labeler.
+Package {
+    name: "fabushi_atproto"
+    version: "4.0.0-beta.1"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "fabushi_core", source: .Path { path: "../fabushi_core" } }
+    ]
+}

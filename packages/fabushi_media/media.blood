@@ -1,0 +1,312 @@
+/// 5-bit packed voice waveform codec (63 bars), chunked upload planner,
+/// RFC 7233 HTTP 206 partial-content Range parser, RFC 7578 multipart/form-data parser,
+/// and SHA-256 Content-Addressed Storage (CAS) helper.
+namespace fabushi_media
+
+pub const WAVEFORM_BARS: u64 = 63u64
+pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 52_428_800u64
+pub const MIN_CHUNK_BYTES: u64 = 32_768u64
+pub const DEFAULT_CHUNK_BYTES: u64 = 262_144u64
+pub const MAX_CHUNK_BYTES: u64 = 1_048_576u64
+pub const VIDEO_NOTE_DIAMETER_PX: u32 = 240u32
+
+/// Encodes up to 63 normalized `[0..=31]` bar amplitudes into packed 5-bit Telegram waveform bytes.
+pub fn encode_waveform_5bit(bars: [u8]) -> Vec<u8> {
+    let count = std.num.min(bars.len, WAVEFORM_BARS)
+    let total_bits = count * 5u64
+    let byte_len = (total_bits + 7u64) / 8u64
+    let out = Vec.filled<u8>(byte_len, 0u8)
+    for i in 0u64..count {
+        let v = (bars[i] & 0x1Fu8).to_u32()
+        let bit_pos = i * 5u64
+        let byte_idx = bit_pos / 8u64
+        let shift = (bit_pos % 8u64).to_u32()
+        out[byte_idx] = out[byte_idx] | ((v << shift) & 0xFFu32).to_u8()
+        if shift > 3u32 && byte_idx + 1u64 < byte_len {
+            out[byte_idx + 1u64] = out[byte_idx + 1u64] | ((v >> (8u32 - shift)) & 0xFFu32).to_u8()
+        }
+    }
+    out
+}
+
+/// Decodes packed 5-bit Telegram waveform bytes into normalized `[0.0..=1.0]` floating bar heights.
+pub fn decode_waveform_5bit(packed: [u8], bar_count: u64) -> Vec<f32> {
+    let count = std.num.min(bar_count, WAVEFORM_BARS)
+    let out = Vec.with_capacity<f32>(count)
+    for i in 0u64..count {
+        let bit_pos = i * 5u64
+        let byte_idx = bit_pos / 8u64
+        if byte_idx >= packed.len {
+            out.push(0.0)
+            continue
+        }
+        let shift = (bit_pos % 8u64).to_u32()
+        let lo = packed[byte_idx].to_u32() >> shift
+        let hi = if shift > 3u32 && byte_idx + 1u64 < packed.len {
+            packed[byte_idx + 1u64].to_u32() << (8u32 - shift)
+        } else {
+            0u32
+        }
+        let v5 = (lo | hi) & 0x1Fu32
+        out.push(v5.to_f32() / 31.0)
+    }
+    out
+}
+
+/// Computes 63-bar 5-bit waveform peaks from 16-bit signed PCM mono samples.
+pub fn waveform_from_pcm16(samples: [i16]) -> Vec<u8> {
+    let bars = Vec.filled<u8>(WAVEFORM_BARS, 0u8)
+    if samples.is_empty() { return encode_waveform_5bit(bars.view_of()) }
+    let bucket = std.num.max(samples.len / WAVEFORM_BARS, 1u64)
+    for b in 0u64..WAVEFORM_BARS {
+        let start = b * bucket
+        if start >= samples.len { break }
+        let end = std.num.min(start + bucket, samples.len)
+        let peak: u32 = 0u32
+        for i in start..end {
+            let s = samples[i].to_i32()
+            let mag = (if s < 0i32 { 0i32 - s } else { s }).to_u32()
+            if mag > peak { peak = mag }
+        }
+        bars[b] = std.num.min((peak * 31u32) / 32768u32, 31u32).to_u8()
+    }
+    encode_waveform_5bit(bars.view_of())
+}
+
+// --- Resumable Chunked Upload Planner ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct ChunkPlan {
+    pub total_bytes: u64,
+    pub chunk_size: u64,
+    pub total_parts: u64,
+}
+
+pub fn plan_chunked_upload(total_bytes: u64, preferred_chunk: u64) -> ChunkPlan {
+    let cs = std.num.clamp(preferred_chunk, MIN_CHUNK_BYTES, MAX_CHUNK_BYTES)
+    let parts = if total_bytes == 0u64 { 1u64 } else { (total_bytes + cs - 1u64) / cs }
+    ChunkPlan { total_bytes, chunk_size: cs, total_parts: parts }
+}
+
+// --- RFC 7233 HTTP 206 Partial Content Range Parser ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct ByteRange {
+    pub start: u64,
+    pub end_inclusive: u64,
+    pub total_len: u64,
+}
+
+pub fn ByteRange.content_length(r: ByteRange) -> u64 {
+    r.end_inclusive - r.start + 1u64
+}
+
+pub fn ByteRange.content_range_header(r: ByteRange) -> str {
+    "bytes ${r.start}-${r.end_inclusive}/${r.total_len}"
+}
+
+/// Parses an HTTP `Range: bytes=...` header (closed, open-ended, or suffix range).
+/// Fails with `FabushiError.Validation` (`416 Range Not Satisfiable`) on unsatisfiable ranges.
+pub fn parse_http_range(header_val: str, total_len: u64) -> ByteRange fails { fabushi_core.FabushiError } {
+    if total_len == 0u64 {
+        fail fabushi_core.FabushiError.Validation { message: "Range unsatisfiable on empty resource" }
+    }
+    let trimmed = header_val.trim()
+    let lower = fabushi_core.ascii_lower(trimmed)
+    if !lower.starts_with("bytes=") {
+        fail fabushi_core.FabushiError.Validation { message: "Only bytes= ranges are supported" }
+    }
+    let spec = trimmed[6u64..trimmed.len()].clone()
+    let comma = spec.find(",") ?? spec.len()
+    let first = spec[0u64..comma].trim()
+    let dash = match (try first.find("-")) {
+        .Ok(i) => i,
+        .Err(_) => fail fabushi_core.FabushiError.Validation { message: "Malformed Range header" },
+    }
+    let left = first[0u64..dash].trim()
+    let right = first[(dash + 1u64)..first.len()].trim()
+    if left.is_empty() {
+        // Suffix range: bytes=-N
+        let suffix_opt: Option<u64> = try std.num.parse_u64(right)
+        let suffix = match suffix_opt {
+            .Some(v) if v > 0u64 => v,
+            _ => fail fabushi_core.FabushiError.Validation { message: "Invalid suffix range" },
+        }
+        let start = if suffix >= total_len { 0u64 } else { total_len - suffix }
+        return ByteRange { start, end_inclusive: total_len - 1u64, total_len }
+    }
+    let start_opt: Option<u64> = try std.num.parse_u64(left)
+    let start = match start_opt {
+        .Some(v) => v,
+        .None => fail fabushi_core.FabushiError.Validation { message: "Invalid range start" },
+    }
+    if start >= total_len {
+        fail fabushi_core.FabushiError.Validation { message: "Range start exceeds total length" }
+    }
+    let end_inc = if right.is_empty() {
+        total_len - 1u64
+    } else {
+        let end_opt: Option<u64> = try std.num.parse_u64(right)
+        let e = match end_opt {
+            .Some(v) => v,
+            .None => fail fabushi_core.FabushiError.Validation { message: "Invalid range end" },
+        }
+        if e < start {
+            fail fabushi_core.FabushiError.Validation { message: "Range end precedes start" }
+        }
+        std.num.min(e, total_len - 1u64)
+    }
+    ByteRange { start, end_inclusive: end_inc, total_len }
+}
+
+// --- RFC 7578 Multipart/Form-Data Parser (fills Blood pkg/http multipart gap cleanly) ---
+
+@derive(std.Eq, std.Show)
+pub struct MultipartField {
+    pub name: str,
+    pub filename: Option<str> = .None,
+    pub content_type: str = "application/octet-stream",
+    pub data: Vec<u8>,
+}
+
+/// Extracts `boundary=...` from a `Content-Type: multipart/form-data; boundary=...` header.
+pub fn extract_multipart_boundary(content_type: str) -> Option<str> {
+    let parts = content_type.split(";")
+    for p in parts {
+        let t = p.trim()
+        let lo = fabushi_core.ascii_lower(t)
+        if lo.starts_with("boundary=") && t.len() > 9u64 {
+            let raw = t[9u64..t.len()].trim()
+            if raw.starts_with("\"") && raw.ends_with("\"") && raw.len() >= 2u64 {
+                return .Some(raw[1u64..(raw.len() - 1u64)].clone())
+            }
+            return .Some(raw.clone())
+        }
+    }
+    .None
+}
+
+/// Parses an RFC 7578 `multipart/form-data` body with bounded memory.
+pub fn parse_multipart(boundary: str, body: [u8]) -> Vec<MultipartField> fails { fabushi_core.FabushiError } {
+    if boundary.is_empty() {
+        fail fabushi_core.FabushiError.Validation { message: "Empty multipart boundary" }
+    }
+    let delim = std.bytes.of_str("--$boundary")
+    let fields: Vec<MultipartField> = []
+    let pos: u64 = match find_bytes(body, delim.view_of(), 0u64) {
+        .Some(i) => i + delim.len(),
+        .None => return fields,
+    }
+    while pos < body.len {
+        if pos + 2u64 <= body.len && body[pos] == 45u8 && body[pos + 1u64] == 45u8 {
+            break
+        }
+        if pos + 2u64 <= body.len && body[pos] == 13u8 && body[pos + 1u64] == 10u8 {
+            pos += 2u64
+        }
+        let next_delim = match find_bytes(body, delim.view_of(), pos) {
+            .Some(i) => i,
+            .None => break,
+        }
+        let part = body[pos..next_delim]
+        let sep = std.bytes.of_str("\r\n\r\n")
+        if find_bytes(part, sep.view_of(), 0u64) is .Some(hdr_end) {
+            let hdr_str = std.bytes.to_str(part[0u64..hdr_end]) ?? ""
+            let payload_end = if part.len >= hdr_end + 6u64 && part[part.len - 2u64] == 13u8 && part[part.len - 1u64] == 10u8 {
+                part.len - 2u64
+            } else {
+                part.len
+            }
+            let data = Vec.with_capacity<u8>(payload_end - (hdr_end + 4u64))
+            for k in (hdr_end + 4u64)..payload_end { data.push(part[k]) }
+            let name = extract_disposition_attr(hdr_str, "name") ?? "field"
+            let filename = extract_disposition_attr(hdr_str, "filename")
+            let ct = extract_part_header(hdr_str, "content-type") ?? "application/octet-stream"
+            fields.push(MultipartField { name, filename, content_type: ct, data: move data })
+        }
+        pos = next_delim + delim.len()
+    }
+    fields
+}
+
+priv fn find_bytes(haystack: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.is_empty() || haystack.len < needle.len || from > haystack.len - needle.len {
+        return .None
+    }
+    let limit = haystack.len - needle.len + 1u64
+    for i in from..limit {
+        let ok = true
+        for j in 0u64..needle.len {
+            if haystack[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn extract_disposition_attr(headers: str, attr: str) -> Option<str> {
+    let needle = "$attr=\""
+    let start = match (try headers.find(needle)) {
+        .Ok(i) => i + needle.len(),
+        .Err(_) => return .None,
+    }
+    let rest = headers[start..headers.len()].clone()
+    let end = match (try rest.find("\"")) {
+        .Ok(i) => i,
+        .Err(_) => return .None,
+    }
+    .Some(rest[0u64..end].clone())
+}
+
+priv fn extract_part_header(headers: str, lower_name: str) -> Option<str> {
+    let lines = headers.split("\r\n")
+    for line in lines {
+        if (try line.find(":")) is .Ok(c) {
+            let k = fabushi_core.ascii_lower(line[0u64..c].trim())
+            if k == lower_name {
+                return .Some(line[(c + 1u64)..line.len()].trim().clone())
+            }
+        }
+    }
+    .None
+}
+
+// --- SHA-256 Content-Addressed Storage (CAS) ---
+
+/// Computes canonical SHA-256 CAS file path `<base>/cas/<h[0..2]>/<h[2..4]>/<h>`.
+pub fn cas_object_path(base_dir: str, sha256_hex: str) -> str fails { fabushi_core.FabushiError } {
+    if sha256_hex.len() != 64u64 {
+        fail fabushi_core.FabushiError.Validation { message: "Invalid SHA-256 hex digest length" }
+    }
+    let h = fabushi_core.ascii_lower(sha256_hex)
+    let p1 = h[0u64..2u64].clone()
+    let p2 = h[2u64..4u64].clone()
+    "$base_dir/cas/$p1/$p2/$h"
+}
+
+/// Stores `bytes` into SHA-256 CAS atomically and returns `(sha256_hex, path)`.
+pub fn cas_put_bytes(base_dir: str, bytes: [u8]) -> (str, str)
+    needs { std.sys.Fs }
+    fails { fabushi_core.FabushiError }
+{
+    let digest = std.crypto.sha256(bytes)
+    let hex = std.enc.hex_32(digest)
+    let p1 = hex[0u64..2u64].clone()
+    let p2 = hex[2u64..4u64].clone()
+    let dir = "$base_dir/cas/$p1/$p2"
+    let path = "$dir/$hex"
+    let mk = try std.sys.Fs.make_dir_all(dir)
+    if mk is .Err(e) {
+        fail fabushi_core.FabushiError.Database { message: "CAS mkdir failed: $e" }
+    }
+    let data = Vec.with_capacity<u8>(bytes.len)
+    for i in 0u64..bytes.len { data.push(bytes[i]) }
+    let wr = try std.sys.Fs.write(path, data)
+    if wr is .Err(e) {
+        fail fabushi_core.FabushiError.Database { message: "CAS write failed: $e" }
+    }
+    (hex, path)
+}

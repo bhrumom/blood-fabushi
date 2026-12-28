@@ -1,0 +1,1655 @@
+/// Embeddable in-memory fused Reddit+X Community Engine with materialized-path comment trees,
+/// AutoMod spam screening, Bot loop-hop & cooldown guard, trending hashtags, search,
+/// and unified `VisibilityState` moderation (`caps: []`, zero unsafe, zero I/O).
+namespace fabushi_community
+
+pub const DEFAULT_MAX_BOT_HOPS: u32 = 5u32
+pub const DEFAULT_BOT_COOLDOWN_MS: i64 = 5_000i64
+pub const DEFAULT_SPAM_SIMILARITY_THRESHOLD: f64 = 0.80f64
+pub const DEFAULT_MAX_COMMENT_DEPTH: u32 = 32u32
+pub const DEFAULT_AUTOMOD_LINK_LIMIT: u64 = 5u64
+pub const DEFAULT_CHAR_FLOOD_LIMIT: u64 = 20u64
+pub const RECENT_TEXT_HISTORY_CAP: u64 = 16u64
+
+priv struct RecentTextEntry {
+    pub content_id: str,
+    pub text: str,
+}
+
+/// Unified pure-Blood Community Engine combining Reddit communities/threads/votes/awards,
+/// X social graph/likes/reposts/bookmarks/hashtags, Moments personalization, and AutoMod.
+pub struct CommunityEngine {
+    pub actors: Map<str, CommunityActor>,
+    pub handle_to_actor_id: Map<str, str>,
+    pub communities: Map<str, CommunityGroup>,
+    pub posts: Map<str, CommunityPost>,
+    pub post_order: Vec<str>,
+    pub comments: Map<str, CommunityComment>,
+    pub post_comments: Map<str, Vec<str>>,
+    pub mod_queue: Map<str, ModQueueItem>,
+    pub mod_queue_order: Vec<str>,
+    pub interest_profiles: Map<str, UserInterestProfile>,
+    pub algo_prefs: Map<str, AlgoPrefs>,
+    pub max_bot_hops: u32 = DEFAULT_MAX_BOT_HOPS,
+    pub bot_cooldown_ms: i64 = DEFAULT_BOT_COOLDOWN_MS,
+    pub spam_threshold: f64 = DEFAULT_SPAM_SIMILARITY_THRESHOLD,
+    priv follows: Map<str, Set<str>>,
+    priv mutes: Map<str, Set<str>>,
+    priv blocks: Map<str, Set<str>>,
+    priv memberships: Map<str, Set<str>>,
+    priv post_votes: Map<str, VoteDirection>,
+    priv comment_votes: Map<str, VoteDirection>,
+    priv post_likes: Set<str>,
+    priv comment_likes: Set<str>,
+    priv post_reposts: Set<str>,
+    priv bookmarks: Map<str, Set<str>>,
+    priv post_awards: Map<str, Vec<str>>,
+    priv bot_last_action_ms: Map<str, i64>,
+    priv recent_actor_texts: Map<str, Vec<RecentTextEntry>>,
+    priv next_post_seq: u64 = 1u64,
+    priv next_comment_seq: u64 = 1u64,
+    priv next_mod_seq: u64 = 1u64,
+}
+
+pub fn CommunityEngine.new() -> CommunityEngine {
+    CommunityEngine {
+        actors: Map.new<str, CommunityActor>(),
+        handle_to_actor_id: Map.new<str, str>(),
+        communities: Map.new<str, CommunityGroup>(),
+        posts: Map.new<str, CommunityPost>(),
+        post_order: [],
+        comments: Map.new<str, CommunityComment>(),
+        post_comments: Map.new<str, Vec<str>>(),
+        mod_queue: Map.new<str, ModQueueItem>(),
+        mod_queue_order: [],
+        interest_profiles: Map.new<str, UserInterestProfile>(),
+        algo_prefs: Map.new<str, AlgoPrefs>(),
+        follows: Map.new<str, Set<str>>(),
+        mutes: Map.new<str, Set<str>>(),
+        blocks: Map.new<str, Set<str>>(),
+        memberships: Map.new<str, Set<str>>(),
+        post_votes: Map.new<str, VoteDirection>(),
+        comment_votes: Map.new<str, VoteDirection>(),
+        post_likes: Set.new<str>(),
+        comment_likes: Set.new<str>(),
+        post_reposts: Set.new<str>(),
+        bookmarks: Map.new<str, Set<str>>(),
+        post_awards: Map.new<str, Vec<str>>(),
+        bot_last_action_ms: Map.new<str, i64>(),
+        recent_actor_texts: Map.new<str, Vec<RecentTextEntry>>(),
+    }
+}
+
+// --- Internal Helpers ---
+
+priv fn normalize_handle(raw: str) -> str {
+    let trimmed = raw.trim()
+    let stripped = if trimmed.starts_with("@") && trimmed.len() > 1u64 {
+        trimmed[1u64..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    fabushi_core.ascii_lower(stripped)
+}
+
+priv fn normalize_slug(raw: str) -> str {
+    let lower = fabushi_core.ascii_lower(raw.trim())
+    let out = std.bytes.Bytes.with_capacity(lower.len())
+    for i in 0u64..lower.len() {
+        let b = lower.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8
+            || b == 95u8
+        if ok {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn pad_segment_6(seq: u64) -> str {
+    let raw = "$seq"
+    if raw.len() >= 6u64 {
+        return raw
+    }
+    let zeros = 6u64 - raw.len()
+    let b = std.bytes.Bytes.with_capacity(6u64)
+    for i in 0u64..zeros {
+        let _ = i
+        b.push_byte(48u8)
+    }
+    b.push_str(raw)
+    b.to_str() ?? raw
+}
+
+priv fn is_tag_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+}
+
+/// Extracts normalized lowercase hashtags (`#tag`) from post text.
+pub fn extract_hashtags(text: str) -> Vec<str> {
+    let n = text.len()
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < n {
+        if text.byte(i) == 35u8 {
+            let prev_ok = if i == 0u64 { true } else { !is_tag_byte(text.byte(i - 1u64)) }
+            if prev_ok {
+                let start = i + 1u64
+                let j = start
+                while j < n && is_tag_byte(text.byte(j)) {
+                    j += 1u64
+                }
+                if j > start {
+                    let tag = fabushi_core.ascii_lower(text[start..j].clone())
+                    if !tag.is_empty() && !seen.contains(tag) {
+                        let _ = seen.insert(tag.clone())
+                        out.push(tag)
+                    }
+                }
+                i = j
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn merge_tags(explicit_tags: Vec<str>, title: str, body: str) -> Vec<str> {
+    let seen = Set.new<str>()
+    let merged: Vec<str> = []
+    for i in 0u64..explicit_tags.len() {
+        let raw = explicit_tags[i].trim()
+        let cleaned = if raw.starts_with("#") && raw.len() > 1u64 {
+            fabushi_core.ascii_lower(raw[1u64..raw.len()].clone())
+        } else {
+            fabushi_core.ascii_lower(raw)
+        }
+        if !cleaned.is_empty() && !seen.contains(cleaned) {
+            let _ = seen.insert(cleaned.clone())
+            merged.push(cleaned)
+        }
+    }
+    let from_text = extract_hashtags("$title $body")
+    for i in 0u64..from_text.len() {
+        let t = from_text[i]
+        if !seen.contains(t) {
+            let _ = seen.insert(t.clone())
+            merged.push(t.clone())
+        }
+    }
+    merged
+}
+
+priv fn count_http_links(text: str) -> u64 {
+    let lower = fabushi_core.ascii_lower(text)
+    let count = 0u64
+    let pos = 0u64
+    let n = lower.len()
+    while pos < n {
+        let next_https = try lower.find_from("https://", pos)
+        let next_http = try lower.find_from("http://", pos)
+        let found: Option<u64> = match (next_https, next_http) {
+            (.Ok(a), .Ok(b)) => .Some(std.num.min(a, b)),
+            (.Ok(a), .Err(_)) => .Some(a),
+            (.Err(_), .Ok(b)) => .Some(b),
+            (.Err(_), .Err(_)) => .None,
+        }
+        match found {
+            .Some(idx) => {
+                count += 1u64
+                pos = idx + 7u64
+            }
+            .None => break,
+        }
+    }
+    count
+}
+
+priv fn max_repeated_char_run(text: str) -> u64 {
+    let prev = 0u64
+    let has_prev = false
+    let run = 0u64
+    let max_run = 0u64
+    for c in text.chars() {
+        let code: u64 = c.to_u64()
+        if code == 32u64 || code == 10u64 || code == 13u64 || code == 9u64 {
+            has_prev = false
+            run = 0u64
+            continue
+        }
+        if has_prev && code == prev {
+            run += 1u64
+        } else {
+            prev = code
+            has_prev = true
+            run = 1u64
+        }
+        if run > max_run {
+            max_run = run
+        }
+    }
+    max_run
+}
+
+priv fn insert_edge(mut map: Map<str, Set<str>>, owner: str, target: str) -> bool {
+    let set = map.take_or(owner, Set.new<str>())
+    let inserted = set.insert(target.clone())
+    map.insert(owner.clone(), move set)
+    inserted
+}
+
+priv fn remove_edge(mut map: Map<str, Set<str>>, owner: str, target: str) -> bool {
+    let set = match map.remove(owner) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let removed = set.remove(target)
+    map.insert(owner.clone(), move set)
+    removed
+}
+
+priv fn has_edge(map: Map<str, Set<str>>, owner: str, target: str) -> bool {
+    match map.get_view(owner) {
+        .Some(s) => s.contains(target),
+        .None => false,
+    }
+}
+
+priv fn record_actor_text(mut e: CommunityEngine, actor_id: str, content_id: str, text: str) {
+    let list = e.recent_actor_texts.take_or(actor_id, [])
+    list.push(RecentTextEntry { content_id: content_id.clone(), text: text.clone() })
+    if list.len() > RECENT_TEXT_HISTORY_CAP {
+        let start = list.len() - RECENT_TEXT_HISTORY_CAP
+        let trimmed: Vec<RecentTextEntry> = Vec.with_capacity<RecentTextEntry>(RECENT_TEXT_HISTORY_CAP)
+        for i in start..list.len() {
+            trimmed.push(list[i].clone())
+        }
+        e.recent_actor_texts.insert(actor_id.clone(), move trimmed)
+    } else {
+        e.recent_actor_texts.insert(actor_id.clone(), move list)
+    }
+}
+
+priv fn adjust_actor_karma(mut e: CommunityEngine, actor_id: str, delta: i64) {
+    if delta == 0i64 {
+        return
+    }
+    let actor = match e.actors.remove(actor_id) {
+        .Some(a) => a,
+        .None => return,
+    }
+    actor.karma += delta
+    e.actors.insert(actor_id.clone(), move actor)
+}
+
+priv fn record_interest_signal(
+    mut e: CommunityEngine,
+    actor_id: str,
+    text: str,
+    weight: f64,
+    now_ms: i64,
+) {
+    let prof = e.interest_profiles.take_or(actor_id, UserInterestProfile.new(actor_id))
+    update_interest_profile(mut prof, text, weight, now_ms)
+    e.interest_profiles.insert(actor_id.clone(), move prof)
+}
+
+priv fn enqueue_mod_item(
+    mut e: CommunityEngine,
+    target_kind: ModTargetKind,
+    target_id: str,
+    reporter_id: str,
+    reason: str,
+    auto_flagged: bool,
+    spam_score: f64,
+    assigned_visibility: VisibilityState,
+    now_ms: i64,
+) -> ModQueueItem {
+    let seq = e.next_mod_seq
+    e.next_mod_seq += 1u64
+    let id = "mod-$seq"
+    let item = ModQueueItem {
+        id: id.clone(),
+        target_kind,
+        target_id: target_id.clone(),
+        reporter_id: reporter_id.clone(),
+        reason: reason.clone(),
+        auto_flagged,
+        spam_score,
+        status: .Pending,
+        assigned_visibility,
+        created_at_ms: now_ms,
+    }
+    e.mod_queue.insert(id.clone(), item.clone())
+    e.mod_queue_order.push(id)
+    item
+}
+
+priv fn cmp_f64_desc(a: f64, b: f64) -> Ordering {
+    if a > b {
+        .Less
+    } else if a < b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+// --- Actor Registration & Preferences ---
+
+/// Registers a new Human or Bot actor in the community engine.
+pub fn CommunityEngine.register_actor(
+    mut e: CommunityEngine,
+    actor_id: str,
+    handle: str,
+    display_name: str,
+    kind: ActorKind,
+    verified: bool,
+    now_ms: i64,
+) -> CommunityActor fails { fabushi_core.FabushiError } {
+    let id = actor_id.trim()
+    let norm_handle = normalize_handle(handle)
+    if id.is_empty() || norm_handle.is_empty() {
+        fail fabushi_core.FabushiError.Validation { message: "actor_id and handle must be non-empty" }
+    }
+    if e.actors.contains(id) {
+        fail fabushi_core.FabushiError.Validation { message: "actor_id already registered: $id" }
+    }
+    if e.handle_to_actor_id.contains(norm_handle) {
+        fail fabushi_core.FabushiError.Validation { message: "handle already taken: @$norm_handle" }
+    }
+    let name = if display_name.trim().is_empty() { norm_handle.clone() } else { display_name.trim() }
+    let initial_trust = if verified { 0.80f64 } else { 0.50f64 }
+    let actor = CommunityActor {
+        actor_id: id.clone(),
+        handle: norm_handle.clone(),
+        display_name: name,
+        kind,
+        karma: 0i64,
+        trust_score: initial_trust,
+        verified,
+        created_at_ms: now_ms,
+    }
+    e.actors.insert(id.clone(), actor.clone())
+    e.handle_to_actor_id.insert(norm_handle, id.clone())
+    e.interest_profiles.insert(id.clone(), UserInterestProfile.new(id))
+    actor
+}
+
+/// Registers a Bot actor linked to an owning human actor.
+pub fn CommunityEngine.register_bot(
+    mut e: CommunityEngine,
+    actor_id: str,
+    handle: str,
+    display_name: str,
+    owner_id: str,
+    verified: bool,
+    now_ms: i64,
+) -> CommunityActor fails { fabushi_core.FabushiError } {
+    if !owner_id.is_empty() && !e.actors.contains(owner_id) {
+        fail fabushi_core.FabushiError.NotFound { resource: "actor:$owner_id" }
+    }
+    let actor = e.register_actor(actor_id, handle, display_name, .Bot, verified, now_ms)?
+    let mut_actor = match e.actors.remove(actor.actor_id) {
+        .Some(a) => a,
+        .None => return actor,
+    }
+    mut_actor.bot_owner_id = if owner_id.is_empty() { .None } else { .Some(owner_id.clone()) }
+    e.actors.insert(mut_actor.actor_id.clone(), mut_actor.clone())
+    mut_actor
+}
+
+pub fn CommunityEngine.get_actor(e: CommunityEngine, actor_id: str) -> Option<CommunityActor> {
+    e.actors.lookup(actor_id)
+}
+
+pub fn CommunityEngine.set_actor_trust(mut e: CommunityEngine, actor_id: str, trust_score: f64) -> bool {
+    let actor = match e.actors.remove(actor_id) {
+        .Some(a) => a,
+        .None => return false,
+    }
+    let safe = if std.f64.is_nan(trust_score) { 0.5f64 } else { std.f64.clamp(trust_score, 0.0f64, 1.0f64) }
+    actor.trust_score = safe
+    e.actors.insert(actor_id.clone(), move actor)
+    true
+}
+
+pub fn CommunityEngine.set_algo_prefs(mut e: CommunityEngine, actor_id: str, prefs: AlgoPrefs) {
+    e.algo_prefs.insert(actor_id.clone(), prefs.clone())
+}
+
+pub fn CommunityEngine.get_interest_profile(e: CommunityEngine, actor_id: str) -> Option<UserInterestProfile> {
+    e.interest_profiles.lookup(actor_id)
+}
+
+// --- Social Graph: Follow / Mute / Block ---
+
+pub fn CommunityEngine.follow(
+    mut e: CommunityEngine,
+    follower_id: str,
+    target_id: str,
+) -> bool fails { fabushi_core.FabushiError } {
+    if follower_id == target_id {
+        fail fabushi_core.FabushiError.Validation { message: "actor cannot follow self" }
+    }
+    if !e.actors.contains(follower_id) {
+        fail fabushi_core.FabushiError.NotFound { resource: "actor:$follower_id" }
+    }
+    if !e.actors.contains(target_id) {
+        fail fabushi_core.FabushiError.NotFound { resource: "actor:$target_id" }
+    }
+    if has_edge(e.blocks, target_id, follower_id) || has_edge(e.blocks, follower_id, target_id) {
+        fail fabushi_core.FabushiError.PermissionDenied { message: "follow blocked by block relationship" }
+    }
+    insert_edge(mut e.follows, follower_id, target_id)
+}
+
+pub fn CommunityEngine.unfollow(mut e: CommunityEngine, follower_id: str, target_id: str) -> bool {
+    remove_edge(mut e.follows, follower_id, target_id)
+}
+
+pub fn CommunityEngine.is_following(e: CommunityEngine, follower_id: str, target_id: str) -> bool {
+    has_edge(e.follows, follower_id, target_id)
+}
+
+pub fn CommunityEngine.mute_actor(
+    mut e: CommunityEngine,
+    actor_id: str,
+    target_id: str,
+) -> bool fails { fabushi_core.FabushiError } {
+    if actor_id == target_id {
+        fail fabushi_core.FabushiError.Validation { message: "actor cannot mute self" }
+    }
+    if !e.actors.contains(actor_id) {
+        fail fabushi_core.FabushiError.NotFound { resource: "actor:$actor_id" }
+    }
+    if !e.actors.contains(target_id) {
+        fail fabushi_core.FabushiError.NotFound { resource: "actor:$target_id" }
+    }
+    insert_edge(mut e.mutes, actor_id, target_id)
+}
+
+pub fn CommunityEngine.unmute_actor(mut e: CommunityEngine, actor_id: str, target_id: str) -> bool {
+    remove_edge(mut e.mutes, actor_id, target_id)
+}
+
+pub fn CommunityEngine.is_muted(e: CommunityEngine, actor_id: str, target_id: str) -> bool {
+    has_edge(e.mutes, actor_id, target_id)
+}
+
+pub fn CommunityEngine.block_actor(
+    mut e: CommunityEngine,
+    actor_id: str,
+    target_id: str,
+) -> bool fails { fabushi_core.FabushiError } {
+    if actor_id == target_id {
+        fail fabushi_core.FabushiError.Validation { message: "actor cannot block self" }
+    }
+    if !e.actors.contains(actor_id) {
+        fail fabushi_core.FabushiError.NotFound { resource: "actor:$actor_id" }
+    }
+    if !e.actors.contains(target_id) {
+        fail fabushi_core.FabushiError.NotFound { resource: "actor:$target_id" }
+    }
+    // Sever any mutual follow edges when a block is installed.
+    let _ = remove_edge(mut e.follows, actor_id, target_id)
+    let _ = remove_edge(mut e.follows, target_id, actor_id)
+    insert_edge(mut e.blocks, actor_id, target_id)
+}
+
+pub fn CommunityEngine.unblock_actor(mut e: CommunityEngine, actor_id: str, target_id: str) -> bool {
+    remove_edge(mut e.blocks, actor_id, target_id)
+}
+
+pub fn CommunityEngine.is_blocked(e: CommunityEngine, actor_id: str, target_id: str) -> bool {
+    has_edge(e.blocks, actor_id, target_id)
+}
+
+// --- Communities & Markdown Wiki ---
+
+pub fn CommunityEngine.create_community(
+    mut e: CommunityEngine,
+    creator_id: str,
+    slug: str,
+    title: str,
+    description: str,
+    wiki_md: str,
+    now_ms: i64,
+) -> CommunityGroup fails { fabushi_core.FabushiError } {
+    if !e.actors.contains(creator_id) {
+        fail fabushi_core.FabushiError.NotFound { resource: "actor:$creator_id" }
+    }
+    let norm = normalize_slug(slug)
+    if norm.is_empty() || title.trim().is_empty() {
+        fail fabushi_core.FabushiError.Validation { message: "community slug and title must be non-empty" }
+    }
+    if e.communities.contains(norm) {
+        fail fabushi_core.FabushiError.Validation { message: "community already exists: $norm" }
+    }
+    let group = CommunityGroup {
+        slug: norm.clone(),
+        title: title.trim(),
+        description: description.trim(),
+        member_count: 1u64,
+        wiki_md: wiki_md.clone(),
+        creator_id: creator_id.clone(),
+        created_at_ms: now_ms,
+    }
+    e.communities.insert(norm.clone(), group.clone())
+    let _ = insert_edge(mut e.memberships, creator_id, norm)
+    group
+}
+
+pub fn CommunityEngine.join_community(
+    mut e: CommunityEngine,
+    actor_id: str,
+    slug: str,
+) -> bool fails { fabushi_core.FabushiError } {
+    if !e.actors.contains(actor_id) {
+        fail fabushi_core.FabushiError.NotFound { resource: "actor:$actor_id" }
+    }
+    let norm = normalize_slug(slug)
+    let group = match e.communities.remove(norm) {
+        .Some(g) => g,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "community:$slug" },
+    }
+    let added = insert_edge(mut e.memberships, actor_id, norm)
+    if added {
+        group.member_count += 1u64
+    }
+    e.communities.insert(norm, move group)
+    added
+}
+
+pub fn CommunityEngine.leave_community(mut e: CommunityEngine, actor_id: str, slug: str) -> bool {
+    let norm = normalize_slug(slug)
+    let group = match e.communities.remove(norm) {
+        .Some(g) => g,
+        .None => return false,
+    }
+    let removed = remove_edge(mut e.memberships, actor_id, norm)
+    if removed && group.member_count > 0u64 {
+        group.member_count -= 1u64
+    }
+    e.communities.insert(norm, move group)
+    removed
+}
+
+pub fn CommunityEngine.is_member(e: CommunityEngine, actor_id: str, slug: str) -> bool {
+    has_edge(e.memberships, actor_id, normalize_slug(slug))
+}
+
+pub fn CommunityEngine.update_community_wiki(
+    mut e: CommunityEngine,
+    slug: str,
+    wiki_md: str,
+) -> CommunityGroup fails { fabushi_core.FabushiError } {
+    let norm = normalize_slug(slug)
+    let group = match e.communities.remove(norm) {
+        .Some(g) => g,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "community:$slug" },
+    }
+    group.wiki_md = wiki_md.clone()
+    e.communities.insert(norm, group.clone())
+    group
+}
+
+pub fn CommunityEngine.get_community(e: CommunityEngine, slug: str) -> Option<CommunityGroup> {
+    e.communities.lookup(normalize_slug(slug))
+}
+
+// --- Bot Loop-Hop Guard & Cooldown Gate ---
+
+/// Evaluates whether a Bot actor is allowed to post or reply given the parent chain's `incoming_hop`
+/// and the bot's per-bot cooldown window. Human actors always pass.
+pub fn CommunityEngine.check_bot_guard(
+    e: CommunityEngine,
+    actor_id: str,
+    incoming_hop: u32,
+    now_ms: i64,
+) -> BotActionDecision {
+    let actor = match e.actors.get_view(actor_id) {
+        .Some(a) => a,
+        .None => return BotActionDecision { allowed: false, reason: "actor_not_found", retry_after_ms: 0i64 },
+    }
+    if actor.kind != .Bot {
+        return BotActionDecision { allowed: true }
+    }
+    let next_hop = incoming_hop + 1u32
+    if next_hop > e.max_bot_hops {
+        return BotActionDecision {
+            allowed: false,
+            reason: "bot_hop_limit_exceeded",
+            retry_after_ms: 0i64,
+        }
+    }
+    if e.bot_cooldown_ms > 0i64 {
+        if e.bot_last_action_ms.get_view(actor_id) is .Some(last_ms) {
+            let earliest = last_ms + e.bot_cooldown_ms
+            if now_ms < earliest {
+                return BotActionDecision {
+                    allowed: false,
+                    reason: "bot_cooldown_active",
+                    retry_after_ms: earliest - now_ms,
+                }
+            }
+        }
+    }
+    BotActionDecision { allowed: true }
+}
+
+// --- AutoMod Duplicate & Spam Screening ---
+
+/// Runs deterministic pure-Blood AutoMod spam screening (near-duplicate trigram Jaccard check,
+/// excessive link spam, and character-flood detection).
+pub fn CommunityEngine.check_automod(
+    e: CommunityEngine,
+    author_id: str,
+    text: str,
+) -> AutoModVerdict {
+    let best_sim = 0.0f64
+    let dup_id: Option<str> = .None
+    if e.recent_actor_texts.get_view(author_id) is .Some(history) {
+        for i in 0u64..history.len() {
+            let sim = trigram_jaccard_similarity(text, history[i].text)
+            if sim > best_sim {
+                best_sim = sim
+                dup_id = .Some(history[i].content_id.clone())
+            }
+        }
+    }
+    if best_sim >= e.spam_threshold {
+        return AutoModVerdict {
+            allowed: false,
+            spam_score: best_sim,
+            duplicate_of: dup_id,
+            recommended_visibility: .Quarantined,
+            reason: "automod_duplicate_spam",
+        }
+    }
+
+    let link_count = count_http_links(text)
+    if link_count >= DEFAULT_AUTOMOD_LINK_LIMIT {
+        let score = std.f64.clamp(0.75f64 + 0.05f64 * (link_count - DEFAULT_AUTOMOD_LINK_LIMIT).to_f64(), 0.75f64, 1.0f64)
+        return AutoModVerdict {
+            allowed: false,
+            spam_score: score,
+            duplicate_of: .None,
+            recommended_visibility: .Quarantined,
+            reason: "automod_excessive_links",
+        }
+    }
+
+    let run = max_repeated_char_run(text)
+    if run >= DEFAULT_CHAR_FLOOD_LIMIT {
+        return AutoModVerdict {
+            allowed: false,
+            spam_score: 0.90f64,
+            duplicate_of: .None,
+            recommended_visibility: .Quarantined,
+            reason: "automod_char_flood",
+        }
+    }
+
+    AutoModVerdict {
+        allowed: true,
+        spam_score: best_sim,
+        duplicate_of: .None,
+        recommended_visibility: .Public,
+        reason: "",
+    }
+}
+
+// --- Post Creation & Materialized-Path Comments ---
+
+/// Creates a post in `community_slug`, automatically extracts `#hashtags`, enforces Bot cooldowns,
+/// screens with AutoMod (quarantining and queueing flagged posts), and updates author interests.
+pub fn CommunityEngine.create_post(
+    mut e: CommunityEngine,
+    community_slug: str,
+    author_id: str,
+    title: str,
+    body: str,
+    tags: Vec<str>,
+    now_ms: i64,
+) -> CommunityPost fails { fabushi_core.FabushiError } {
+    let actor = match e.actors.lookup(author_id) {
+        .Some(a) => a,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "actor:$author_id" },
+    }
+    if actor.suspended {
+        fail fabushi_core.FabushiError.PermissionDenied { message: "actor is suspended" }
+    }
+    let norm_slug = normalize_slug(community_slug)
+    let group = match e.communities.get_view(norm_slug) {
+        .Some(g) => g,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "community:$community_slug" },
+    }
+    if group.visibility == .Removed {
+        fail fabushi_core.FabushiError.PermissionDenied { message: "community has been removed" }
+    }
+    let clean_title = title.trim()
+    if clean_title.is_empty() {
+        fail fabushi_core.FabushiError.Validation { message: "post title must be non-empty" }
+    }
+
+    if actor.kind == .Bot {
+        let decision = e.check_bot_guard(author_id, 0u32, now_ms)
+        if !decision.allowed {
+            if decision.retry_after_ms > 0i64 {
+                let secs = ((decision.retry_after_ms + 999i64) / 1000i64).to_u64()
+                fail fabushi_core.FabushiError.RateLimited {
+                    retry_after_secs: std.num.max(secs, 1u64),
+                    limit_name: "bot_cooldown",
+                }
+            }
+            fail fabushi_core.FabushiError.GuardrailBlocked {
+                code: decision.reason,
+                message: "Bot post blocked by guardrail",
+            }
+        }
+    }
+
+    let combined_text = "$clean_title $body"
+    let verdict = e.check_automod(author_id, combined_text)
+    let all_tags = merge_tags(tags, clean_title, body)
+
+    let seq = e.next_post_seq
+    e.next_post_seq += 1u64
+    let post_id = "post-$seq"
+    let hop = if actor.kind == .Bot { 1u32 } else { 0u32 }
+    let vis = if verdict.allowed { VisibilityState.Public } else { verdict.recommended_visibility }
+
+    let post = CommunityPost {
+        id: post_id.clone(),
+        community_slug: norm_slug,
+        author_id: author_id.clone(),
+        title: clean_title,
+        body: body.clone(),
+        tags: all_tags,
+        created_at_ms: now_ms,
+        visibility: vis,
+        bot_hop_count: hop,
+    }
+    e.posts.insert(post_id.clone(), post.clone())
+    e.post_order.push(post_id.clone())
+    e.post_comments.insert(post_id.clone(), [])
+    record_actor_text(mut e, author_id, post_id, combined_text)
+
+    if actor.kind == .Bot {
+        e.bot_last_action_ms.insert(author_id.clone(), now_ms)
+    }
+    if !verdict.allowed {
+        let _ = enqueue_mod_item(
+            mut e,
+            .Post,
+            post_id,
+            "system:automod",
+            verdict.reason,
+            true,
+            verdict.spam_score,
+            vis,
+            now_ms,
+        )
+    } else {
+        record_interest_signal(mut e, author_id, combined_text, 0.8f64, now_ms)
+    }
+    post
+}
+
+pub fn CommunityEngine.get_post(e: CommunityEngine, post_id: str) -> Option<CommunityPost> {
+    e.posts.lookup(post_id)
+}
+
+/// Creates a top-level or nested reply comment with lexicographically sortable materialized `path`
+/// (`000001`, `000001.000002`, ...) and enforces Bot loop-hop (`DEFAULT_MAX_BOT_HOPS`) & cooldown guards.
+pub fn CommunityEngine.create_comment(
+    mut e: CommunityEngine,
+    post_id: str,
+    author_id: str,
+    parent_id: Option<str>,
+    body: str,
+    now_ms: i64,
+) -> CommunityComment fails { fabushi_core.FabushiError } {
+    let actor = match e.actors.lookup(author_id) {
+        .Some(a) => a,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "actor:$author_id" },
+    }
+    if actor.suspended {
+        fail fabushi_core.FabushiError.PermissionDenied { message: "actor is suspended" }
+    }
+    let post = match e.posts.lookup(post_id) {
+        .Some(p) => p,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "post:$post_id" },
+    }
+    if post.visibility == .Removed {
+        fail fabushi_core.FabushiError.PermissionDenied { message: "cannot comment on removed post" }
+    }
+    if has_edge(e.blocks, post.author_id, author_id) {
+        fail fabushi_core.FabushiError.PermissionDenied { message: "comment blocked by post author" }
+    }
+    let clean_body = body.trim()
+    if clean_body.is_empty() {
+        fail fabushi_core.FabushiError.Validation { message: "comment body must be non-empty" }
+    }
+
+    let parent_hop = post.bot_hop_count
+    let depth = 0u32
+    let parent_path = ""
+    let resolved_parent: Option<str> = .None
+    if parent_id is .Some(pid) {
+        let parent = match e.comments.lookup(pid) {
+            .Some(c) => c,
+            .None => fail fabushi_core.FabushiError.NotFound { resource: "comment:$pid" },
+        }
+        if parent.post_id != post_id {
+            fail fabushi_core.FabushiError.Validation { message: "parent comment belongs to a different post" }
+        }
+        if parent.depth >= DEFAULT_MAX_COMMENT_DEPTH {
+            fail fabushi_core.FabushiError.Validation { message: "maximum comment nesting depth reached" }
+        }
+        depth = parent.depth + 1u32
+        parent_path = parent.path.clone()
+        parent_hop = parent.bot_hop_count
+        resolved_parent = .Some(pid.clone())
+    }
+
+    // Enforce Bot loop-hop guard and per-bot cooldown; human participation resets the hop chain.
+    let new_hop = if actor.kind == .Bot {
+        let decision = e.check_bot_guard(author_id, parent_hop, now_ms)
+        if !decision.allowed {
+            if decision.retry_after_ms > 0i64 {
+                let secs = ((decision.retry_after_ms + 999i64) / 1000i64).to_u64()
+                fail fabushi_core.FabushiError.RateLimited {
+                    retry_after_secs: std.num.max(secs, 1u64),
+                    limit_name: "bot_cooldown",
+                }
+            }
+            fail fabushi_core.FabushiError.GuardrailBlocked {
+                code: decision.reason,
+                message: "Bot comment chain exceeded maximum hop depth (${e.max_bot_hops})",
+            }
+        }
+        parent_hop + 1u32
+    } else {
+        0u32
+    }
+
+    let verdict = e.check_automod(author_id, clean_body)
+    let vis = if verdict.allowed { VisibilityState.Public } else { verdict.recommended_visibility }
+
+    let seq = e.next_comment_seq
+    e.next_comment_seq += 1u64
+    let comment_id = "cmt-$seq"
+    let seg = pad_segment_6(seq)
+    let path = if parent_path.is_empty() { seg } else { "$parent_path.$seg" }
+
+    let comment = CommunityComment {
+        id: comment_id.clone(),
+        post_id: post_id.clone(),
+        author_id: author_id.clone(),
+        parent_id: resolved_parent,
+        path,
+        depth,
+        body: clean_body.clone(),
+        created_at_ms: now_ms,
+        visibility: vis,
+        bot_hop_count: new_hop,
+    }
+    e.comments.insert(comment_id.clone(), comment.clone())
+    e.post_comments.push_entry(post_id.clone(), comment_id.clone())
+
+    // Increment post comment_count.
+    if e.posts.remove(post_id) is .Some(mut_post) {
+        mut_post.comment_count += 1u64
+        e.posts.insert(post_id.clone(), move mut_post)
+    }
+
+    record_actor_text(mut e, author_id, comment_id, clean_body)
+    if actor.kind == .Bot {
+        e.bot_last_action_ms.insert(author_id.clone(), now_ms)
+    }
+    if !verdict.allowed {
+        let _ = enqueue_mod_item(
+            mut e,
+            .Comment,
+            comment_id,
+            "system:automod",
+            verdict.reason,
+            true,
+            verdict.spam_score,
+            vis,
+            now_ms,
+        )
+    } else {
+        record_interest_signal(mut e, author_id, "${post.title} $clean_body", 0.5f64, now_ms)
+    }
+    comment
+}
+
+pub fn CommunityEngine.get_comment(e: CommunityEngine, comment_id: str) -> Option<CommunityComment> {
+    e.comments.lookup(comment_id)
+}
+
+/// Returns all comments for `post_id` ordered in pre-order DFS thread order via materialized `path`.
+pub fn CommunityEngine.list_comments_tree(
+    e: CommunityEngine,
+    post_id: str,
+    include_hidden: bool,
+) -> Vec<CommunityComment> {
+    let ids = match e.post_comments.get_view(post_id) {
+        .Some(v) => v,
+        .None => return [],
+    }
+    let out: Vec<CommunityComment> = []
+    for i in 0u64..ids.len() {
+        if e.comments.lookup(ids[i]) is .Some(c) {
+            if include_hidden || c.visibility.is_feed_visible() {
+                out.push(move c)
+            }
+        }
+    }
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+/// Returns `root_comment_id` and all nested descendants using materialized-path prefix matching.
+pub fn CommunityEngine.list_comment_subtree(
+    e: CommunityEngine,
+    post_id: str,
+    root_comment_id: str,
+) -> Vec<CommunityComment> {
+    let root = match e.comments.lookup(root_comment_id) {
+        .Some(c) => c,
+        .None => return [],
+    }
+    if root.post_id != post_id {
+        return []
+    }
+    let prefix = "${root.path}."
+    let ids = match e.post_comments.get_view(post_id) {
+        .Some(v) => v,
+        .None => return [],
+    }
+    let out: Vec<CommunityComment> = []
+    for i in 0u64..ids.len() {
+        if e.comments.lookup(ids[i]) is .Some(c) {
+            if c.path == root.path || c.path.starts_with(prefix) {
+                out.push(move c)
+            }
+        }
+    }
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+// --- Engagement: Vote / Like / Repost / Bookmark / Award / Pin ---
+
+/// Casts, flips, or clears a Reddit-style vote on a post, updating karma and voter interest vector.
+pub fn CommunityEngine.vote_post(
+    mut e: CommunityEngine,
+    actor_id: str,
+    post_id: str,
+    direction: VoteDirection,
+    now_ms: i64,
+) -> CommunityPost fails { fabushi_core.FabushiError } {
+    if !e.actors.contains(actor_id) {
+        fail fabushi_core.FabushiError.NotFound { resource: "actor:$actor_id" }
+    }
+    let post = match e.posts.remove(post_id) {
+        .Some(p) => p,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "post:$post_id" },
+    }
+    let key = "$actor_id:$post_id"
+    let prev = match e.post_votes.lookup(key) {
+        .Some(v) => v,
+        .None => VoteDirection.None,
+    }
+    if prev == direction {
+        e.posts.insert(post_id.clone(), post.clone())
+        return post
+    }
+
+    let karma_delta = 0i64
+    match prev {
+        .Up => {
+            if post.upvotes > 0u64 { post.upvotes -= 1u64 }
+            karma_delta -= 1i64
+        }
+        .Down => {
+            if post.downvotes > 0u64 { post.downvotes -= 1u64 }
+            karma_delta += 1i64
+        }
+        .None => (),
+    }
+    match direction {
+        .Up => {
+            post.upvotes += 1u64
+            karma_delta += 1i64
+            e.post_votes.insert(key, .Up)
+        }
+        .Down => {
+            post.downvotes += 1u64
+            karma_delta -= 1i64
+            e.post_votes.insert(key, .Down)
+        }
+        .None => {
+            let _ = e.post_votes.remove(key)
+        }
+    }
+
+    let author = post.author_id.clone()
+    let signal_text = "${post.title} ${post.body}"
+    e.posts.insert(post_id.clone(), post.clone())
+    adjust_actor_karma(mut e, author, karma_delta)
+
+    match direction {
+        .Up => record_interest_signal(mut e, actor_id, signal_text, 0.75f64, now_ms),
+        .Down => record_interest_signal(mut e, actor_id, signal_text, -0.35f64, now_ms),
+        .None => (),
+    }
+    post
+}
+
+/// Casts, flips, or clears a vote on a comment and updates author karma.
+pub fn CommunityEngine.vote_comment(
+    mut e: CommunityEngine,
+    actor_id: str,
+    comment_id: str,
+    direction: VoteDirection,
+) -> CommunityComment fails { fabushi_core.FabushiError } {
+    if !e.actors.contains(actor_id) {
+        fail fabushi_core.FabushiError.NotFound { resource: "actor:$actor_id" }
+    }
+    let comment = match e.comments.remove(comment_id) {
+        .Some(c) => c,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "comment:$comment_id" },
+    }
+    let key = "$actor_id:$comment_id"
+    let prev = match e.comment_votes.lookup(key) {
+        .Some(v) => v,
+        .None => VoteDirection.None,
+    }
+    if prev == direction {
+        e.comments.insert(comment_id.clone(), comment.clone())
+        return comment
+    }
+    let karma_delta = 0i64
+    match prev {
+        .Up => {
+            if comment.upvotes > 0u64 { comment.upvotes -= 1u64 }
+            karma_delta -= 1i64
+        }
+        .Down => {
+            if comment.downvotes > 0u64 { comment.downvotes -= 1u64 }
+            karma_delta += 1i64
+        }
+        .None => (),
+    }
+    match direction {
+        .Up => {
+            comment.upvotes += 1u64
+            karma_delta += 1i64
+            e.comment_votes.insert(key, .Up)
+        }
+        .Down => {
+            comment.downvotes += 1u64
+            karma_delta -= 1i64
+            e.comment_votes.insert(key, .Down)
+        }
+        .None => {
+            let _ = e.comment_votes.remove(key)
+        }
+    }
+    let author = comment.author_id.clone()
+    e.comments.insert(comment_id.clone(), comment.clone())
+    adjust_actor_karma(mut e, author, karma_delta)
+    comment
+}
+
+/// Toggles an X-style like on a post. Returns `true` if now liked, `false` if unliked.
+pub fn CommunityEngine.toggle_like_post(
+    mut e: CommunityEngine,
+    actor_id: str,
+    post_id: str,
+    now_ms: i64,
+) -> bool fails { fabushi_core.FabushiError } {
+    if !e.actors.contains(actor_id) {
+        fail fabushi_core.FabushiError.NotFound { resource: "actor:$actor_id" }
+    }
+    let post = match e.posts.remove(post_id) {
+        .Some(p) => p,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "post:$post_id" },
+    }
+    let key = "$actor_id:$post_id"
+    let now_liked = if e.post_likes.contains(key) {
+        let _ = e.post_likes.remove(key)
+        if post.likes > 0u64 { post.likes -= 1u64 }
+        false
+    } else {
+        let _ = e.post_likes.insert(key)
+        post.likes += 1u64
+        true
+    }
+    let signal_text = "${post.title} ${post.body}"
+    e.posts.insert(post_id.clone(), move post)
+    if now_liked {
+        record_interest_signal(mut e, actor_id, signal_text, 0.65f64, now_ms)
+    }
+    now_liked
+}
+
+/// Toggles a like on a comment. Returns `true` if now liked.
+pub fn CommunityEngine.toggle_like_comment(
+    mut e: CommunityEngine,
+    actor_id: str,
+    comment_id: str,
+) -> bool fails { fabushi_core.FabushiError } {
+    if !e.actors.contains(actor_id) {
+        fail fabushi_core.FabushiError.NotFound { resource: "actor:$actor_id" }
+    }
+    let comment = match e.comments.remove(comment_id) {
+        .Some(c) => c,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "comment:$comment_id" },
+    }
+    let key = "$actor_id:$comment_id"
+    let now_liked = if e.comment_likes.contains(key) {
+        let _ = e.comment_likes.remove(key)
+        if comment.likes > 0u64 { comment.likes -= 1u64 }
+        false
+    } else {
+        let _ = e.comment_likes.insert(key)
+        comment.likes += 1u64
+        true
+    }
+    e.comments.insert(comment_id.clone(), move comment)
+    now_liked
+}
+
+/// Idempotently reposts (retweets) a post for `actor_id`. Returns `true` on first repost.
+pub fn CommunityEngine.repost_post(
+    mut e: CommunityEngine,
+    actor_id: str,
+    post_id: str,
+    now_ms: i64,
+) -> bool fails { fabushi_core.FabushiError } {
+    if !e.actors.contains(actor_id) {
+        fail fabushi_core.FabushiError.NotFound { resource: "actor:$actor_id" }
+    }
+    let post = match e.posts.remove(post_id) {
+        .Some(p) => p,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "post:$post_id" },
+    }
+    let key = "$actor_id:$post_id"
+    if e.post_reposts.contains(key) {
+        e.posts.insert(post_id.clone(), move post)
+        return false
+    }
+    let _ = e.post_reposts.insert(key)
+    post.reposts += 1u64
+    let author = post.author_id.clone()
+    let signal_text = "${post.title} ${post.body}"
+    e.posts.insert(post_id.clone(), move post)
+    adjust_actor_karma(mut e, author, 2i64)
+    record_interest_signal(mut e, actor_id, signal_text, 0.90f64, now_ms)
+    true
+}
+
+/// Toggles a private bookmark for `actor_id` on `post_id`. Returns `true` if now bookmarked.
+pub fn CommunityEngine.toggle_bookmark(
+    mut e: CommunityEngine,
+    actor_id: str,
+    post_id: str,
+) -> bool fails { fabushi_core.FabushiError } {
+    if !e.actors.contains(actor_id) {
+        fail fabushi_core.FabushiError.NotFound { resource: "actor:$actor_id" }
+    }
+    let post = match e.posts.remove(post_id) {
+        .Some(p) => p,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "post:$post_id" },
+    }
+    let now_saved = if has_edge(e.bookmarks, actor_id, post_id) {
+        let _ = remove_edge(mut e.bookmarks, actor_id, post_id)
+        if post.bookmarks > 0u64 { post.bookmarks -= 1u64 }
+        false
+    } else {
+        let _ = insert_edge(mut e.bookmarks, actor_id, post_id)
+        post.bookmarks += 1u64
+        true
+    }
+    e.posts.insert(post_id.clone(), move post)
+    now_saved
+}
+
+pub fn CommunityEngine.get_bookmarks(e: CommunityEngine, actor_id: str) -> Vec<CommunityPost> {
+    let set = match e.bookmarks.get_view(actor_id) {
+        .Some(s) => s,
+        .None => return [],
+    }
+    let out: Vec<CommunityPost> = []
+    let ids = set.items_view()
+    for i in 0u64..ids.len() {
+        if e.posts.lookup(ids[i]) is .Some(p) {
+            if p.visibility.is_direct_accessible() {
+                out.push(move p)
+            }
+        }
+    }
+    out
+}
+
+/// Grants a Reddit-style award badge to a post, incrementing `award_count` and author karma.
+pub fn CommunityEngine.award_post(
+    mut e: CommunityEngine,
+    actor_id: str,
+    post_id: str,
+    award_label: str,
+) -> CommunityPost fails { fabushi_core.FabushiError } {
+    if !e.actors.contains(actor_id) {
+        fail fabushi_core.FabushiError.NotFound { resource: "actor:$actor_id" }
+    }
+    if award_label.trim().is_empty() {
+        fail fabushi_core.FabushiError.Validation { message: "award label must be non-empty" }
+    }
+    let post = match e.posts.remove(post_id) {
+        .Some(p) => p,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "post:$post_id" },
+    }
+    post.award_count += 1u64
+    let author = post.author_id.clone()
+    e.posts.insert(post_id.clone(), post.clone())
+    e.post_awards.push_entry(post_id.clone(), "$actor_id:${award_label.trim()}")
+    adjust_actor_karma(mut e, author, 5i64)
+    post
+}
+
+pub fn CommunityEngine.pin_post(
+    mut e: CommunityEngine,
+    post_id: str,
+    pinned: bool,
+) -> CommunityPost fails { fabushi_core.FabushiError } {
+    let post = match e.posts.remove(post_id) {
+        .Some(p) => p,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "post:$post_id" },
+    }
+    post.pinned = pinned
+    e.posts.insert(post_id.clone(), post.clone())
+    post
+}
+
+// --- Unified VisibilityState Moderation & Mod Queue ---
+
+pub fn CommunityEngine.set_post_visibility(
+    mut e: CommunityEngine,
+    post_id: str,
+    visibility: VisibilityState,
+) -> CommunityPost fails { fabushi_core.FabushiError } {
+    let post = match e.posts.remove(post_id) {
+        .Some(p) => p,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "post:$post_id" },
+    }
+    post.visibility = visibility
+    e.posts.insert(post_id.clone(), post.clone())
+    post
+}
+
+pub fn CommunityEngine.set_comment_visibility(
+    mut e: CommunityEngine,
+    comment_id: str,
+    visibility: VisibilityState,
+) -> CommunityComment fails { fabushi_core.FabushiError } {
+    let comment = match e.comments.remove(comment_id) {
+        .Some(c) => c,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "comment:$comment_id" },
+    }
+    comment.visibility = visibility
+    e.comments.insert(comment_id.clone(), comment.clone())
+    comment
+}
+
+pub fn CommunityEngine.set_community_visibility(
+    mut e: CommunityEngine,
+    slug: str,
+    visibility: VisibilityState,
+) -> CommunityGroup fails { fabushi_core.FabushiError } {
+    let norm = normalize_slug(slug)
+    let group = match e.communities.remove(norm) {
+        .Some(g) => g,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "community:$slug" },
+    }
+    group.visibility = visibility
+    e.communities.insert(norm, group.clone())
+    group
+}
+
+/// Files a user report into the unified moderation queue.
+pub fn CommunityEngine.report_content(
+    mut e: CommunityEngine,
+    reporter_id: str,
+    target_kind: ModTargetKind,
+    target_id: str,
+    reason: str,
+    now_ms: i64,
+) -> ModQueueItem fails { fabushi_core.FabushiError } {
+    if !e.actors.contains(reporter_id) {
+        fail fabushi_core.FabushiError.NotFound { resource: "actor:$reporter_id" }
+    }
+    if reason.trim().is_empty() {
+        fail fabushi_core.FabushiError.Validation { message: "report reason must be non-empty" }
+    }
+    let exists = match target_kind {
+        .Post => e.posts.contains(target_id),
+        .Comment => e.comments.contains(target_id),
+        .Actor => e.actors.contains(target_id),
+        .Community => e.communities.contains(normalize_slug(target_id)),
+    }
+    if !exists {
+        fail fabushi_core.FabushiError.NotFound { resource: "mod_target:$target_id" }
+    }
+    enqueue_mod_item(
+        mut e,
+        target_kind,
+        target_id,
+        reporter_id,
+        reason.trim(),
+        false,
+        0.0f64,
+        .Public,
+        now_ms,
+    )
+}
+
+/// Resolves a moderation queue item and applies the resulting `VisibilityState` atomically.
+pub fn CommunityEngine.resolve_mod_item(
+    mut e: CommunityEngine,
+    item_id: str,
+    reviewer_id: str,
+    status: ModQueueStatus,
+    visibility: VisibilityState,
+    note: str,
+    now_ms: i64,
+) -> ModQueueItem fails { fabushi_core.FabushiError } {
+    if !e.actors.contains(reviewer_id) {
+        fail fabushi_core.FabushiError.NotFound { resource: "actor:$reviewer_id" }
+    }
+    let item = match e.mod_queue.remove(item_id) {
+        .Some(m) => m,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "mod_item:$item_id" },
+    }
+    match item.target_kind {
+        .Post => {
+            let _ = e.set_post_visibility(item.target_id, visibility)?
+        }
+        .Comment => {
+            let _ = e.set_comment_visibility(item.target_id, visibility)?
+        }
+        .Community => {
+            let _ = e.set_community_visibility(item.target_id, visibility)?
+        }
+        .Actor => {
+            if e.actors.remove(item.target_id) is .Some(actor) {
+                actor.suspended = visibility == .Removed || visibility == .Quarantined
+                e.actors.insert(item.target_id.clone(), move actor)
+            }
+        }
+    }
+    item.status = status
+    item.assigned_visibility = visibility
+    item.reviewer_id = .Some(reviewer_id.clone())
+    item.resolution_note = note.trim()
+    item.resolved_at_ms = now_ms
+    e.mod_queue.insert(item_id.clone(), item.clone())
+    item
+}
+
+pub fn CommunityEngine.pending_mod_queue(e: CommunityEngine) -> Vec<ModQueueItem> {
+    let out: Vec<ModQueueItem> = []
+    for i in 0u64..e.mod_queue_order.len() {
+        if e.mod_queue.lookup(e.mod_queue_order[i]) is .Some(item) {
+            if item.status == .Pending {
+                out.push(move item)
+            }
+        }
+    }
+    out
+}
+
+// --- Feeds, Trending Hashtags, and Search ---
+
+/// Generates a personalized 5-stage Moments For-You feed with MMR diversity for `viewer_id`.
+pub fn CommunityEngine.for_you_feed(
+    e: CommunityEngine,
+    viewer_id: str,
+    now_ms: i64,
+    limit: u64,
+) -> Vec<ScoredPost> {
+    let ctx = ForYouContext.new(viewer_id, now_ms)
+    if e.interest_profiles.get_view(viewer_id) is .Some(prof) {
+        ctx.interest_vec = prof.vector
+    }
+    if e.algo_prefs.lookup(viewer_id) is .Some(prefs) {
+        ctx.prefs = move prefs
+    }
+    if e.follows.lookup(viewer_id) is .Some(s) {
+        ctx.followed_actors = move s
+    }
+    if e.memberships.lookup(viewer_id) is .Some(s) {
+        ctx.joined_communities = move s
+    }
+    if e.mutes.lookup(viewer_id) is .Some(s) {
+        ctx.muted_actors = move s
+    }
+    if e.blocks.lookup(viewer_id) is .Some(s) {
+        ctx.blocked_actors = move s
+    }
+    let actor_keys = e.actors.keys_view()
+    for i in 0u64..actor_keys.len() {
+        let aid = actor_keys[i]
+        if e.actors.get_view(aid) is .Some(a) {
+            ctx.author_kinds.insert(aid.clone(), a.kind)
+            ctx.author_trust.insert(aid.clone(), a.trust_score)
+        }
+    }
+
+    let candidates: Vec<CommunityPost> = Vec.with_capacity<CommunityPost>(e.post_order.len())
+    for i in 0u64..e.post_order.len() {
+        if e.posts.lookup(e.post_order[i]) is .Some(p) {
+            candidates.push(move p)
+        }
+    }
+    rank_for_you_feed(candidates, ctx, limit)
+}
+
+priv struct RankedPostRow {
+    pub pinned: bool,
+    pub score: f64,
+    pub created_at_ms: i64,
+    pub post: CommunityPost,
+}
+
+/// Lists visible (`Public`) posts in `community_slug` ordered by `sort` mode, keeping pinned posts first.
+pub fn CommunityEngine.community_feed(
+    e: CommunityEngine,
+    community_slug: str,
+    sort: FeedSortMode,
+    now_ms: i64,
+    limit: u64,
+) -> Vec<CommunityPost> {
+    if limit == 0u64 {
+        return []
+    }
+    let norm = normalize_slug(community_slug)
+    let rows: Vec<RankedPostRow> = []
+    for i in 0u64..e.post_order.len() {
+        if e.posts.lookup(e.post_order[i]) is .Some(p) {
+            if p.community_slug != norm || !p.visibility.is_feed_visible() {
+                continue
+            }
+            let score = match sort {
+                .Hot | .ForYou => reddit_hot_score(p.upvotes, p.downvotes, p.created_at_ms / 1000i64),
+                .Best => wilson_lower_bound(p.upvotes, p.downvotes),
+                .Rising => {
+                    let delta_ms = if now_ms > p.created_at_ms { now_ms - p.created_at_ms } else { 0i64 }
+                    let age_mins = delta_ms.to_f64() / 60_000.0f64
+                    rising_score(p.upvotes + p.likes, age_mins)
+                }
+                .Top => p.net_votes().to_f64(),
+                .New => p.created_at_ms.to_f64(),
+            }
+            let pinned = p.pinned
+            let created = p.created_at_ms
+            rows.push(RankedPostRow { pinned, score, created_at_ms: created, post: move p })
+        }
+    }
+    rows.sort_by { a, b =>
+        if a.pinned != b.pinned {
+            if a.pinned { .Less } else { .Greater }
+        } else {
+            cmp_f64_desc(a.score, b.score).then(b.created_at_ms.cmp(a.created_at_ms))
+        }
+    }
+    let take = std.num.min(limit, rows.len())
+    let out: Vec<CommunityPost> = Vec.with_capacity<CommunityPost>(take)
+    for i in 0u64..take {
+        out.push(rows[i].post.clone())
+    }
+    out
+}
+
+/// Computes trending hashtags over `[now_ms - window_ms, now_ms]` weighted by recency & engagement.
+pub fn CommunityEngine.trending_hashtags(
+    e: CommunityEngine,
+    now_ms: i64,
+    window_ms: i64,
+    limit: u64,
+) -> Vec<TrendingTag> {
+    if limit == 0u64 {
+        return []
+    }
+    let cutoff = if window_ms > 0i64 { now_ms - window_ms } else { 0i64 }
+    let counts = Map.new<str, u64>()
+    let scores = Map.new<str, f64>()
+
+    for i in 0u64..e.post_order.len() {
+        if e.posts.get_view(e.post_order[i]) is .Some(p) {
+            if !p.visibility.is_feed_visible() || p.created_at_ms < cutoff {
+                continue
+            }
+            let age_ms = if now_ms > p.created_at_ms { now_ms - p.created_at_ms } else { 0i64 }
+            let age_hours = age_ms.to_f64() / 3_600_000.0f64
+            let eng = 1.0f64
+                + 0.4f64 * p.upvotes.to_f64()
+                + 0.3f64 * p.likes.to_f64()
+                + 0.6f64 * p.reposts.to_f64()
+                + 0.5f64 * p.comment_count.to_f64()
+            let post_weight = eng / (1.0f64 + age_hours * 0.25f64)
+            for j in 0u64..p.tags.len() {
+                let tag = p.tags[j]
+                let c = match counts.lookup(tag) {
+                    .Some(prev) => prev + 1u64,
+                    .None => 1u64,
+                }
+                counts.insert(tag.clone(), c)
+                let s = match scores.lookup(tag) {
+                    .Some(prev) => prev + post_weight,
+                    .None => post_weight,
+                }
+                scores.insert(tag.clone(), s)
+            }
+        }
+    }
+
+    let list: Vec<TrendingTag> = []
+    let keys = counts.keys_view()
+    for i in 0u64..keys.len() {
+        let tag = keys[i]
+        let c = match counts.lookup(tag) {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        let s = match scores.lookup(tag) {
+            .Some(v) => v,
+            .None => 0.0f64,
+        }
+        list.push(TrendingTag { tag: tag.clone(), post_count: c, score: s })
+    }
+    list.sort_by { a, b =>
+        cmp_f64_desc(a.score, b.score).then(b.post_count.cmp(a.post_count)).then(a.tag.cmp(b.tag))
+    }
+    let take = std.num.min(limit, list.len())
+    list.slice(0u64, take)
+}
+
+/// Searches public posts across titles, tags, bodies, and optional community filter.
+pub fn CommunityEngine.search_posts(
+    e: CommunityEngine,
+    query: str,
+    community_filter: Option<str>,
+    limit: u64,
+) -> Vec<CommunityPost> {
+    if limit == 0u64 {
+        return []
+    }
+    let q = fabushi_core.ascii_lower(query.trim())
+    if q.is_empty() {
+        return []
+    }
+    let filter_slug: Option<str> = match community_filter {
+        .Some(s) => .Some(normalize_slug(s)),
+        .None => .None,
+    }
+    let rows: Vec<RankedPostRow> = []
+    for i in 0u64..e.post_order.len() {
+        if e.posts.lookup(e.post_order[i]) is .Some(p) {
+            if !p.visibility.is_feed_visible() {
+                continue
+            }
+            if filter_slug is .Some(fs) {
+                if p.community_slug != fs {
+                    continue
+                }
+            }
+            let title_l = fabushi_core.ascii_lower(p.title)
+            let body_l = fabushi_core.ascii_lower(p.body)
+            let match_score = 0.0f64
+            if title_l.contains(q) {
+                match_score += 3.0f64
+            }
+            let tag_hit = for j in 0u64..p.tags.len() {
+                if p.tags[j].contains(q) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if tag_hit {
+                match_score += 2.0f64
+            }
+            if body_l.contains(q) {
+                match_score += 1.0f64
+            }
+            if match_score > 0.0f64 {
+                let total = match_score + 0.1f64 * std.f64.log1p((p.upvotes + p.likes).to_f64())
+                let created = p.created_at_ms
+                rows.push(RankedPostRow { pinned: false, score: total, created_at_ms: created, post: move p })
+            }
+        }
+    }
+    rows.sort_by { a, b =>
+        cmp_f64_desc(a.score, b.score).then(b.created_at_ms.cmp(a.created_at_ms))
+    }
+    let take = std.num.min(limit, rows.len())
+    let out: Vec<CommunityPost> = Vec.with_capacity<CommunityPost>(take)
+    for i in 0u64..take {
+        out.push(rows[i].post.clone())
+    }
+    out
+}

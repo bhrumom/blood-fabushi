@@ -1,0 +1,1053 @@
+/// Complete desktop application state, panel taxonomy, 29 settings sections,
+/// 18 modal flows + ModalStack, 7 AuthWizard tabs, and deterministic state reducer.
+namespace fabushi_desktop
+
+// --- 13 Workspace Panels ---
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum ActiveWorkspacePanel {
+    Chats,
+    Calls,
+    TaskCenter,
+    McpTools,
+    Browser,
+    Community,
+    Scenes,
+    Agents,
+    WorkspaceIde,
+    Settings,
+    RemoteComputers,
+    OpenBot,
+    ContentHub,
+}
+
+pub fn all_workspace_panels() -> Vec<ActiveWorkspacePanel> {
+    [
+        .Chats,
+        .Calls,
+        .TaskCenter,
+        .McpTools,
+        .Browser,
+        .Community,
+        .Scenes,
+        .Agents,
+        .WorkspaceIde,
+        .Settings,
+        .RemoteComputers,
+        .OpenBot,
+        .ContentHub,
+    ]
+}
+
+pub fn ActiveWorkspacePanel.id(panel: ActiveWorkspacePanel) -> str {
+    match panel {
+        .Chats => "chats",
+        .Calls => "calls",
+        .TaskCenter => "task_center",
+        .McpTools => "mcp_tools",
+        .Browser => "browser",
+        .Community => "community",
+        .Scenes => "scenes",
+        .Agents => "agents",
+        .WorkspaceIde => "workspace_ide",
+        .Settings => "settings",
+        .RemoteComputers => "remote_computers",
+        .OpenBot => "openbot",
+        .ContentHub => "content_hub",
+    }
+}
+
+pub fn ActiveWorkspacePanel.index(panel: ActiveWorkspacePanel) -> u64 {
+    match panel {
+        .Chats => 0u64,
+        .Calls => 1u64,
+        .TaskCenter => 2u64,
+        .McpTools => 3u64,
+        .Browser => 4u64,
+        .Community => 5u64,
+        .Scenes => 6u64,
+        .Agents => 7u64,
+        .WorkspaceIde => 8u64,
+        .Settings => 9u64,
+        .RemoteComputers => 10u64,
+        .OpenBot => 11u64,
+        .ContentHub => 12u64,
+    }
+}
+
+pub fn ActiveWorkspacePanel.label(panel: ActiveWorkspacePanel, zh: bool) -> str {
+    match panel {
+        .Chats => if zh { "聊天" } else { "Chats" },
+        .Calls => if zh { "通话" } else { "Calls" },
+        .TaskCenter => if zh { "任务中心" } else { "Task Center" },
+        .McpTools => if zh { "MCP 工具" } else { "MCP Tools" },
+        .Browser => if zh { "浏览器" } else { "Browser" },
+        .Community => if zh { "社区" } else { "Community" },
+        .Scenes => if zh { "3D 世界" } else { "3D Scenes" },
+        .Agents => if zh { "AI 伙伴" } else { "AI Agents" },
+        .WorkspaceIde => if zh { "代码工作区" } else { "Workspace IDE" },
+        .Settings => if zh { "设置" } else { "Settings" },
+        .RemoteComputers => if zh { "远程电脑" } else { "Remote PC" },
+        .OpenBot => if zh { "OpenBot" } else { "OpenBot" },
+        .ContentHub => if zh { "内容中心" } else { "Content Hub" },
+    }
+}
+
+pub fn ActiveWorkspacePanel.short_code(panel: ActiveWorkspacePanel) -> str {
+    match panel {
+        .Chats => "CH",
+        .Calls => "CA",
+        .TaskCenter => "TK",
+        .McpTools => "MC",
+        .Browser => "BR",
+        .Community => "CM",
+        .Scenes => "3D",
+        .Agents => "AI",
+        .WorkspaceIde => "ID",
+        .Settings => "ST",
+        .RemoteComputers => "RC",
+        .OpenBot => "OB",
+        .ContentHub => "HB",
+    }
+}
+
+pub fn ActiveWorkspacePanel.from_simple_tab(tab: fabushi_ui_specs.SimplePrimaryTab) -> ActiveWorkspacePanel {
+    match tab {
+        .Chat => .Chats,
+        .AiHelper => .Agents,
+        .Explore => .Community,
+        .Settings => .Settings,
+    }
+}
+
+// --- 6 Content Hub Tabs ---
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum ContentHubTab {
+    Books,
+    Music,
+    Games,
+    AppStore,
+    Marketplace,
+    MyCreations,
+}
+
+pub fn all_content_hub_tabs() -> Vec<ContentHubTab> {
+    [.Books, .Music, .Games, .AppStore, .Marketplace, .MyCreations]
+}
+
+pub fn ContentHubTab.id(tab: ContentHubTab) -> str {
+    match tab {
+        .Books => "books",
+        .Music => "music",
+        .Games => "games",
+        .AppStore => "app_store",
+        .Marketplace => "marketplace",
+        .MyCreations => "my_creations",
+    }
+}
+
+pub fn ContentHubTab.label(tab: ContentHubTab, zh: bool) -> str {
+    match tab {
+        .Books => if zh { "经典藏书" } else { "Books" },
+        .Music => if zh { "音声共修" } else { "Music" },
+        .Games => if zh { "益智小游戏" } else { "Games" },
+        .AppStore => if zh { "小应用商店" } else { "App Store" },
+        .Marketplace => if zh { "技能市场" } else { "Marketplace" },
+        .MyCreations => if zh { "我的创作" } else { "My Creations" },
+    }
+}
+
+// --- All 29 Desktop Settings Sections ---
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum SettingsSection {
+    Account,
+    ProfileAndAvatar,
+    Privacy,
+    SecurityVault,
+    SessionsAndDevices,
+    Notifications,
+    ThemeAndBackdrop,
+    ChatAppearance,
+    LanguageAndLocale,
+    SimpleAndProMode,
+    AiProviders,
+    SmartRouting,
+    BillingAndUsage,
+    LinkSubscriptions,
+    McpServers,
+    SkillsAndMemory,
+    WorkflowsAndScheduler,
+    BrowserPolicy,
+    CuaAndKillSwitch,
+    ProactiveButler,
+    FederationAndSites,
+    AtprotoAndBluesky,
+    MiniApps,
+    WebRtcAndAudio,
+    Worlds3D,
+    StorageAndDownloads,
+    ShortcutsAndKeymap,
+    Accessibility,
+    DeveloperDiagnostics,
+}
+
+pub fn all_settings_sections() -> Vec<SettingsSection> {
+    [
+        .Account,
+        .ProfileAndAvatar,
+        .Privacy,
+        .SecurityVault,
+        .SessionsAndDevices,
+        .Notifications,
+        .ThemeAndBackdrop,
+        .ChatAppearance,
+        .LanguageAndLocale,
+        .SimpleAndProMode,
+        .AiProviders,
+        .SmartRouting,
+        .BillingAndUsage,
+        .LinkSubscriptions,
+        .McpServers,
+        .SkillsAndMemory,
+        .WorkflowsAndScheduler,
+        .BrowserPolicy,
+        .CuaAndKillSwitch,
+        .ProactiveButler,
+        .FederationAndSites,
+        .AtprotoAndBluesky,
+        .MiniApps,
+        .WebRtcAndAudio,
+        .Worlds3D,
+        .StorageAndDownloads,
+        .ShortcutsAndKeymap,
+        .Accessibility,
+        .DeveloperDiagnostics,
+    ]
+}
+
+pub fn SettingsSection.id(sec: SettingsSection) -> str {
+    match sec {
+        .Account => "account",
+        .ProfileAndAvatar => "profile_avatar",
+        .Privacy => "privacy",
+        .SecurityVault => "security_vault",
+        .SessionsAndDevices => "sessions_devices",
+        .Notifications => "notifications",
+        .ThemeAndBackdrop => "theme_backdrop",
+        .ChatAppearance => "chat_appearance",
+        .LanguageAndLocale => "language_locale",
+        .SimpleAndProMode => "simple_pro_mode",
+        .AiProviders => "ai_providers",
+        .SmartRouting => "smart_routing",
+        .BillingAndUsage => "billing_usage",
+        .LinkSubscriptions => "link_subscriptions",
+        .McpServers => "mcp_servers",
+        .SkillsAndMemory => "skills_memory",
+        .WorkflowsAndScheduler => "workflows_scheduler",
+        .BrowserPolicy => "browser_policy",
+        .CuaAndKillSwitch => "cua_kill_switch",
+        .ProactiveButler => "proactive_butler",
+        .FederationAndSites => "federation_sites",
+        .AtprotoAndBluesky => "atproto_bluesky",
+        .MiniApps => "miniapps",
+        .WebRtcAndAudio => "webrtc_audio",
+        .Worlds3D => "worlds_3d",
+        .StorageAndDownloads => "storage_downloads",
+        .ShortcutsAndKeymap => "shortcuts_keymap",
+        .Accessibility => "accessibility",
+        .DeveloperDiagnostics => "developer_diagnostics",
+    }
+}
+
+pub fn SettingsSection.label(sec: SettingsSection, zh: bool) -> str {
+    match sec {
+        .Account => if zh { "账号与身份" } else { "Account" },
+        .ProfileAndAvatar => if zh { "资料与头像风格" } else { "Profile & Avatar" },
+        .Privacy => if zh { "隐私控制" } else { "Privacy" },
+        .SecurityVault => if zh { "安全与分片密钥库" } else { "Security & Vault" },
+        .SessionsAndDevices => if zh { "设备与活跃会话" } else { "Sessions & Devices" },
+        .Notifications => if zh { "通知与免打扰" } else { "Notifications" },
+        .ThemeAndBackdrop => if zh { "主题与动态背景" } else { "Theme & Backdrop" },
+        .ChatAppearance => if zh { "聊天气泡与配色" } else { "Chat Appearance" },
+        .LanguageAndLocale => if zh { "语言与地区" } else { "Language & Locale" },
+        .SimpleAndProMode => if zh { "简洁 / 专业模式" } else { "Simple / Pro Mode" },
+        .AiProviders => if zh { "AI 模型厂商 (51)" } else { "AI Providers (51)" },
+        .SmartRouting => if zh { "智能路由与熔断" } else { "Smart Routing" },
+        .BillingAndUsage => if zh { "订阅与配额" } else { "Billing & Usage" },
+        .LinkSubscriptions => if zh { "关联外部订阅" } else { "Link Subscriptions" },
+        .McpServers => if zh { "MCP 服务器" } else { "MCP Servers" },
+        .SkillsAndMemory => if zh { "技能包与三层记忆" } else { "Skills & Memory" },
+        .WorkflowsAndScheduler => if zh { "零Token工作流与计划" } else { "Workflows & Scheduler" },
+        .BrowserPolicy => if zh { "浏览器与 SSRF 策略" } else { "Browser Policy" },
+        .CuaAndKillSwitch => if zh { "CUA 接管与急停开关" } else { "CUA & Kill Switch" },
+        .ProactiveButler => if zh { "主动管家与灵动时刻" } else { "Proactive Butler" },
+        .FederationAndSites => if zh { "站点即机器人联邦" } else { "Site Federation" },
+        .AtprotoAndBluesky => if zh { "ATProto / Bluesky" } else { "ATProto & Bluesky" },
+        .MiniApps => if zh { ".fapp 小应用权限" } else { "MiniApps (.fapp)" },
+        .WebRtcAndAudio => if zh { "WebRTC 音视频与 Talk" } else { "WebRTC & Audio" },
+        .Worlds3D => if zh { ".fworld v2 3D 场景" } else { "3D Worlds (.fworld)" },
+        .StorageAndDownloads => if zh { "本地存储与下载" } else { "Storage & Downloads" },
+        .ShortcutsAndKeymap => if zh { "快捷键与键位映射" } else { "Shortcuts & Keymap" },
+        .Accessibility => if zh { "无障碍与高对比度" } else { "Accessibility" },
+        .DeveloperDiagnostics => if zh { "开发者与诊断日志" } else { "Developer & Diagnostics" },
+    }
+}
+
+pub fn SettingsSection.summary(sec: SettingsSection, zh: bool) -> str {
+    match sec {
+        .Account => if zh { "自托管服务器身份与主账号绑定" } else { "Self-hosted server identity and primary account" },
+        .ProfileAndAvatar => if zh { "Prism / Plush / Shanhaijing / CrewPile / Monogram 五种头像引擎" } else { "5 deterministic avatar engines with WCAG contrast checks" },
+        .Privacy => if zh { "在线状态、已读回执与零 Telegram DC 纯净守卫" } else { "Presence, read receipts, and Zero-Telegram-DC purity" },
+        .SecurityVault => if zh { "Passkey、两步验证与 Split-Key Vault 本地加密存储" } else { "Passkeys, 2FA, and Split-Key Vault local secrets" },
+        .SessionsAndDevices => if zh { "多端设备同步码与即时吊销会话" } else { "Cross-device sync codes and instant session revocation" },
+        .Notifications => if zh { "消息提醒、专注时段与灵动时刻合并策略" } else { "Alerts, quiet hours, and Living Moments coalescing" },
+        .ThemeAndBackdrop => if zh { "11 套官方主题预设与 6 种 60fps 过程式动态背景" } else { "11 theme presets and 6 procedural 60fps chat backdrops" },
+        .ChatAppearance => if zh { "11 组 OKLab 感知均匀气泡配色与 160..430px 气泡宽度" } else { "11 OKLab bubble presets and 160..430px bubble geometry" },
+        .LanguageAndLocale => if zh { "简体中文 / English 即时双语切换" } else { "Instant Chinese / English bilingual copy switching" },
+        .SimpleAndProMode => if zh { "简洁模式默认 4 入口 (>=48px) / 专业模式解锁全部 13 面板" } else { "Simple mode 4 large tabs (>=48px) or Pro mode all 13 panels" },
+        .AiProviders => if zh { "51 家内置厂商、中转站与本地 Ollama/MLX 运行时" } else { "51 built-in vendors, relays, and local Ollama/MLX runtimes" },
+        .SmartRouting => if zh { "8 种智能路由策略、粘性亲和与健康熔断器" } else { "8 routing strategies, sticky affinity, and circuit breakers" },
+        .BillingAndUsage => if zh { "Go 3 窗口配额 (5h 20% / 周 50% / 月 100%) 与积分账本" } else { "3-window Go allowance (5h/weekly/monthly) and credit ledger" },
+        .LinkSubscriptions => if zh { "12 个 OAuth PKCE / DPoP / DeviceFlow / ExternalChain 订阅桥" } else { "12 OAuth PKCE / DPoP / DeviceFlow subscription drivers" },
+        .McpServers => if zh { "最多一次派发账本与 JSON <=128 深度安全检查" } else { "At-most-once dispatch ledger and JSON depth <= 128 guard" },
+        .SkillsAndMemory => if zh { "技能 DFA 静态扫描器与三层个人知识记忆" } else { "Skills DFA scanner and 3-tier persistent memory" },
+        .WorkflowsAndScheduler => if zh { "14 步零 Token 确定性工作流与定时调度" } else { "14-op zero-token deterministic workflows and scheduler" },
+        .BrowserPolicy => if zh { "Fail-closed SSRF 内网拦截与 CDP 沙箱策略" } else { "Fail-closed SSRF private-IP blocklist and CDP sandbox" },
+        .CuaAndKillSwitch => if zh { "CUA 3.0 四态状态机、12 语言急停词与一键紧急急停" } else { "CUA 3.0 4-mode FSM, 12-language stop detector, and kill switch" },
+        .ProactiveButler => if zh { "Horvitz 期望效用门控 + GUM 四向静音守卫" } else { "Horvitz EU gate and GUM 4-way anti-spam guard" },
+        .FederationAndSites => if zh { "fabushi.site/v1 Tier 0-3 站点即机器人自动发现" } else { "fabushi.site/v1 Tier 0-3 Site-as-a-Bot discovery" },
+        .AtprotoAndBluesky => if zh { "原生 ATProto DID / XRPC / Bluesky 社交协议集成" } else { "Native ATProto DID / XRPC / Bluesky integration" },
+        .MiniApps => if zh { "27 项默认拒绝能力与升级权限 Diff 复审门控" } else { "27 deny-by-default capabilities and upgrade permission diff" },
+        .WebRtcAndAudio => if zh { "WebRTC SFU 语音通话、全局音频栏与实时 Talk Orb" } else { "WebRTC SFU calls, GlobalAudioPlayerBar, and Talk Orb" },
+        .Worlds3D => if zh { "14 个内置编译 .fworld v2 (FBWLD002) 3D 场景与相机样条" } else { "14 compiled .fworld v2 (FBWLD002) 3D worlds and camera splines" },
+        .StorageAndDownloads => if zh { "内容寻址 CAS 缓存、206 分段流与下载管理器" } else { "Content-addressed CAS cache, HTTP 206 streaming, downloads" },
+        .ShortcutsAndKeymap => if zh { "17 组跨平台 OpenCode 快捷键与 PTY 仲裁" } else { "17 cross-OS OpenCode chords with PTY arbitration" },
+        .Accessibility => if zh { "High Contrast Dark/Light 主题与 >=48px 触控目标" } else { "High Contrast Dark/Light presets and >=48px touch targets" },
+        .DeveloperDiagnostics => if zh { "零 unsafe 审计、纯血架构验证与无头 UI 探针" } else { "Zero-unsafe audit, pure-Blood checks, and headless UI probe" },
+    }
+}
+
+// --- 18 Modal Dialog Kinds + ModalStack ---
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum ModalDialogKind {
+    None,
+    CommandPalette,
+    AuthWizard,
+    ConnectProvider,
+    BillingUsage,
+    CreateChat,
+    NewPoll,
+    MediaViewer,
+    CallOverlay,
+    TalkOrb,
+    CuaPip,
+    PointAndChat,
+    DownloadsManager,
+    MiniAppHost,
+    PermissionDiff,
+    ConfirmDangerousAction,
+    SettingsDrawer,
+    AboutFabushi,
+}
+
+pub fn ModalDialogKind.is_open(kind: ModalDialogKind) -> bool {
+    kind != .None
+}
+
+pub fn ModalDialogKind.id(kind: ModalDialogKind) -> str {
+    match kind {
+        .None => "none",
+        .CommandPalette => "command_palette",
+        .AuthWizard => "auth_wizard",
+        .ConnectProvider => "connect_provider",
+        .BillingUsage => "billing_usage",
+        .CreateChat => "create_chat",
+        .NewPoll => "new_poll",
+        .MediaViewer => "media_viewer",
+        .CallOverlay => "call_overlay",
+        .TalkOrb => "talk_orb",
+        .CuaPip => "cua_pip",
+        .PointAndChat => "point_and_chat",
+        .DownloadsManager => "downloads_manager",
+        .MiniAppHost => "miniapp_host",
+        .PermissionDiff => "permission_diff",
+        .ConfirmDangerousAction => "confirm_dangerous_action",
+        .SettingsDrawer => "settings_drawer",
+        .AboutFabushi => "about_fabushi",
+    }
+}
+
+pub fn ModalDialogKind.title(kind: ModalDialogKind, zh: bool) -> str {
+    match kind {
+        .None => "",
+        .CommandPalette => if zh { "命令面板 (Cmd+K)" } else { "Command Palette (Cmd+K)" },
+        .AuthWizard => if zh { "安全登录向导" } else { "Sign-In Wizard" },
+        .ConnectProvider => if zh { "连接 AI 厂商或订阅" } else { "Connect AI Provider" },
+        .BillingUsage => if zh { "订阅套餐与实时配额" } else { "Billing & Allowance Usage" },
+        .CreateChat => if zh { "新建会话或群组" } else { "New Chat or Group" },
+        .NewPoll => if zh { "发起投票 / 测验卡片" } else { "New Poll / Quiz Card" },
+        .MediaViewer => if zh { "高清媒体查看器" } else { "Media Viewer" },
+        .CallOverlay => if zh { "WebRTC 通话面板" } else { "WebRTC Call Overlay" },
+        .TalkOrb => if zh { "实时语音 Talk Orb" } else { "Live Voice Talk Orb" },
+        .CuaPip => if zh { "CUA 3.0 悬浮监护窗 (PiP)" } else { "CUA 3.0 Supervisor PiP" },
+        .PointAndChat => if zh { "框选即聊 Point-and-Chat" } else { "Point-and-Chat Capture" },
+        .DownloadsManager => if zh { "下载与传输管理器" } else { "Downloads Manager" },
+        .MiniAppHost => if zh { "全球法布施 · MiniApp 容器" } else { "Global Dharma MiniApp Host" },
+        .PermissionDiff => if zh { "小应用升级权限变更审查" } else { "MiniApp Permission Diff Review" },
+        .ConfirmDangerousAction => if zh { "高风险操作二次确认" } else { "Confirm Sensitive Action" },
+        .SettingsDrawer => if zh { "快捷设置抽屉" } else { "Quick Settings Drawer" },
+        .AboutFabushi => if zh { "关于 Fabushi 法布施" } else { "About Fabushi" },
+    }
+}
+
+pub fn ModalDialogKind.escape_band(kind: ModalDialogKind) -> fabushi_opencode.EscapeBand {
+    match kind {
+        .CommandPalette => .CommandPalette,
+        .CuaPip | .ConfirmDangerousAction => .EmergencyStop,
+        .SettingsDrawer => .InlinePopover,
+        _ => .ModalDialog,
+    }
+}
+
+pub fn ModalDialogKind.layer_order(kind: ModalDialogKind) -> u32 {
+    match kind {
+        .None => 0u32,
+        .SettingsDrawer => 20u32,
+        .CommandPalette => 60u32,
+        .CuaPip | .ConfirmDangerousAction => 90u32,
+        _ => 40u32,
+    }
+}
+
+/// Deterministic modal dialog stack synchronized with `fabushi_opencode.OverlayStack`.
+pub struct ModalStack {
+    pub items: Vec<ModalDialogKind>,
+    pub overlays: fabushi_opencode.OverlayStack,
+}
+
+pub fn ModalStack.new() -> ModalStack {
+    ModalStack {
+        items: [],
+        overlays: fabushi_opencode.OverlayStack.new(),
+    }
+}
+
+pub fn ModalStack.len(ms: ModalStack) -> u64 {
+    ms.items.len()
+}
+
+pub fn ModalStack.is_empty(ms: ModalStack) -> bool {
+    ms.items.is_empty()
+}
+
+pub fn ModalStack.top(ms: ModalStack) -> ModalDialogKind {
+    if ms.is_empty() {
+        return .None
+    }
+    ms.items.get_cloned(ms.items.len() - 1u64) ?? .None
+}
+
+pub fn ModalStack.push(mut ms: ModalStack, kind: ModalDialogKind) {
+    if kind == .None {
+        return
+    }
+    ms.items.push(kind)
+    ms.overlays.push(fabushi_opencode.OverlayEntry {
+        id: kind.id(),
+        layer_order: kind.layer_order(),
+        escape_band: kind.escape_band(),
+        blocks_input: true,
+    })
+}
+
+pub fn ModalStack.pop(mut ms: ModalStack) -> ModalDialogKind {
+    if ms.is_empty() {
+        return .None
+    }
+    let _ = ms.overlays.dismiss_top()
+    let _popped = ms.items.pop() catch { NotFound { .. } => .None }
+    ms.top()
+}
+
+pub fn ModalStack.clear(mut ms: ModalStack) {
+    ms.items.clear()
+    ms.overlays = fabushi_opencode.OverlayStack.new()
+}
+
+// --- 7 AuthWizard Tabs ---
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum AuthWizardTab {
+    Password,
+    PhoneOtp,
+    EmailOtp,
+    QrLogin,
+    Passkey,
+    SplitKeyVault,
+    DeviceSyncCode,
+}
+
+pub fn all_auth_wizard_tabs() -> Vec<AuthWizardTab> {
+    [
+        .Password,
+        .PhoneOtp,
+        .EmailOtp,
+        .QrLogin,
+        .Passkey,
+        .SplitKeyVault,
+        .DeviceSyncCode,
+    ]
+}
+
+pub fn AuthWizardTab.id(tab: AuthWizardTab) -> str {
+    match tab {
+        .Password => "password",
+        .PhoneOtp => "phone_otp",
+        .EmailOtp => "email_otp",
+        .QrLogin => "qr_login",
+        .Passkey => "passkey",
+        .SplitKeyVault => "split_key_vault",
+        .DeviceSyncCode => "device_sync_code",
+    }
+}
+
+pub fn AuthWizardTab.label(tab: AuthWizardTab, zh: bool) -> str {
+    match tab {
+        .Password => if zh { "账号密码" } else { "Password" },
+        .PhoneOtp => if zh { "手机验证码" } else { "Phone OTP" },
+        .EmailOtp => if zh { "邮箱验证码" } else { "Email OTP" },
+        .QrLogin => if zh { "扫码登录" } else { "QR Login" },
+        .Passkey => if zh { "通行密钥" } else { "Passkey" },
+        .SplitKeyVault => if zh { "分片密钥库" } else { "Split-Key Vault" },
+        .DeviceSyncCode => if zh { "设备同步码" } else { "Device Sync Code" },
+    }
+}
+
+pub fn AuthWizardTab.hint(tab: AuthWizardTab, zh: bool) -> str {
+    match tab {
+        .Password => if zh { "使用自托管账号与主密码直接登录" } else { "Sign in directly with self-hosted handle and password" },
+        .PhoneOtp => if zh { "向绑定手机号发送 6 位一次性安全验证码" } else { "Send a 6-digit one-time verification code via SMS" },
+        .EmailOtp => if zh { "向绑定邮箱发送防钓鱼一次性登录码" } else { "Send an anti-phishing one-time login code to email" },
+        .QrLogin => if zh { "使用已登录手机端法布施扫描动态二维码" } else { "Scan a rotating QR code from an authenticated phone" },
+        .Passkey => if zh { "通过系统 WebAuthn / Touch ID / 硬件密钥验证" } else { "Authenticate via platform Passkey / WebAuthn key" },
+        .SplitKeyVault => if zh { "组合本地硬件分片与云端恢复分片解锁端到端密钥" } else { "Recombine local device share and cloud share to unlock E2EE" },
+        .DeviceSyncCode => if zh { "输入 8 位短时设备配对同步码迁移工作区" } else { "Enter an 8-character short-lived code to sync workspace" },
+    }
+}
+
+// --- Desktop Message & Full DesktopState ---
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct DesktopMessage {
+    pub id: u64,
+    pub sender: str,
+    pub text: str,
+    pub ts_label: str,
+    pub outgoing: bool = false,
+    pub kind_tag: str = "text",
+}
+
+pub struct DesktopState {
+    pub ux_mode: fabushi_ui_specs.UxComplexityMode = .Simple,
+    pub locale_zh: bool = true,
+    pub theme_preset_idx: u64 = 0u64,
+    pub backdrop_scene: fabushi_ui_specs.ChatBackdropScene = .Pond,
+    pub active_panel: ActiveWorkspacePanel = .Chats,
+    pub simple_tab: fabushi_ui_specs.SimplePrimaryTab = .Chat,
+    pub content_hub_tab: ContentHubTab = .AppStore,
+    pub settings_section: SettingsSection = .Account,
+    pub inspector_open: bool = false,
+    pub window_w: f32 = 1280.0f32,
+    pub window_h: f32 = 800.0f32,
+    pub dialogs: Vec<fabushi_opencode.IndexedDialog>,
+    pub selected_dialog: u64 = 0u64,
+    pub messages: Vec<DesktopMessage>,
+    pub active_world_idx: u64 = 0u64,
+    pub world_yaw: f32 = 0.0f32,
+    pub active_modal: ModalDialogKind = .None,
+    pub modal_stack: ModalStack,
+    pub auth_tab: AuthWizardTab = .Password,
+    pub agent_mode: fabushi_harness.AgentMode = .Build,
+    pub provider_idx: u64 = 0u64,
+    pub plan_tier: fabushi_subscription.PlanTier = .Go,
+    pub usage_5h_pct: f32 = 0.24f32,
+    pub usage_weekly_pct: f32 = 0.42f32,
+    pub audio_playing: bool = false,
+    pub audio_title: str = "金刚经 · 每日共修广播",
+    pub cua_kill_switch: bool = false,
+    pub cua_mode: fabushi_harness.CuaInteractionMode = .DryRun,
+    pub friendly_error: Option<fabushi_ui_specs.FriendlyErrorNotice> = .None,
+    pub community_sort: fabushi_community.FeedSortMode = .ForYou,
+    pub community_posts: Vec<fabushi_community.CommunityPost>,
+    pub sample_poll: fabushi_proto.PollCard,
+    pub sample_todo: fabushi_proto.TodoCard,
+    pub dharma_sutra_idx: u64 = 0u64,
+    pub server_origin: str = fabushi_core.DEFAULT_SERVER_URL,
+    pub status_banner: str = "",
+    pub quit_requested: bool = false,
+}
+
+pub fn DesktopState.new() -> DesktopState {
+    let dialogs: Vec<fabushi_opencode.IndexedDialog> = [
+        fabushi_opencode.IndexedDialog {
+            id: 1001u64,
+            title: "AI 伙伴 · 法布施助手",
+            preview: "点击下方灵动卡片即可开始画画、讲故事或写代码",
+            unread_count: 1u32,
+            pinned: true,
+            last_activity_ts: 1735400000000i64,
+        },
+        fabushi_opencode.IndexedDialog {
+            id: 1002u64,
+            title: "全球法布施 · 每日共修",
+            preview: "《金刚般若波罗蜜经》全球音声广播进行中",
+            unread_count: 3u32,
+            pinned: true,
+            last_activity_ts: 1735399900000i64,
+        },
+        fabushi_opencode.IndexedDialog {
+            id: 1003u64,
+            title: "OpenCode 工程频道",
+            preview: "Blood v0.0.25 零分配渲染与 1000x 索引已就绪",
+            unread_count: 0u32,
+            pinned: false,
+            last_activity_ts: 1735399800000i64,
+        },
+        fabushi_opencode.IndexedDialog {
+            id: 1004u64,
+            title: "3D 世界创作工坊",
+            preview: "14 个 .fworld v2 场景已完成相机样条编排",
+            unread_count: 2u32,
+            pinned: false,
+            last_activity_ts: 1735399700000i64,
+        },
+    ]
+
+    let messages: Vec<DesktopMessage> = [
+        DesktopMessage {
+            id: 1u64,
+            sender: "Fabushi AI",
+            text: "欢迎来到纯 Blood 原生 GPU 桌面端 Fabushi v4.0.0-beta.1！当前默认简洁模式，随时可切换到专业模式解锁全部 13 个工作台面板。",
+            ts_label: "16:00",
+            outgoing: false,
+            kind_tag: "welcome",
+        },
+        DesktopMessage {
+            id: 2u64,
+            sender: "我",
+            text: "检查 51 家 AI 网关、14 个 3D 世界和全球法布施状态。",
+            ts_label: "16:01",
+            outgoing: true,
+            kind_tag: "text",
+        },
+        DesktopMessage {
+            id: 3u64,
+            sender: "Fabushi AI",
+            text: "全部核心引擎均已就绪：11 套主题预设、6 种动态背景、29 项系统设置、Zero-Telegram-DC 纯净守卫已启用。",
+            ts_label: "16:01",
+            outgoing: false,
+            kind_tag: "status",
+        },
+    ]
+
+    let community_posts: Vec<fabushi_community.CommunityPost> = [
+        fabushi_community.CommunityPost {
+            id: "post_dharma_01",
+            community_slug: "global-dharma",
+            author_id: "bot_dharma",
+            title: "全球法布施 · 今日共修《金刚般若波罗蜜经》",
+            body: "支持 Gentle / Balanced / Swift / Turbo 四档广播速率，内建 8 部经典随身共修。",
+            tags: ["dharma", "broadcast", "miniapp"],
+            upvotes: 328u64,
+            downvotes: 1u64,
+            likes: 512u64,
+            reposts: 89u64,
+            comment_count: 42u64,
+            created_at_ms: 1735400000000i64,
+            pinned: true,
+        },
+        fabushi_community.CommunityPost {
+            id: "post_fworld_02",
+            community_slug: "fworld-3d",
+            author_id: "creator_scenes",
+            title: "World Slices XXL (13.15M tris) 相机漫游体验",
+            body: "纯 Blood `.fworld` v2 原生解码 + Catmull-Rom 相机样条，零 WebView 开销。",
+            tags: ["fworld", "3d", "blood"],
+            upvotes: 214u64,
+            downvotes: 2u64,
+            likes: 301u64,
+            reposts: 45u64,
+            comment_count: 19u64,
+            created_at_ms: 1735399500000i64,
+        },
+    ]
+
+    let sample_poll = fabushi_proto.PollCard {
+        id: "poll_release_v4",
+        question: "你最喜欢的 Fabushi v4 原生能力是？",
+        options: [
+            fabushi_proto.PollOption { id: 1u32, text: "纯 Blood 原生 GPU 桌面端", voter_count: 88u32, chosen: true },
+            fabushi_proto.PollOption { id: 2u32, text: "14 个 .fworld v2 3D 场景", voter_count: 64u32 },
+            fabushi_proto.PollOption { id: 3u32, text: "51 家 AI 网关 + CUA 3.0 监护", voter_count: 91u32 },
+        ],
+        total_voters: 243u32,
+        chosen_option_ids: [1u32],
+    }
+
+    let sample_todo = fabushi_proto.TodoCard {
+        id: "todo_sprint_v4",
+        title: "Fabushi v4.0.0-beta.1 发版检查清单",
+        items: [
+            fabushi_proto.TodoItem { id: 1u32, title: "3-Zone Inset Shell + Simple/Pro 渐进式界面", completed: true },
+            fabushi_proto.TodoItem { id: 2u32, title: "29 项设置分区与 7 步登录向导", completed: true },
+            fabushi_proto.TodoItem { id: 3u32, title: "热帧零堆分配验证 (0 heap allocs)", completed: true },
+        ],
+        creator_id: 1001u64,
+    }
+
+    DesktopState {
+        dialogs,
+        messages,
+        modal_stack: ModalStack.new(),
+        community_posts,
+        sample_poll,
+        sample_todo,
+    }
+}
+
+pub fn DesktopState.lang_id(s: DesktopState) -> str {
+    if s.locale_zh { "zh-CN" } else { "en-US" }
+}
+
+pub fn DesktopState.active_theme(s: DesktopState) -> fabushi_ui_specs.ThemePreset {
+    let presets = fabushi_ui_specs.all_theme_presets()
+    let idx = if presets.is_empty() { 0u64 } else { s.theme_preset_idx % presets.len() }
+    presets.get_cloned(idx) ?? fabushi_ui_specs.default_theme_for_mode(.Night)
+}
+
+pub fn DesktopState.ui_kit_theme(s: DesktopState) -> ui.tokens.Theme {
+    if s.active_theme().is_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+}
+
+pub fn DesktopState.layout_plan(s: DesktopState) -> fabushi_ui_specs.ResponsiveLayoutPlan {
+    fabushi_ui_specs.compute_layout_plan(
+        s.window_w,
+        s.window_h,
+        s.inspector_open,
+        s.ux_mode is .Simple,
+    )
+}
+
+pub fn DesktopState.active_plan_spec(s: DesktopState) -> fabushi_subscription.PlanSpec {
+    let plans = fabushi_subscription.catalog_plans()
+    for i in 0u64..plans.len() {
+        if plans.get_cloned(i) is .Some(p) {
+            if p.tier == s.plan_tier {
+                return p
+            }
+        }
+    }
+    plans.get_cloned(0u64) ?? fabushi_subscription.PlanSpec {
+        tier: .Free,
+        code: "free",
+        display_name: "Fabushi Free",
+        price_usd_cents: 0u64,
+        price_cny_fen: 0u64,
+        min_seats: 1u32,
+        monthly_allowance_ppm: 0u64,
+        daily_free_requests: 50u32,
+        daily_free_tokens: 200_000u64,
+    }
+}
+
+// --- Pure Copy Message Enum ---
+
+@derive(Copy, std.Eq, std.Show)
+pub enum DesktopMsg {
+    SelectPanel(ActiveWorkspacePanel),
+    SelectSimpleTab(fabushi_ui_specs.SimplePrimaryTab),
+    SelectContentHubTab(ContentHubTab),
+    SelectSettingsSection(SettingsSection),
+    SelectDialog(u64),
+    SendStarterCard(u64),
+    ToggleUxMode,
+    ToggleInspector,
+    CycleTheme,
+    SelectTheme(u64),
+    CycleBackdrop,
+    ToggleLocale,
+    OpenModal(ModalDialogKind),
+    CloseModal,
+    DismissAllModals,
+    SelectAuthTab(AuthWizardTab),
+    CycleAgentMode,
+    NextProvider,
+    PrevProvider,
+    NextWorld,
+    PrevWorld,
+    SwipeWorldYaw(i32),
+    ToggleAudioBar,
+    EngageCuaKillSwitch,
+    ResetCuaKillSwitch,
+    CycleCuaMode,
+    UpgradePlanTier,
+    SetCommunitySort(fabushi_community.FeedSortMode),
+    NextDharmaSutra,
+    TriggerSampleError,
+    DismissError,
+    ResizeViewport(u32, u32),
+    Quit,
+}
+
+priv fn next_backdrop(scene: fabushi_ui_specs.ChatBackdropScene) -> fabushi_ui_specs.ChatBackdropScene {
+    match scene {
+        .Pond => .Jellyfish,
+        .Jellyfish => .Sunset,
+        .Sunset => .Snowfall,
+        .Snowfall => .Fireflies,
+        .Fireflies => .Coast,
+        .Coast => .Pond,
+    }
+}
+
+priv fn next_plan_tier(tier: fabushi_subscription.PlanTier) -> fabushi_subscription.PlanTier {
+    match tier {
+        .Free => .Go,
+        .Go => .GoPlus,
+        .GoPlus => .GoTeams,
+        .GoTeams => .Credits,
+        .Credits => .Free,
+    }
+}
+
+priv fn next_cua_mode(mode: fabushi_harness.CuaInteractionMode) -> fabushi_harness.CuaInteractionMode {
+    match mode {
+        .DryRun => .Guide,
+        .Guide => .Background,
+        .Background => .Drive,
+        .Drive => .DryRun,
+    }
+}
+
+/// Pure deterministic desktop reducer compatible with `ui.app.run`.
+pub fn update_desktop(mut s: DesktopState, move msg: DesktopMsg, mut cmds: ui.Cmds<DesktopMsg>) {
+    match msg {
+        .SelectPanel(panel) => {
+            s.active_panel = panel
+            s.status_banner = panel.label(s.locale_zh)
+        },
+        .SelectSimpleTab(tab) => {
+            s.simple_tab = tab
+            s.active_panel = ActiveWorkspacePanel.from_simple_tab(tab)
+            s.status_banner = s.active_panel.label(s.locale_zh)
+        },
+        .SelectContentHubTab(tab) => {
+            s.content_hub_tab = tab
+        },
+        .SelectSettingsSection(sec) => {
+            s.settings_section = sec
+        },
+        .SelectDialog(idx) => {
+            if idx < s.dialogs.len() {
+                s.selected_dialog = idx
+                s.dialogs[idx].unread_count = 0u32
+            }
+        },
+        .SendStarterCard(card_idx) => {
+            let cards = fabushi_ui_specs.default_starter_cards()
+            if cards.get_view(card_idx) is .Some(card) {
+                let lang = s.lang_id()
+                let next_id = s.messages.len() + 1u64
+                let prompt_text = card.prompt(lang)
+                let title_text = card.title(lang)
+                s.messages.push(DesktopMessage {
+                    id: next_id,
+                    sender: if s.locale_zh { "我" } else { "You" },
+                    text: prompt_text,
+                    ts_label: "now",
+                    outgoing: true,
+                    kind_tag: card.id.clone(),
+                })
+                s.messages.push(DesktopMessage {
+                    id: next_id + 1u64,
+                    sender: "Fabushi AI",
+                    text: if s.locale_zh {
+                        "已收到「${title_text}」，正在由纯 Blood AI 引擎为你准备灵感回复。"
+                    } else {
+                        "Got \"${title_text}\" — preparing a thoughtful reply via the pure-Blood AI harness."
+                    },
+                    ts_label: "now",
+                    outgoing: false,
+                    kind_tag: "ai_reply",
+                })
+                s.status_banner = title_text
+            }
+        },
+        .ToggleUxMode => {
+            s.ux_mode = s.ux_mode.toggle()
+            if s.ux_mode is .Simple {
+                s.active_panel = ActiveWorkspacePanel.from_simple_tab(s.simple_tab)
+            }
+            s.status_banner = s.ux_mode.label(s.lang_id())
+        },
+        .ToggleInspector => {
+            s.inspector_open = !s.inspector_open
+        },
+        .CycleTheme => {
+            let total = fabushi_ui_specs.all_theme_presets().len()
+            if total > 0u64 {
+                s.theme_preset_idx = (s.theme_preset_idx + 1u64) % total
+            }
+            s.status_banner = s.active_theme().name
+        },
+        .SelectTheme(idx) => {
+            let total = fabushi_ui_specs.all_theme_presets().len()
+            if total > 0u64 {
+                s.theme_preset_idx = idx % total
+            }
+            s.status_banner = s.active_theme().name
+        },
+        .CycleBackdrop => {
+            s.backdrop_scene = next_backdrop(s.backdrop_scene)
+        },
+        .ToggleLocale => {
+            s.locale_zh = !s.locale_zh
+            s.audio_title = if s.locale_zh {
+                "金刚经 · 每日共修广播"
+            } else {
+                "Diamond Sutra · Daily Broadcast"
+            }
+        },
+        .OpenModal(kind) => {
+            if kind != .None {
+                s.modal_stack.push(kind)
+                s.active_modal = s.modal_stack.top()
+            }
+        },
+        .CloseModal => {
+            s.active_modal = s.modal_stack.pop()
+        },
+        .DismissAllModals => {
+            s.modal_stack.clear()
+            s.active_modal = .None
+        },
+        .SelectAuthTab(tab) => {
+            s.auth_tab = tab
+        },
+        .CycleAgentMode => {
+            s.agent_mode = match s.agent_mode {
+                .Build => .Plan,
+                .Plan => .Explore,
+                .Explore => .Build,
+            }
+        },
+        .NextProvider => {
+            let total = fabushi_harness.builtin_provider_presets().len()
+            if total > 0u64 {
+                s.provider_idx = (s.provider_idx + 1u64) % total
+            }
+        },
+        .PrevProvider => {
+            let total = fabushi_harness.builtin_provider_presets().len()
+            if total > 0u64 {
+                s.provider_idx = if s.provider_idx == 0u64 { total - 1u64 } else { s.provider_idx - 1u64 }
+            }
+        },
+        .NextWorld => {
+            let total = fabushi_fworld.builtin_world_catalog().len()
+            if total > 0u64 {
+                s.active_world_idx = (s.active_world_idx + 1u64) % total
+            }
+        },
+        .PrevWorld => {
+            let total = fabushi_fworld.builtin_world_catalog().len()
+            if total > 0u64 {
+                s.active_world_idx = if s.active_world_idx == 0u64 { total - 1u64 } else { s.active_world_idx - 1u64 }
+            }
+        },
+        .SwipeWorldYaw(delta_deg) => {
+            let next_yaw = s.world_yaw + delta_deg.to_f32()
+            s.world_yaw = if next_yaw >= 360.0f32 {
+                next_yaw - 360.0f32
+            } else if next_yaw < 0.0f32 {
+                next_yaw + 360.0f32
+            } else {
+                next_yaw
+            }
+        },
+        .ToggleAudioBar => {
+            s.audio_playing = !s.audio_playing
+        },
+        .EngageCuaKillSwitch => {
+            s.cua_kill_switch = true
+            s.cua_mode = .DryRun
+            s.status_banner = if s.locale_zh {
+                "CUA 急停开关已触发，所有自动化接管已立即终止"
+            } else {
+                "CUA Emergency Kill Switch engaged; automation halted"
+            }
+        },
+        .ResetCuaKillSwitch => {
+            s.cua_kill_switch = false
+        },
+        .CycleCuaMode => {
+            if !s.cua_kill_switch {
+                s.cua_mode = next_cua_mode(s.cua_mode)
+            }
+        },
+        .UpgradePlanTier => {
+            s.plan_tier = next_plan_tier(s.plan_tier)
+            s.usage_5h_pct = match s.plan_tier {
+                .Free => 0.78f32,
+                .Go => 0.24f32,
+                .GoPlus => 0.11f32,
+                .GoTeams => 0.16f32,
+                .Credits => 0.08f32,
+            }
+            s.usage_weekly_pct = match s.plan_tier {
+                .Free => 0.85f32,
+                .Go => 0.42f32,
+                .GoPlus => 0.19f32,
+                .GoTeams => 0.28f32,
+                .Credits => 0.12f32,
+            }
+        },
+        .SetCommunitySort(sort_mode) => {
+            s.community_sort = sort_mode
+        },
+        .NextDharmaSutra => {
+            let total = fabushi_harness.flagship_dharma_sutras().len()
+            if total > 0u64 {
+                s.dharma_sutra_idx = (s.dharma_sutra_idx + 1u64) % total
+            }
+        },
+        .TriggerSampleError => {
+            s.friendly_error = .Some(fabushi_ui_specs.translate_friendly_error("503 upstream overloaded"))
+        },
+        .DismissError => {
+            s.friendly_error = .None
+        },
+        .ResizeViewport(w, h) => {
+            s.window_w = w.to_f32()
+            s.window_h = h.to_f32()
+        },
+        .Quit => {
+            s.quit_requested = true
+            cmds.quit()
+        },
+    }
+}
+
+/// Adapter matching `ui.Scene.input_with`'s owned `Cmds` signature for headless UI tests.
+pub fn update_desktop_scene(
+    mut s: DesktopState,
+    move msg: DesktopMsg,
+    move cmds: ui.Cmds<DesktopMsg>,
+) -> ui.Cmds<DesktopMsg> {
+    let c = move cmds
+    update_desktop(mut s, move msg, mut c)
+    move c
+}

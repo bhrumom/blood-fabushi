@@ -1,0 +1,158 @@
+/// End-to-end SQLite + HTTP Exchange + MiniApp Server tests for `fabushi_server`.
+namespace fabushi_server
+
+priv fn res_text(r: http.TestRes) -> str {
+    std.text.from_utf8_slice(r.body.view_of()) ?? ""
+}
+
+priv fn has_header(r: http.TestRes, name: str, expected: str) -> bool {
+    for h in r.headers {
+        if h.0 == name && h.1 == expected { return true }
+    }
+    false
+}
+
+priv fn run_im_and_media_suite(
+    st_mux: std.sync.Mutex<ServerState>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } fails { std.json.Bad } {
+    provide { LiveServerStore(st_mux), FabushiExchange } {
+        // 1. Health, Ready (real bsqlite R/W probe), Status, Metrics.
+        let r_health: http.TestRes = http.call_exchange(http.TestReq.get("/health"))
+        assert r_health.status == 200u16 && res_text(r_health).contains("4.0.0-beta.1")
+
+        let r_ready: http.TestRes = http.call_exchange(http.TestReq.get("/ready"))
+        assert r_ready.status == 200u16 && res_text(r_ready).contains("bsqlite_wal_ok")
+
+        let r_status: http.TestRes = http.call_exchange(http.TestReq.get("/api/v1/status"))
+        assert r_status.status == 200u16 && res_text(r_status).contains("im_parity_73")
+
+        // 2. Register & Login + Bearer session verification.
+        let r_reg: http.TestRes = http.call_exchange(
+            http.TestReq.post("/api/v1/auth/register")
+                .body_json(r#"{"username":"alice","display_name":"Alice","password":"strongpassword123"}"#)
+        )
+        assert r_reg.status == 200u16
+        let reg_dto: AuthTokenResponse = std.json.decode<AuthTokenResponse>(res_text(r_reg))?
+        assert reg_dto.ok && reg_dto.token.starts_with("fb_sess_")
+
+        let r_me: http.TestRes = http.call_exchange(
+            http.TestReq.get("/api/v1/auth/me").bearer(reg_dto.token.clone())
+        )
+        assert r_me.status == 200u16 && res_text(r_me).contains("authenticated")
+
+        // 3. Create Chat, Send Message, verify PTS increment & Sync Difference & Search.
+        let r_chat: http.TestRes = http.call_exchange(
+            http.TestReq.post("/api/v1/chats")
+                .bearer(reg_dto.token.clone())
+                .body_json(r#"{"title":"Blood Engineering","kind":"group"}"#)
+        )
+        assert r_chat.status == 201u16
+        let chat: ChatRecordDto = std.json.decode<ChatRecordDto>(res_text(r_chat))?
+
+        let r_msg: http.TestRes = http.call_exchange(
+            http.TestReq.post("/api/v1/chats/${chat.id}/messages")
+                .bearer(reg_dto.token.clone())
+                .body_json(r#"{"text":"Pure Blood zero-unsafe IM works!"}"#)
+        )
+        assert r_msg.status == 201u16
+        let msg: MessageRecordDto = std.json.decode<MessageRecordDto>(res_text(r_msg))?
+        assert msg.pts >= 1i64
+
+        let r_diff: http.TestRes = http.call_exchange(http.TestReq.get("/api/v1/sync/difference?pts=0"))
+        assert r_diff.status == 200u16 && res_text(r_diff).contains("zero-unsafe")
+
+        let r_search: http.TestRes = http.call_exchange(http.TestReq.get("/api/v1/search?q=Blood"))
+        assert r_search.status == 200u16 && res_text(r_search).contains("zero-unsafe")
+
+        // 4. Media CAS upload + RFC 7233 HTTP 206 Partial Content Range download.
+        let r_up: http.TestRes = http.call_exchange(
+            http.TestReq.post("/api/v1/media/upload")
+                .header("Content-Type", "application/octet-stream")
+                .body_text("0123456789ABCDEF")
+        )
+        assert r_up.status == 201u16
+        let up: MediaUploadResult = std.json.decode<MediaUploadResult>(res_text(r_up))?
+        let r_range: http.TestRes = http.call_exchange(
+            http.TestReq.get("/api/v1/media/${up.sha256}").header("Range", "bytes=4-9")
+        )
+        assert r_range.status == 206u16 && res_text(r_range) == "456789"
+
+        // 5. Prometheus metrics exposition.
+        let r_met: http.TestRes = http.call_exchange(http.TestReq.get("/metrics"))
+        assert r_met.status == 200u16 && res_text(r_met).contains("fabushi_http_requests_total")
+    }
+}
+
+priv fn run_ecosystem_suite(
+    st_mux: std.sync.Mutex<ServerState>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } fails { std.json.Bad } {
+    provide { LiveServerStore(st_mux), FabushiExchange } {
+        // 1. Self-Hosted Bot API.
+        let r_bot: http.TestRes = http.call_exchange(
+            http.TestReq.post("/api/v1/bots").body_json(r#"{"username":"dharma_bot"}"#)
+        )
+        assert r_bot.status == 201u16 && res_text(r_bot).contains("1001:FB_")
+
+        // 2. Metered AI Inference with PII masking & 2-phase CreditLedger capture.
+        let r_inf: http.TestRes = http.call_exchange(
+            http.TestReq.post("/v1/chat/completions")
+                .body_json(r#"{"model":"fabushi-fast","prompt":"Use key sk-live-secret1234567890abcd for test","estimated_credits":25}"#)
+        )
+        assert r_inf.status == 200u16
+        let inf: InferenceChatResponse = std.json.decode<InferenceChatResponse>(res_text(r_inf))?
+        assert inf.credits_charged == 25u64 && inf.pii_masked
+
+        // 3. Legacy `/api/v1/openbot/providers` rewrites cleanly with Deprecation: true header.
+        let r_leg: http.TestRes = http.call_exchange(http.TestReq.get("/api/v1/openbot/providers"))
+        assert r_leg.status == 200u16 && has_header(r_leg, "Deprecation", "true")
+
+        // 4. Embedded ATProto PDS + AppView XRPC.
+        let r_did: http.TestRes = http.call_exchange(http.TestReq.get("/.well-known/did.json"))
+        assert r_did.status == 200u16 && res_text(r_did).contains("did:web:connect.ombhrum.com")
+
+        let r_rec: http.TestRes = http.call_exchange(
+            http.TestReq.post("/xrpc/com.atproto.repo.createRecord")
+                .body_json(r#"{"repo":"did:web:connect.ombhrum.com","collection":"app.bsky.feed.post","text":"Hello ATProto from Pure Blood!"}"#)
+        )
+        assert r_rec.status == 200u16 && res_text(r_rec).contains("commit_cid")
+
+        // 5. Community For-You feed & 3D Worlds manifest.
+        let r_comm: http.TestRes = http.call_exchange(http.TestReq.get("/api/v1/community/feed"))
+        assert r_comm.status == 200u16 && res_text(r_comm).contains("post_id")
+
+        let r_worlds: http.TestRes = http.call_exchange(http.TestReq.get("/api/v1/fabushi/worlds/manifest"))
+        assert r_worlds.status == 200u16 && res_text(r_worlds).contains("world-slices-xxl")
+
+        // 6. WebRTC ephemeral TURN credentials.
+        let r_turn: http.TestRes = http.call_exchange(http.TestReq.get("/api/v1/rtc/turn-credentials"))
+        assert r_turn.status == 200u16 && res_text(r_turn).contains("username")
+    }
+}
+
+test "server bsqlite WAL persistence, auth, chats, messages, PTS sync, search, and media HTTP 206 Range" {
+    provide { std.sys.Host } {
+        let st: ServerState = ServerState.new(ServerStartConfig { in_memory_db: true })?
+        let st_mux: std.sync.Mutex<ServerState> = std.sync.Mutex.new<ServerState>(move st)
+        defer { std.sync.Mutex.into_inner<ServerState>(move st_mux).close() }
+        run_im_and_media_suite(st_mux)?
+    }
+}
+
+test "server Self-Hosted Bot API, Billing/Inference, Harness legacy rewrite, ATProto XRPC, Community, and MiniApp" {
+    provide { std.sys.Host } {
+        let st: ServerState = ServerState.new(ServerStartConfig { in_memory_db: true })?
+        let st_mux: std.sync.Mutex<ServerState> = std.sync.Mutex.new<ServerState>(move st)
+        defer { std.sync.Mutex.into_inner<ServerState>(move st_mux).close() }
+        run_ecosystem_suite(st_mux)?
+    }
+
+    // 7. Standalone MiniApp Server loopback test (Flagship 全球法布施 + CSP header).
+    provide { MiniAppServerApp } {
+        let mh: http.Response = http.call(http.Method.Get, "/health")
+        assert mh.status == 200u16
+        let idx: http.Response = http.call(http.Method.Get, "/")
+        assert idx.status == 200u16 && idx.header("Content-Security-Policy") is .Some(_)
+        let sutras: http.Response = http.call(http.Method.Get, "/api/v1/dharma/sutras")
+        assert sutras.status == 200u16
+    }
+}

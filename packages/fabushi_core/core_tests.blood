@@ -1,0 +1,85 @@
+/// Unit tests for fabushi_core primitives, bitflags, fencing, purity, deep links, and errors.
+namespace fabushi_core
+
+test "PeerId packs and unpacks losslessly across all peer kinds" {
+    let u = PeerId.user(123_456_789u64)
+    assert PeerId.from_packed(u.to_packed()) == u
+    let c = PeerId.chat(987_654u64)
+    assert PeerId.from_packed(c.to_packed()) == c
+    let ch = PeerId.channel(42_000_000_001u64)
+    assert PeerId.from_packed(ch.to_packed()) == ch
+    let f = PeerId.fake(77u64)
+    assert PeerId.from_packed(f.to_packed()) == f
+}
+
+test "MsgId distinguishes server and provisional IDs" {
+    let srv = MsgId.new(100i64)
+    assert srv.is_server() && !srv.is_provisional()
+    let prov = MsgId.provisional(42u64)
+    assert prov.is_provisional() && !prov.is_server()
+}
+
+test "AdminRights covers all 20 flags and BannedRights enforces expiry" {
+    let owner = AdminRights.owner()
+    assert owner.has(ADMIN_CHANGE_INFO) && owner.has(ADMIN_MANAGE_BOTS)
+    let stripped = owner.without(ADMIN_BAN_USERS)
+    assert !stripped.has(ADMIN_BAN_USERS) && stripped.has(ADMIN_PIN_MESSAGES)
+
+    let ban = BannedRights { bits: BAN_SEND_MESSAGES | BAN_SEND_MEDIA, until_date_ms: 2_000i64 }
+    assert ban.is_active_at(1_500i64)
+    assert !ban.is_active_at(2_000i64)
+    let perm = BannedRights { bits: BAN_VIEW_MESSAGES, until_date_ms: 0i64 }
+    assert perm.is_active_at(999_999_999i64)
+}
+
+test "GenerationFence and SessionToken verify in constant time" {
+    let fence = GenerationFence.new(1u64)
+    assert fence.is_valid(1u64)
+    let next = fence.advance()
+    assert next == 2u64 && !fence.is_valid(1u64) && fence.is_valid(2u64)
+
+    let raw = "fb_tok_secret_value_12345"
+    let tok = SessionToken {
+        session_id: "sess_1",
+        user_id: UserId.new(42u64),
+        created_at_ms: 1_000i64,
+        expires_at_ms: 5_000i64,
+        device_name: "macOS Desktop",
+        token_hash_hex: hash_bearer_token(raw),
+    }
+    assert tok.verify_token(raw)
+    assert !tok.verify_token("fb_tok_wrong_value_12345")
+    assert !tok.is_expired(4_999i64) && tok.is_expired(5_000i64)
+}
+
+test "Zero-Telegram-DC purity blocks all Telegram hosts and generates self-hosted links" {
+    assert is_forbidden_telegram_host("api.telegram.org")
+    assert is_forbidden_telegram_host("T.ME")
+    assert is_forbidden_telegram_host("149.154.167.50")
+    assert is_forbidden_telegram_host("91.108.56.100")
+    assert is_forbidden_outbound_url("https://api.telegram.org/bot123/getMe")
+    assert is_forbidden_outbound_url("https://t.me/somechannel")
+    assert !is_forbidden_telegram_host("connect.ombhrum.com")
+    assert !is_forbidden_outbound_url("https://connect.ombhrum.com/api/v1/status")
+
+    assert build_invite_url("https://connect.ombhrum.com/", "abc123") == "https://connect.ombhrum.com/join/abc123"
+    assert build_folder_url("https://connect.ombhrum.com", "devs") == "https://connect.ombhrum.com/addlist/devs"
+    assert build_miniapp_url("https://connect.ombhrum.com", "fabushi_bot", "fabushi") == "https://connect.ombhrum.com/miniapps/fabushi_bot/fabushi"
+}
+
+test "DeepLink parses fabushi, self-hosted HTTPS, and compatibility inbound links" {
+    assert parse_deep_link("fabushi://join?invite=xyz") == DeepLink.JoinInvite { hash: "xyz" }
+    assert parse_deep_link("https://connect.ombhrum.com/miniapps/fabushi_bot/dharma?startapp=sutra1")
+        == DeepLink.OpenMiniApp { bot_username: "fabushi_bot", short_name: "dharma", start_param: .Some("sutra1") }
+    assert parse_deep_link("https://connect.ombhrum.com/addlist/work") == DeepLink.JoinFolder { slug: "work" }
+    assert parse_deep_link("https://connect.ombhrum.com/general/42") == DeepLink.OpenMessage { peer: "general", msg_id: 42i64 }
+    assert parse_deep_link("tg://resolve?domain=alice&start=hi")
+        == DeepLink.ResolveUsername { username: "alice", start_param: .Some("hi") }
+}
+
+test "ActionBus exports canonical schema and FabushiError maps HTTP statuses" {
+    let schema = default_action_schema()
+    assert schema.program_name == "fabushi" && schema.actions.len() >= 10u64
+    let err = FabushiError.RateLimited { retry_after_secs: 30u64, limit_name: "go_5h" }
+    assert err.http_status() == 429u16 && err.error_code() == "rate_limited"
+}

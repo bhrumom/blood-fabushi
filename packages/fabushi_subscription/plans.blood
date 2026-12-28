@@ -1,0 +1,297 @@
+/// Tiered Subscription Plans (`Free`/`Go`/`GoPlus`/`GoTeams`/`Credits`),
+/// Normalized 3-Window Go Allowance (`PPM_SCALE = 1_000_000`: 5h 20% / weekly 50% / monthly 100%),
+/// Extra Usage credit overflow, and Atomic 2-Phase Reserve/Capture Quota Engine (`OC-F08`, `OC-F09`).
+namespace fabushi_subscription
+
+pub const PPM_SCALE: u64 = 1_000_000u64
+pub const GO_WINDOW_5H_CAP_PPM: u64 = 200_000u64
+pub const GO_WINDOW_WEEKLY_CAP_PPM: u64 = 500_000u64
+pub const GO_WINDOW_MONTHLY_CAP_PPM: u64 = 1_000_000u64
+pub const GO_PLUS_MULTIPLIER: u64 = 4u64
+pub const GO_TEAMS_MIN_SEATS: u32 = 2u32
+pub const CREDIT_FEE_BPS: u64 = 460u64
+pub const CREDIT_FEE_FIXED_CENTS: u64 = 31u64
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum PlanTier {
+    Free,
+    Go,
+    GoPlus,
+    GoTeams,
+    Credits,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PlanSpec {
+    pub tier: PlanTier,
+    pub code: str,
+    pub display_name: str,
+    pub price_usd_cents: u64,
+    pub price_cny_fen: u64,
+    pub min_seats: u32,
+    pub monthly_allowance_ppm: u64,
+    pub daily_free_requests: u32,
+    pub daily_free_tokens: u64,
+}
+
+pub fn catalog_plans() -> Vec<PlanSpec> {
+    [
+        PlanSpec {
+            tier: .Free,
+            code: "free",
+            display_name: "Fabushi Free",
+            price_usd_cents: 0u64,
+            price_cny_fen: 0u64,
+            min_seats: 1u32,
+            monthly_allowance_ppm: 0u64,
+            daily_free_requests: 50u32,
+            daily_free_tokens: 200_000u64,
+        },
+        PlanSpec {
+            tier: .Go,
+            code: "go",
+            display_name: "Fabushi Go",
+            price_usd_cents: 1_000u64,
+            price_cny_fen: 6_800u64,
+            min_seats: 1u32,
+            monthly_allowance_ppm: PPM_SCALE,
+            daily_free_requests: 0u32,
+            daily_free_tokens: 0u64,
+        },
+        PlanSpec {
+            tier: .GoPlus,
+            code: "go_plus",
+            display_name: "Fabushi Go Plus",
+            price_usd_cents: 4_000u64,
+            price_cny_fen: 26_800u64,
+            min_seats: 1u32,
+            monthly_allowance_ppm: PPM_SCALE * GO_PLUS_MULTIPLIER,
+            daily_free_requests: 0u32,
+            daily_free_tokens: 0u64,
+        },
+        PlanSpec {
+            tier: .GoTeams,
+            code: "go_teams",
+            display_name: "Fabushi Go Teams",
+            price_usd_cents: 2_000u64,
+            price_cny_fen: 13_800u64,
+            min_seats: GO_TEAMS_MIN_SEATS,
+            monthly_allowance_ppm: PPM_SCALE * 2u64,
+            daily_free_requests: 0u32,
+            daily_free_tokens: 0u64,
+        },
+        PlanSpec {
+            tier: .Credits,
+            code: "credits",
+            display_name: "Pay-As-You-Go Credits",
+            price_usd_cents: 0u64,
+            price_cny_fen: 0u64,
+            min_seats: 1u32,
+            monthly_allowance_ppm: 0u64,
+            daily_free_requests: 0u32,
+            daily_free_tokens: 0u64,
+        },
+    ]
+}
+
+/// Computes total USD cents charged for a pay-as-you-go credit top-up (4.6% + $0.31 transparent fee).
+pub fn compute_credit_topup_total_cents(net_credit_cents: u64) -> u64 {
+    if net_credit_cents == 0u64 { return 0u64 }
+    let pct_fee = (net_credit_cents * CREDIT_FEE_BPS + 9_999u64) / 10_000u64
+    net_credit_cents + pct_fee + CREDIT_FEE_FIXED_CENTS
+}
+
+// --- 3-Window Go Allowance State ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct GoAllowanceWindow {
+    pub used_5h_ppm: u64 = 0u64,
+    pub cap_5h_ppm: u64 = GO_WINDOW_5H_CAP_PPM,
+    pub used_weekly_ppm: u64 = 0u64,
+    pub cap_weekly_ppm: u64 = GO_WINDOW_WEEKLY_CAP_PPM,
+    pub used_monthly_ppm: u64 = 0u64,
+    pub cap_monthly_ppm: u64 = GO_WINDOW_MONTHLY_CAP_PPM,
+    pub reset_5h_ms: i64 = 0i64,
+    pub reset_weekly_ms: i64 = 0i64,
+    pub reset_monthly_ms: i64 = 0i64,
+}
+
+pub fn GoAllowanceWindow.for_tier(tier: PlanTier, seats: u32) -> GoAllowanceWindow {
+    let mult: u64 = match tier {
+        .Go => 1u64,
+        .GoPlus => GO_PLUS_MULTIPLIER,
+        .GoTeams => std.num.max(seats.to_u64(), GO_TEAMS_MIN_SEATS.to_u64()) * 2u64,
+        _ => 0u64,
+    }
+    GoAllowanceWindow {
+        cap_5h_ppm: GO_WINDOW_5H_CAP_PPM * mult,
+        cap_weekly_ppm: GO_WINDOW_WEEKLY_CAP_PPM * mult,
+        cap_monthly_ppm: GO_WINDOW_MONTHLY_CAP_PPM * mult,
+    }
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub enum AllowanceDecision {
+    AllowedFromGo,
+    OverflowToExtraCredits { overflow_micro_usd: u64 },
+    LimitExceeded { limit_name: str, retry_after_secs: u64 },
+}
+
+/// Evaluates whether a request costing `cost_ppm` (and `cost_micro_usd`) fits in the 3-window Go allowance.
+pub fn evaluate_go_allowance(
+    win: GoAllowanceWindow,
+    cost_ppm: u64,
+    cost_micro_usd: u64,
+    extra_usage_enabled: bool,
+    credit_balance_micro_usd: u64,
+    now_ms: i64,
+) -> AllowanceDecision {
+    let hit_5h = win.used_5h_ppm + cost_ppm > win.cap_5h_ppm
+    let hit_week = win.used_weekly_ppm + cost_ppm > win.cap_weekly_ppm
+    let hit_month = win.used_monthly_ppm + cost_ppm > win.cap_monthly_ppm
+    if !hit_5h && !hit_week && !hit_month {
+        return AllowanceDecision.AllowedFromGo
+    }
+    if extra_usage_enabled && credit_balance_micro_usd >= cost_micro_usd {
+        return AllowanceDecision.OverflowToExtraCredits { overflow_micro_usd: cost_micro_usd }
+    }
+    if hit_5h {
+        let wait = if win.reset_5h_ms > now_ms { ((win.reset_5h_ms - now_ms) / 1000i64).to_u64() } else { 60u64 }
+        return AllowanceDecision.LimitExceeded { limit_name: "go_5h", retry_after_secs: wait }
+    }
+    if hit_week {
+        let wait = if win.reset_weekly_ms > now_ms { ((win.reset_weekly_ms - now_ms) / 1000i64).to_u64() } else { 3600u64 }
+        return AllowanceDecision.LimitExceeded { limit_name: "go_weekly", retry_after_secs: wait }
+    }
+    let wait = if win.reset_monthly_ms > now_ms { ((win.reset_monthly_ms - now_ms) / 1000i64).to_u64() } else { 86400u64 }
+    AllowanceDecision.LimitExceeded { limit_name: "go_monthly", retry_after_secs: wait }
+}
+
+// --- Atomic 2-Phase Reserve -> Capture -> Release/Expire Quota Engine ---
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum ReservationStatus {
+    Reserved,
+    Captured,
+    Released,
+    Expired,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct UsageReservation {
+    pub request_id: str,
+    pub workspace_id: str,
+    pub reserved_micro_usd: u64,
+    pub captured_micro_usd: u64 = 0u64,
+    pub status: ReservationStatus = .Reserved,
+    pub expires_at_ms: i64,
+}
+
+/// Zero-negative-balance credit ledger supporting idempotent 2-phase reserve/capture/release.
+pub struct CreditLedger {
+    pub available_micro_usd: u64 = 0u64,
+    pub held_micro_usd: u64 = 0u64,
+    pub reservations: Map<str, UsageReservation>,
+}
+
+pub fn CreditLedger.new(initial_micro_usd: u64) -> CreditLedger {
+    CreditLedger {
+        available_micro_usd: initial_micro_usd,
+        held_micro_usd: 0u64,
+        reservations: Map.new<str, UsageReservation>(),
+    }
+}
+
+pub fn CreditLedger.topup(mut l: CreditLedger, amount_micro_usd: u64) {
+    l.available_micro_usd += amount_micro_usd
+}
+
+/// Idempotently reserves `amount_micro_usd` for `request_id`; fails `PaymentRequired` if insufficient.
+pub fn CreditLedger.reserve(
+    mut l: CreditLedger,
+    request_id: str,
+    workspace_id: str,
+    amount_micro_usd: u64,
+    expires_at_ms: i64,
+) -> UsageReservation fails { fabushi_core.FabushiError } {
+    if l.reservations.get_view(request_id) is .Some(existing) {
+        return existing.to_owned()
+    }
+    if l.available_micro_usd < amount_micro_usd {
+        fail fabushi_core.FabushiError.PaymentRequired {
+            message: "Insufficient credit balance to reserve $amount_micro_usd micro-USD",
+        }
+    }
+    l.available_micro_usd -= amount_micro_usd
+    l.held_micro_usd += amount_micro_usd
+    let res = UsageReservation {
+        request_id: request_id.clone(),
+        workspace_id: workspace_id.clone(),
+        reserved_micro_usd: amount_micro_usd,
+        expires_at_ms,
+    }
+    l.reservations.insert(request_id.clone(), res.clone())
+    res
+}
+
+/// Captures actual cost (clamping overages to available balance so balance never goes negative)
+/// and immediately refunds unused hold back to `available_micro_usd`.
+pub fn CreditLedger.capture(
+    mut l: CreditLedger,
+    request_id: str,
+    actual_micro_usd: u64,
+) -> UsageReservation fails { fabushi_core.FabushiError } {
+    let existing = match l.reservations.remove(request_id) {
+        .Some(r) => r,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "reservation:$request_id" },
+    }
+    if existing.status != .Reserved {
+        l.reservations.insert(request_id.clone(), existing.clone())
+        return existing
+    }
+    let held = existing.reserved_micro_usd
+    if l.held_micro_usd >= held { l.held_micro_usd -= held } else { l.held_micro_usd = 0u64 }
+    let charged: u64 = if actual_micro_usd <= held {
+        l.available_micro_usd += held - actual_micro_usd
+        actual_micro_usd
+    } else {
+        let extra = actual_micro_usd - held
+        let take = std.num.min(extra, l.available_micro_usd)
+        l.available_micro_usd -= take
+        held + take
+    }
+    let updated = UsageReservation {
+        request_id: existing.request_id,
+        workspace_id: existing.workspace_id,
+        reserved_micro_usd: held,
+        captured_micro_usd: charged,
+        status: .Captured,
+        expires_at_ms: existing.expires_at_ms,
+    }
+    l.reservations.insert(request_id.clone(), updated.clone())
+    updated
+}
+
+/// Releases an unused reservation back into `available_micro_usd`.
+pub fn CreditLedger.release(mut l: CreditLedger, request_id: str) -> bool {
+    let existing = match l.reservations.remove(request_id) {
+        .Some(r) => r,
+        .None => return false,
+    }
+    if existing.status != .Reserved {
+        l.reservations.insert(request_id.clone(), existing)
+        return false
+    }
+    let held = existing.reserved_micro_usd
+    if l.held_micro_usd >= held { l.held_micro_usd -= held } else { l.held_micro_usd = 0u64 }
+    l.available_micro_usd += held
+    l.reservations.insert(request_id.clone(), UsageReservation {
+        request_id: existing.request_id,
+        workspace_id: existing.workspace_id,
+        reserved_micro_usd: held,
+        captured_micro_usd: 0u64,
+        status: .Released,
+        expires_at_ms: existing.expires_at_ms,
+    })
+    true
+}

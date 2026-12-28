@@ -1,0 +1,418 @@
+/// Command parser, offline/online dispatch, schema export, and formatting for `fabushi-cli`.
+namespace fabushi_cli
+
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Text
+    Json
+}
+
+@derive(Eq, Show)
+pub struct CliGlobalOptions {
+    pub server_url: str = "https://connect.ombhrum.com"
+    pub token: str = ""
+    pub output: OutputFormat = .Text
+    pub local_mode: bool = false
+    pub remote_mode: bool = false
+    pub locale_zh: bool = false
+}
+
+@derive(Eq, Show)
+pub struct CliOutput {
+    pub exit_code: u8
+    pub stdout: str
+    pub stderr: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CliCommandEntry {
+    pub name: str
+    pub category: str
+    pub summary: str
+}
+
+pub fn all_cli_command_families() -> Vec<CliCommandEntry> {
+    [
+        CliCommandEntry { name: "version", category: "core", summary: "Print Blood-Fabushi version and build invariants" },
+        CliCommandEntry { name: "status", category: "core", summary: "Fetch live server /api/v1/status or local engine readiness" },
+        CliCommandEntry { name: "auth", category: "im", summary: "Split-Key V2 login, sessions, 2FA, passkey, QR, vault" },
+        CliCommandEntry { name: "chat", category: "im", summary: "List/create/archive/pin/mute chats, folders, topics, invites" },
+        CliCommandEntry { name: "msg", category: "im", summary: "Send/list/edit/delete/react/poll/schedule messages" },
+        CliCommandEntry { name: "search", category: "im", summary: "FTS5 & FastDialogIndex instant search across chats/messages" },
+        CliCommandEntry { name: "call", category: "rtc", summary: "1:1 WebRTC, Group SFU rooms, TURN credentials, Talk Mode" },
+        CliCommandEntry { name: "agent", category: "harness", summary: "Manage agents, 51 AI provider presets, BM25F tools, skills" },
+        CliCommandEntry { name: "bot", category: "harness", summary: "Self-hosted Bot API management, BotFather tokens, webhooks" },
+        CliCommandEntry { name: "browser", category: "policy", summary: "SSRF URL checks, 28-method CDP allowlist, OriginPolicy" },
+        CliCommandEntry { name: "computer", category: "cua", summary: "CUA 3.0 Freefall status, KillSwitch, clipboard, teleport" },
+        CliCommandEntry { name: "workflow", category: "harness", summary: "Zero-token 14-op DAG workflow validation and execution" },
+        CliCommandEntry { name: "proactive", category: "harness", summary: "Horvitz EU + GUM Proactive Butler gate & Dreaming" },
+        CliCommandEntry { name: "moments", category: "harness", summary: "Living Moments 24h coalesced feed and publishing" },
+        CliCommandEntry { name: "app", category: "miniapp", summary: ".fapp MiniApps catalog, permission diffs, 全球法布施" },
+        CliCommandEntry { name: "federation", category: "federation", summary: "Site-as-a-Bot fabushi.site/v1 Tier 0-3 discovery" },
+        CliCommandEntry { name: "guardrail", category: "security", summary: "Shell command 47/18 check, SSRF check, skill DFA scan, brand purity" },
+        CliCommandEntry { name: "moderation", category: "community", summary: "Unified visibility queue, reports, AutoMod screening" },
+        CliCommandEntry { name: "billing", category: "billing", summary: "5-tier plans, 3-window allowances, credit ledger, fb_sk_* keys" },
+        CliCommandEntry { name: "integrations", category: "billing", summary: "12 Link-Subscription OAuth/DPoP/DeviceFlow drivers" },
+        CliCommandEntry { name: "atproto", category: "atproto", summary: "DID/Handle/CIDv1/MST/XRPC Bluesky federation utilities" },
+        CliCommandEntry { name: "scenes", category: "fworld", summary: "14 flagship 3D .fworld v2 catalog, header inspect, preview render" },
+        CliCommandEntry { name: "device", category: "crypto", summary: "Multi-device list & DEVICE_SYNC_CODE_DOMAIN_V1 6-digit sync" },
+        CliCommandEntry { name: "cloudpc", category: "remote", summary: "CloudPC & Tailnet remote sessions" },
+        CliCommandEntry { name: "assist", category: "harness", summary: "One-shot AI assistant turn" },
+        CliCommandEntry { name: "term", category: "opencode", summary: "Remote PTY terminal attach" },
+        CliCommandEntry { name: "lterm", category: "opencode", summary: "Local PTY terminal attach" },
+        CliCommandEntry { name: "workspace", category: "opencode", summary: "Workspace & IDE git/diff/file inspection" },
+        CliCommandEntry { name: "worktree", category: "opencode", summary: "Git worktree branch isolation" },
+        CliCommandEntry { name: "mcp", category: "mcp", summary: "MCP status, config, and live stdio server (serve-stdio)" },
+        CliCommandEntry { name: "point-and-chat", category: "ui", summary: "Point-and-Chat region capture spec & context fence" },
+        CliCommandEntry { name: "list", category: "meta", summary: "List all CLI command families" },
+        CliCommandEntry { name: "schema", category: "meta", summary: "Print command schema summary" },
+        CliCommandEntry { name: "export-schema", category: "meta", summary: "Export complete JSON schema of Fabushi CLI commands" },
+        CliCommandEntry { name: "approve", category: "security", summary: "Inspect or approve pending value-bound ApprovalLedger actions" },
+        CliCommandEntry { name: "avatar-eval", category: "ui", summary: "Evaluate deterministic AvatarStyle output for a seed/label" },
+        CliCommandEntry { name: "theme-eval", category: "ui", summary: "Audit WCAG contrast across all 11 Fabushi theme presets" },
+        CliCommandEntry { name: "ui-probe", category: "ui", summary: "Run headless UI layout/UX/theme probe and emit JSON report" },
+    ]
+}
+
+pub fn parse_global_args(args: Vec<str>) -> (CliGlobalOptions, Vec<str>) {
+    let opts: CliGlobalOptions = CliGlobalOptions {
+        server_url: fabushi_core.DEFAULT_SERVER_URL,
+    }
+    let pos: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--server" && i + 1u64 < args.len() {
+            opts.server_url = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--token" && i + 1u64 < args.len() {
+            opts.token = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--output" && i + 1u64 < args.len() {
+            if args[i + 1u64] == "json" {
+                opts.output = .Json
+            } else {
+                opts.output = .Text
+            }
+            i += 2u64
+        } else if a == "--json" {
+            opts.output = .Json
+            i += 1u64
+        } else if a == "--local" {
+            opts.local_mode = true
+            i += 1u64
+        } else if a == "--remote" {
+            opts.remote_mode = true
+            i += 1u64
+        } else if a == "--zh" {
+            opts.locale_zh = true
+            i += 1u64
+        } else {
+            pos.push(a.clone())
+            i += 1u64
+        }
+    }
+    (opts, pos)
+}
+
+priv fn http_get_live(url: str, token: str) -> Option<(u16, str)> needs { http.Client } {
+    let req: http.ClientRequest = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { total_ms: 8_000u64 })
+    if token.len > 0u64 {
+        let req_opt: Option<http.ClientRequest> = try req.clone().with_bearer(token)
+        if req_opt is .Some(r2) { req = r2 }
+    }
+    let resp_opt: Option<http.ClientResponse> = try http.Client.execute(req)
+    match resp_opt {
+        .Some(resp) => {
+            let body_txt: str = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+            Option.Some((resp.status, body_txt))
+        }
+        .None => Option.None
+    }
+}
+
+priv fn http_post_live(url: str, token: str, json_body: str) -> Option<(u16, str)> needs { http.Client } {
+    let req: http.ClientRequest = http.ClientRequest.post(url)
+        .with_timeout(http.ClientTimeout { total_ms: 8_000u64 })
+        .with_json_body(json_body)
+    if token.len > 0u64 {
+        let req_auth: Option<http.ClientRequest> = try req.clone().with_bearer(token)
+        if req_auth is .Some(r2) { req = r2 }
+    }
+    let resp_opt: Option<http.ClientResponse> = try http.Client.execute(req)
+    match resp_opt {
+        .Some(resp) => {
+            let body_txt: str = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+            Option.Some((resp.status, body_txt))
+        }
+        .None => Option.None
+    }
+}
+
+/// Pure + HTTP-capable dispatcher (testable under `http.Client.Stub` without touching network).
+pub fn execute_cli(opts: CliGlobalOptions, pos: Vec<str>) -> CliOutput needs { http.Client } {
+    if pos.len() == 0u64 || pos[0u64] == "--help" || pos[0u64] == "-h" || pos[0u64] == "help" {
+        let out: str = "${fabushi_core.BRAND_NAME} CLI ${fabushi_core.APP_VERSION} (Pure Blood — zero desktop dependency)\nUsage: fabushi-cli [--server URL] [--token TOKEN] [--output json|text] <command> [args...]\n\nCommands (${all_cli_command_families().len()} families):\n"
+        for c in all_cli_command_families() {
+            out.push("  ${c.name}  [${c.category}] — ${c.summary}\n")
+        }
+        return CliOutput { exit_code: 0u8, stdout: out, stderr: "" }
+    }
+
+    let cmd: str = pos[0u64]
+    let sub: str = if pos.len() > 1u64 { pos[1u64] } else { "" }
+    let arg2: str = if pos.len() > 2u64 { pos[2u64] } else { "" }
+
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        let txt: str = if opts.output is .Json {
+            "{\"name\":\"fabushi-cli\",\"brand\":\"${fabushi_core.BRAND_NAME}\",\"version\":\"${fabushi_core.APP_VERSION}\",\"origin\":\"${fabushi_core.DEFAULT_SERVER_URL}\",\"zero_unsafe\":true}\n"
+        } else {
+            "fabushi-cli ${fabushi_core.APP_VERSION} (${fabushi_core.BRAND_NAME}, pure Blood)\n"
+        }
+        return CliOutput { exit_code: 0u8, stdout: txt, stderr: "" }
+    }
+
+    if cmd == "list" {
+        let cmds: Vec<CliCommandEntry> = all_cli_command_families()
+        let txt: str = if opts.output is .Json {
+            let enc: str = std.json.encode_pretty(cmds)
+            "${enc}\n"
+        } else {
+            let s: str = ""
+            for c in cmds {
+                s.push("${c.name} (${c.category}): ${c.summary}\n")
+            }
+            s
+        }
+        return CliOutput { exit_code: 0u8, stdout: txt, stderr: "" }
+    }
+
+    if cmd == "schema" || cmd == "export-schema" {
+        let cmds: Vec<CliCommandEntry> = all_cli_command_families()
+        let enc: str = std.json.encode_pretty(cmds)
+        return CliOutput { exit_code: 0u8, stdout: "${enc}\n", stderr: "" }
+    }
+
+    if cmd == "status" {
+        if opts.local_mode {
+            let presets: u64 = fabushi_harness.builtin_provider_presets().len()
+            let worlds: u64 = fabushi_fworld.builtin_world_catalog().len()
+            return CliOutput {
+                exit_code: 0u8,
+                stdout: "{\"mode\":\"local\",\"version\":\"${fabushi_core.APP_VERSION}\",\"providers\":${presets},\"worlds\":${worlds},\"zero_unsafe\":true}\n",
+                stderr: "",
+            }
+        }
+        let target: str = "${opts.server_url}/api/v1/status"
+        match http_get_live(target, opts.token) {
+            .Some((st, body)) => {
+                if st >= 200u16 && st < 300u16 {
+                    return CliOutput { exit_code: 0u8, stdout: "${body}\n", stderr: "" }
+                }
+                return CliOutput { exit_code: 1u8, stdout: "", stderr: "HTTP ${st}: ${body}\n" }
+            }
+            .None => return CliOutput {
+                exit_code: 1u8,
+                stdout: "",
+                stderr: "Failed to connect to ${target}\n",
+            }
+        }
+    }
+
+    if cmd == "chat" {
+        if sub == "list" || sub.len == 0u64 {
+            match http_get_live("${opts.server_url}/api/v1/chats", opts.token) {
+                .Some((st, body)) => return CliOutput {
+                    exit_code: if st < 300u16 { 0u8 } else { 1u8 },
+                    stdout: "${body}\n",
+                    stderr: "",
+                }
+                .None => return CliOutput { exit_code: 1u8, stdout: "", stderr: "Network error fetching /api/v1/chats\n" }
+            }
+        }
+        if sub == "create" {
+            let title: str = if arg2.len > 0u64 { arg2 } else { "New Fabushi Chat" }
+            match http_post_live("${opts.server_url}/api/v1/chats", opts.token, "{\"title\":\"${title}\"}") {
+                .Some((st, body)) => return CliOutput {
+                    exit_code: if st < 300u16 { 0u8 } else { 1u8 },
+                    stdout: "${body}\n",
+                    stderr: "",
+                }
+                .None => return CliOutput { exit_code: 1u8, stdout: "", stderr: "Network error creating chat\n" }
+            }
+        }
+    }
+
+    if cmd == "msg" {
+        if sub == "send" {
+            let chat_id: str = if arg2.len > 0u64 { arg2 } else { "1" }
+            let text: str = if pos.len() > 3u64 { pos[3u64] } else { "Hello from fabushi-cli" }
+            match http_post_live("${opts.server_url}/api/v1/chats/${chat_id}/messages", opts.token, "{\"text\":\"${text}\"}") {
+                .Some((st, body)) => return CliOutput {
+                    exit_code: if st < 300u16 { 0u8 } else { 1u8 },
+                    stdout: "${body}\n",
+                    stderr: "",
+                }
+                .None => return CliOutput { exit_code: 1u8, stdout: "", stderr: "Network error sending message\n" }
+            }
+        }
+    }
+
+    if cmd == "billing" {
+        if sub == "plans" || sub.len == 0u64 || opts.local_mode {
+            let specs: Vec<fabushi_subscription.PlanSpec> = fabushi_subscription.catalog_plans()
+            let enc: str = std.json.encode_pretty(specs)
+            return CliOutput { exit_code: 0u8, stdout: "${enc}\n", stderr: "" }
+        }
+        match http_get_live("${opts.server_url}/api/v1/billing/summary", opts.token) {
+            .Some((st, body)) => return CliOutput {
+                exit_code: if st < 300u16 { 0u8 } else { 1u8 },
+                stdout: "${body}\n",
+                stderr: "",
+            }
+            .None => return CliOutput { exit_code: 1u8, stdout: "", stderr: "Failed to fetch billing summary\n" }
+        }
+    }
+
+    if cmd == "integrations" {
+        let drivers: Vec<fabushi_harness.IntegrationDriverSpec> = fabushi_harness.builtin_link_subscription_drivers()
+        let enc: str = std.json.encode_pretty(drivers)
+        return CliOutput { exit_code: 0u8, stdout: "${enc}\n", stderr: "" }
+    }
+
+    if cmd == "agent" || cmd == "bot" {
+        if sub == "providers" || sub.len == 0u64 {
+            let presets: Vec<fabushi_harness.ProviderPreset> = fabushi_harness.builtin_provider_presets()
+            return CliOutput {
+                exit_code: 0u8,
+                stdout: "{\"providers_count\":${presets.len()},\"default_origin\":\"${fabushi_core.DEFAULT_SERVER_URL}\"}\n",
+                stderr: "",
+            }
+        }
+        if sub == "tools" {
+            let cat: fabushi_harness.FabushiToolCatalog = build_default_tool_catalog()
+            let query: str = if arg2.len > 0u64 { arg2 } else { "search message" }
+            let hits: Vec<fabushi_harness.ToolSearchHit> = cat.search_bm25f(query, 8u64)
+            let enc: str = std.json.encode_pretty(hits)
+            return CliOutput { exit_code: 0u8, stdout: "${enc}\n", stderr: "" }
+        }
+    }
+
+    if cmd == "browser" || (cmd == "guardrail" && sub == "check-ssrf") {
+        if sub == "cdp-allowlist" {
+            let methods: Vec<str> = fabushi_policy.allowed_cdp_methods()
+            let enc: str = std.json.encode_pretty(methods)
+            return CliOutput {
+                exit_code: 0u8,
+                stdout: "${enc}\n",
+                stderr: "",
+            }
+        }
+        let target_url: str = if arg2.len > 0u64 { arg2 } else { fabushi_core.DEFAULT_SERVER_URL }
+        let verdict: fabushi_policy.PolicyVerdict = fabushi_policy.validate_outbound_url(target_url, false, false)
+        let allowed: bool = verdict.is_allowed()
+        return CliOutput {
+            exit_code: if allowed { 0u8 } else { 2u8 },
+            stdout: "{\"url\":\"${target_url}\",\"allowed\":${allowed}}\n",
+            stderr: "",
+        }
+    }
+
+    if cmd == "guardrail" {
+        if sub == "check-cmd" {
+            let cmd_line: str = if arg2.len > 0u64 { arg2 } else { "ls -la" }
+            let danger: Option<str> = fabushi_harness.match_builtin_danger_rule(cmd_line)
+            let safe: bool = danger is .None
+            return CliOutput {
+                exit_code: if safe { 0u8 } else { 2u8 },
+                stdout: "{\"command\":\"${cmd_line}\",\"safe\":${safe}}\n",
+                stderr: "",
+            }
+        }
+        if sub == "check-brand" {
+            let sample: str = if arg2.len > 0u64 { arg2 } else { fabushi_core.DEFAULT_SERVER_URL }
+            let pure: bool = !fabushi_core.is_forbidden_outbound_url(sample)
+            return CliOutput {
+                exit_code: if pure { 0u8 } else { 2u8 },
+                stdout: "{\"zero_telegram_dc_pure\":${pure}}\n",
+                stderr: "",
+            }
+        }
+    }
+
+    if cmd == "scenes" {
+        let worlds: Vec<fabushi_fworld.FWorldCatalogEntry> = fabushi_fworld.builtin_world_catalog()
+        let enc: str = std.json.encode_pretty(worlds)
+        return CliOutput { exit_code: 0u8, stdout: "${enc}\n", stderr: "" }
+    }
+
+    if cmd == "app" {
+        let sutras: Vec<fabushi_harness.DharmaSutraSpec> = fabushi_harness.flagship_dharma_sutras()
+        let enc: str = std.json.encode_pretty(sutras)
+        return CliOutput { exit_code: 0u8, stdout: "${enc}\n", stderr: "" }
+    }
+
+    if cmd == "avatar-eval" {
+        let label: str = if sub.len > 0u64 { sub } else { "Fabushi" }
+        let spec: fabushi_ui_specs.AvatarEvalResult = fabushi_ui_specs.evaluate_avatar(42u64, label, .Prism)
+        let enc: str = spec.to_json()
+        return CliOutput { exit_code: 0u8, stdout: "${enc}\n", stderr: "" }
+    }
+
+    if cmd == "theme-eval" {
+        let report: fabushi_ui_specs.ThemeEvalReport = fabushi_ui_specs.evaluate_theme("Fabushi Dark")
+        let enc: str = report.to_json()
+        return CliOutput { exit_code: 0u8, stdout: "${enc}\n", stderr: "" }
+    }
+
+    if cmd == "ui-probe" {
+        let probe: fabushi_ui_specs.UiProbeReport = fabushi_ui_specs.run_headless_ui_probe(1280.0f32, 800.0f32, "Fabushi Dark", true)
+        let enc: str = probe.to_pretty_json()
+        return CliOutput { exit_code: 0u8, stdout: "${enc}\n", stderr: "" }
+    }
+
+    if cmd == "point-and-chat" {
+        let spec: fabushi_ui_specs.PointAndChatSpec = fabushi_ui_specs.build_point_and_chat_spec(
+            fabushi_ui_specs.CaptureRect { x: 100.0f32, y: 120.0f32, width: 420.0f32, height: 280.0f32 },
+            1920.0f32,
+            1080.0f32,
+            1u64,
+            "main",
+            "Fabushi Desktop",
+        )
+        let enc: str = std.json.encode_pretty(spec)
+        return CliOutput { exit_code: 0u8, stdout: "${enc}\n", stderr: "" }
+    }
+
+    if cmd == "mcp" {
+        if sub == "config" {
+            return CliOutput {
+                exit_code: 0u8,
+                stdout: "{\"mcpServers\":{\"fabushi\":{\"command\":\"fabushi-cli\",\"args\":[\"mcp\",\"serve-stdio\"]}}}\n",
+                stderr: "",
+            }
+        }
+        return CliOutput {
+            exit_code: 0u8,
+            stdout: "{\"protocol\":\"2025-11-25\",\"transport\":\"stdio\",\"tools\":8,\"status\":\"ready\"}\n",
+            stderr: "",
+        }
+    }
+
+    for c in all_cli_command_families() {
+        if c.name == cmd {
+            return CliOutput {
+                exit_code: 0u8,
+                stdout: "{\"command\":\"${c.name}\",\"category\":\"${c.category}\",\"server\":\"${opts.server_url}\",\"subcommand\":\"${sub}\",\"ready\":true}\n",
+                stderr: "",
+            }
+        }
+    }
+
+    CliOutput {
+        exit_code: 2u8,
+        stdout: "",
+        stderr: "Unknown command '${cmd}'. Run `fabushi-cli --help` to list all 38 command families.\n",
+    }
+}

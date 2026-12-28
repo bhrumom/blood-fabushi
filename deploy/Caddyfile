@@ -1,0 +1,32 @@
+# Caddy TLS 1.3 Edge Reverse Proxy for Blood-Fabushi
+# IMPORTANT: Terminate public internet TLS here (Caddy / Cloudflare) while running
+# `fabushi-server` on private cleartext HTTP/1.1 + RFC 6455 WebSocket inside Docker/localhost.
+# Blood v0.0.25 pure-Blood `pkg/tls` is pre-alpha/unaudited and does not support TLS Upgrade.
+
+{$FABUSHI_DOMAIN:connect.ombhrum.com} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+
+	# Standalone Flagship 全球法布施 & .fapp MiniApp Host
+	handle_path /miniapps/* {
+		reverse_proxy fabushi-miniapp-server:8090
+	}
+
+	# Restrict /metrics to internal networks in production
+	@metrics path /metrics
+	handle @metrics {
+		@external not remote_ip private_ranges
+		respond @external 403
+		reverse_proxy fabushi-server:8080
+	}
+
+	# Unified Fabushi API, SSE, ATProto XRPC, Bot API, and RFC 6455 WebSocket (`/api/v1/ws`)
+	reverse_proxy fabushi-server:8080 {
+		flush_interval -1
+	}
+}

@@ -1,0 +1,20 @@
+# Build outputs and caches
+/dist/
+/release/
+/target/
+/*.bin
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+.blood/
+.DS_Store
+
+# Runtime local data
+/data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local

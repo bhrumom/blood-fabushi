@@ -1,0 +1,62 @@
+/// Unit tests for fabushi_crypto: Argon2id, Split-Key V2, Vault AEAD, TURN HMAC-SHA1,
+/// Ed25519 signing, X3DH + Double Ratchet round-trip, and order-independent safety emojis.
+namespace fabushi_crypto
+
+test "Split-Key V2, Argon2id, Vault ChaCha20-Poly1305, and TURN credentials work end-to-end" {
+    let pepper = std.bytes.of_str("server-pepper-32-bytes-012345678")
+    let s1 = split_key_fake_salt(pepper.view_of(), "alice@example.com")
+    let s2 = split_key_fake_salt(pepper.view_of(), "alice@example.com")
+    assert s1 == s2 && !s1.is_empty()
+
+    let stored = split_key_store_hash("verifier_b64_token")
+    assert split_key_verify(stored, "verifier_b64_token")
+    assert !split_key_verify(stored, "wrong_verifier")
+
+    let dk = derive_argon2id_32(
+        std.bytes.of_str("passphrase").view_of(),
+        std.bytes.of_str("1234567890abcdef").view_of(),
+        64u32,
+        1u32,
+        1u32,
+    )?
+    let nonce: [u8; 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    let aad = std.bytes.of_str("user_vault:ai_oauth")
+    let plain = std.bytes.of_str("{\"token\":\"secret-oauth-token\"}")
+    let sealed = vault_seal(dk, nonce, aad.view_of(), plain.view_of())?
+    let opened = vault_open(dk, aad.view_of(), sealed.view_of())?
+    assert std.bytes.eq(opened.view_of(), plain.view_of())
+
+    let turn = generate_turn_credentials("coturn-secret", 42u64, 1_700_000_000i64, 3600u64, ["turn:turn.ombhrum.com:3478"])
+    assert turn.username == "1700003600:42" && !turn.credential.is_empty()
+}
+
+test "X3DH + Double Ratchet encrypt/decrypt round-trip and symmetric safety emojis" {
+    let alice_ik_s: [u8; 32] = [7u8; 32]
+    let alice_ek_s: [u8; 32] = [11u8; 32]
+    let bob_ik_s: [u8; 32] = [19u8; 32]
+    let bob_spk_s: [u8; 32] = [23u8; 32]
+    let alice_ik = KeyPair32.from_secret(alice_ik_s)
+    let alice_ek = KeyPair32.from_secret(alice_ek_s)
+    let bob_ik = KeyPair32.from_secret(bob_ik_s)
+    let bob_spk = KeyPair32.from_secret(bob_spk_s)
+
+    let root_a = x3dh_derive_root_key(alice_ik.secret, alice_ek.secret, bob_ik.public, bob_spk.public, .None)?
+    let alice_r = DoubleRatchetState.init(root_a, true)
+    let bob_r = DoubleRatchetState.init(root_a, false)
+
+    let aad = std.bytes.of_str("secret_chat:99")
+    let msg = std.bytes.of_str("Hello end-to-end encrypted Fabushi!")
+    let ct = alice_r.encrypt(aad.view_of(), msg.view_of())?
+    let dec = bob_r.decrypt(aad.view_of(), ct)?
+    assert std.bytes.eq(dec.view_of(), msg.view_of())
+
+    let fp1 = compute_safety_number_emojis(alice_ik.public, bob_ik.public)
+    let fp2 = compute_safety_number_emojis(bob_ik.public, alice_ik.public)
+    assert fp1 == fp2 && fp1.len() == 4u64
+
+    let seed: [u8; 32] = [42u8; 32]
+    let pk = std.crypto.ed25519_public(seed)
+    let sig = ed25519_sign_hex(seed, msg.view_of())
+    assert ed25519_verify_hex(pk, msg.view_of(), sig)
+    assert !ed25519_verify_hex(pk, aad.view_of(), sig)
+}

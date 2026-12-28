@@ -1,0 +1,248 @@
+/// Zero-Token 14-Op Durable Workflows, Reactive Scheduler Wheel, Proactive Butler Engine
+/// (Tier-0 Watchers, Horvitz EU + PRISM + GUM Cooldown/Caps/Quiet-Hours 4-Way Delivery Gate),
+/// Living Moments 24h `dedup_key` Coalescing, and Nightly Zero-Token Dreaming.
+namespace fabushi_harness
+
+pub const WORKFLOW_MAX_LOOP_ITEMS: u32 = 256u32
+pub const WORKFLOW_DEDUPE_CAP: u64 = 1_000u64
+pub const WORKFLOW_EXIT_OK: i32 = 0i32
+pub const WORKFLOW_EXIT_NO_OP: i32 = 10i32
+pub const WORKFLOW_EXIT_NEEDS_HUMAN: i32 = 20i32
+
+pub const PROACTIVE_MAX_ACTIVE_PER_BOT: u64 = 32u64
+pub const PROACTIVE_MIN_INTERVAL_SECS: u64 = 60u64
+pub const PROACTIVE_MAX_CHECKS: u32 = 100u32
+pub const CHAT_EU_THRESHOLD: f64 = 0.20
+pub const MOMENT_EU_THRESHOLD: f64 = 0.12
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum WorkflowRunOp {
+    ToolCall,
+    HttpFetch,
+    Transform,
+    KvGet,
+    KvSet,
+    KvDedupe,
+    ForEach,
+    BrowserScript,
+    ComputerScript,
+    Sleep,
+    ShellScript,
+    WasmAutomation,
+    PluginInvoke,
+    WaitEvent,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum FlowNodeKind {
+    Trigger,
+    Run,
+    AiStep,
+    Approval,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FlowNode {
+    pub id: str,
+    pub kind: FlowNodeKind,
+    pub next_ids: Vec<str> = [],
+    pub ops: Vec<WorkflowRunOp> = [],
+    pub script_body: str = "",
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct WorkflowSpec {
+    pub id: str,
+    pub name: str,
+    pub cron_expr: Option<str> = .None,
+    pub nodes: Vec<FlowNode>,
+}
+
+/// Validates DAG acyclicity (Kahn's algorithm) and fail-closed script safety
+/// (forbidding external OS scheduler persistence and remote pipe-to-shell).
+pub fn validate_workflow_spec(spec: WorkflowSpec) fails { fabushi_core.FabushiError } {
+    if spec.nodes.is_empty() {
+        fail fabushi_core.FabushiError.Validation { message: "Workflow must have at least one node" }
+    }
+    let indeg = Map.new<str, u64>()
+    for i in 0u64..spec.nodes.len() {
+        let node = spec.nodes[i]
+        if !node.script_body.is_empty() {
+            if match_builtin_danger_rule(node.script_body) is .Some(rule) {
+                fail fabushi_core.FabushiError.PermissionDenied {
+                    message: "Workflow node '${node.id}' blocked by danger rule: $rule",
+                }
+            }
+        }
+        indeg.insert(node.id.clone(), 0u64)
+    }
+    for i in 0u64..spec.nodes.len() {
+        let edges = spec.nodes[i].next_ids
+        for ei in 0u64..edges.len() {
+            let dst = edges[ei]
+            let prev = indeg.lookup(dst) ?? 0u64
+            indeg.insert(dst.clone(), prev + 1u64)
+        }
+    }
+    let queue: Vec<str> = []
+    for i in 0u64..spec.nodes.len() {
+        let id = spec.nodes[i].id
+        if (indeg.lookup(id) ?? 0u64) == 0u64 { queue.push(id.clone()) }
+    }
+    let visited: u64 = 0u64
+    let q_head: u64 = 0u64
+    while q_head < queue.len() {
+        let cur = queue[q_head]
+        q_head += 1u64
+        visited += 1u64
+        for i in 0u64..spec.nodes.len() {
+            if spec.nodes[i].id == cur {
+                let edges = spec.nodes[i].next_ids
+                for ei in 0u64..edges.len() {
+                    let dst = edges[ei]
+                    let d = indeg.lookup(dst) ?? 0u64
+                    if d > 0u64 {
+                        let nd = d - 1u64
+                        indeg.insert(dst.clone(), nd)
+                        if nd == 0u64 { queue.push(dst.clone()) }
+                    }
+                }
+                break
+            }
+        }
+    }
+    if visited != spec.nodes.len() {
+        fail fabushi_core.FabushiError.Validation { message: "Workflow graph contains a cycle" }
+    }
+}
+
+// --- Proactive Butler Engine (Horvitz EU + PRISM + GUM + Quiet Hours) ---
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProactivePolicy {
+    pub proactive_enabled: bool = true,
+    pub proactive_idle_only: bool = true,
+    pub dreaming_enabled: bool = true,
+    pub quiet_hours_enabled: bool = true,
+    pub quiet_start_hour: u8 = 23u8,
+    pub quiet_end_hour: u8 = 8u8,
+    pub daily_token_cap: u64 = 30_000u64,
+    pub daily_chat_nudge_cap: u32 = 4u32,
+    pub daily_moment_cap: u32 = 3u32,
+    pub min_chat_cooldown_secs: i64 = 1_800i64,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum ProactiveDeliveryChannel {
+    Silent,
+    Moments,
+    ProactiveChat,
+    InterventionCard,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct ProactiveGateInput {
+    pub urgency: u8,
+    pub value_score: f64,
+    pub needs_user_intervention: bool,
+    pub user_foreground_busy: bool,
+    pub current_hour_local: u8,
+    pub chat_nudges_today: u32,
+    pub moments_today: u32,
+    pub secs_since_last_chat_nudge: i64,
+    pub category_suppressed: bool,
+}
+
+pub fn is_in_quiet_hours(policy: ProactivePolicy, hour: u8) -> bool {
+    if !policy.quiet_hours_enabled { return false }
+    if policy.quiet_start_hour > policy.quiet_end_hour {
+        hour >= policy.quiet_start_hour || hour < policy.quiet_end_hour
+    } else {
+        hour >= policy.quiet_start_hour && hour < policy.quiet_end_hour
+    }
+}
+
+/// Zero-token Horvitz Expected-Utility + GUM Token-Bucket + Quiet-Hours 4-way delivery gate.
+pub fn evaluate_proactive_gate(policy: ProactivePolicy, inp: ProactiveGateInput) -> ProactiveDeliveryChannel {
+    if !policy.proactive_enabled { return ProactiveDeliveryChannel.Silent }
+    // Auth / CAPTCHA / Takeover blocks NEVER blind-retry; emit safe InterventionCard immediately.
+    if inp.needs_user_intervention {
+        return ProactiveDeliveryChannel.InterventionCard
+    }
+    if inp.category_suppressed && inp.urgency < 5u8 {
+        return ProactiveDeliveryChannel.Silent
+    }
+    let quiet = is_in_quiet_hours(policy, inp.current_hour_local)
+    let disrupt_cost: f64 = if quiet { 0.85 }
+        else if policy.proactive_idle_only && inp.user_foreground_busy { 0.65 }
+        else { 0.25 }
+    let chat_eu = inp.value_score - disrupt_cost
+    let moment_eu = inp.value_score * 0.75 - 0.05
+
+    let chat_allowed = inp.chat_nudges_today < policy.daily_chat_nudge_cap
+        && inp.secs_since_last_chat_nudge >= policy.min_chat_cooldown_secs
+        && (!quiet || inp.urgency >= 5u8)
+    if chat_allowed && chat_eu >= CHAT_EU_THRESHOLD && chat_eu >= moment_eu {
+        return ProactiveDeliveryChannel.ProactiveChat
+    }
+    if inp.moments_today < policy.daily_moment_cap && moment_eu >= MOMENT_EU_THRESHOLD {
+        return ProactiveDeliveryChannel.Moments
+    }
+    ProactiveDeliveryChannel.Silent
+}
+
+/// Computes bounded exponential backoff (`base * 2^min(step, 4)`, clamped to `60s..=3600s`).
+pub fn proactive_backoff_secs(base_secs: u64, step: u32) -> u64 {
+    let shift = std.num.min(step, 4u32)
+    let raw = std.num.max(base_secs, PROACTIVE_MIN_INTERVAL_SECS) << shift.to_u64()
+    std.num.clamp(raw, PROACTIVE_MIN_INTERVAL_SECS, 3_600u64)
+}
+
+// --- Living Moments Coalescing (24h `dedup_key` in-place update, anti-plumbing filter) ---
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct LivingMoment {
+    pub id: str,
+    pub dedup_key: str,
+    pub title: str,
+    pub body: str,
+    pub likes: u32 = 0u32,
+    pub dismissed: bool = false,
+    pub updated_at_ms: i64,
+}
+
+pub fn is_internal_plumbing_noise(title: str, body: str) -> bool {
+    let lo = fabushi_core.ascii_lower("$title $body")
+    lo.contains("heartbeat_ok") || lo.contains("cron tick noop") || lo.contains("internal_plumbing")
+}
+
+/// Upserts a butler Living Moment: rejects internal plumbing noise, coalesces updates sharing
+/// `dedup_key` within 24h in-place (preserving likes), and never resurrects user-dismissed cards.
+pub fn upsert_living_moment(
+    mut moments: Vec<LivingMoment>,
+    id: str,
+    dedup_key: str,
+    title: str,
+    body: str,
+    now_ms: i64,
+) -> bool {
+    if is_internal_plumbing_noise(title, body) { return false }
+    let window_ms: i64 = 86_400_000i64
+    for i in 0u64..moments.len() {
+        if moments[i].dedup_key == dedup_key && (now_ms - moments[i].updated_at_ms) <= window_ms {
+            if moments[i].dismissed { return false }
+            moments[i].title = title.clone()
+            moments[i].body = body.clone()
+            moments[i].updated_at_ms = now_ms
+            return true
+        }
+    }
+    moments.push(LivingMoment {
+        id: id.clone(),
+        dedup_key: dedup_key.clone(),
+        title: title.clone(),
+        body: body.clone(),
+        updated_at_ms: now_ms,
+    })
+    true
+}

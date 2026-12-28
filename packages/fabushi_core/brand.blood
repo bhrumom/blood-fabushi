@@ -1,0 +1,113 @@
+/// Canonical Fabushi brand identity, configuration paths, and Zero-Telegram-DC purity invariants.
+namespace fabushi_core
+
+pub const BRAND_NAME: str = "Fabushi"
+pub const BRAND_NAME_ZH: str = "法布施"
+pub const BRAND_SLUG: str = "fabushi"
+pub const APP_VERSION: str = "4.0.0-beta.1"
+pub const BUNDLE_ID_STABLE: str = "com.ombhrum.fabushi"
+pub const BUNDLE_ID_BETA: str = "com.ombhrum.fabushi.beta"
+pub const DEFAULT_SERVER_URL: str = "https://connect.ombhrum.com"
+pub const CONFIG_DIR_NAME: str = ".fabushi"
+pub const KEYRING_SERVICE_DEFAULT: str = "com.fabushi.harness"
+pub const CANONICAL_API_PREFIX: str = "/api/v1/fabushi"
+pub const ENV_PREFIX: str = "FABUSHI_"
+
+/// Legacy read-only fallback config directory names (never written to by default).
+pub fn legacy_config_dirs() -> Vec<str> {
+    [".openbot", ".hermes", ".config/gpui_telegram"]
+}
+
+/// Legacy read-only fallback keyring service prefixes.
+pub fn legacy_keyring_services() -> Vec<str> {
+    ["com.gpui-telegram.harness", "com.gpui-telegram.vault"]
+}
+
+/// Legacy HTTP API prefixes redirected with `Deprecation` header to `/api/v1/fabushi/*`.
+pub fn legacy_api_prefixes() -> Vec<str> {
+    ["/api/v1/hermes", "/api/v1/orca", "/api/v1/magpie", "/api/v1/openbot"]
+}
+
+/// ASCII lowercase conversion for host/URL normalization without external dependencies.
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        out.push_byte(lb)
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Zero-Telegram-DC Purity Invariant: returns `true` if `host` points to any forbidden
+/// official Telegram DC IP, Telegram domain, or `t.me` outbound host.
+pub fn is_forbidden_telegram_host(host: str) -> bool {
+    let h = ascii_lower(host.trim())
+    if h.is_empty() { return false }
+    if h == "t.me" || h.ends_with(".t.me") { return true }
+    if h == "telegram.org" || h.ends_with(".telegram.org") { return true }
+    if h == "telegram.me" || h.ends_with(".telegram.me") { return true }
+    if h == "telesco.pe" || h.ends_with(".telesco.pe") { return true }
+    if h.starts_with("149.154.") || h.starts_with("91.108.") { return true }
+    if h.starts_with("2001:b28:") || h.starts_with("2001:67c:4e8:") { return true }
+    false
+}
+
+/// Checks whether a candidate outbound URL violates the Zero-Telegram-DC purity invariant.
+pub fn is_forbidden_outbound_url(url: str) -> bool {
+    let u = ascii_lower(url.trim())
+    if u.starts_with("https://t.me/") || u.starts_with("http://t.me/") { return true }
+    let after_scheme = if u.starts_with("https://") {
+        u[8u64..u.len()]
+    } else if u.starts_with("http://") {
+        u[7u64..u.len()]
+    } else if u.starts_with("wss://") {
+        u[6u64..u.len()]
+    } else if u.starts_with("ws://") {
+        u[5u64..u.len()]
+    } else {
+        return false
+    }
+    let host_end = after_scheme.find("/") ?? after_scheme.len()
+    let authority = after_scheme[0u64..host_end]
+    let host_start = match (try authority.find("@")) {
+        .Ok(at_idx) => at_idx + 1u64,
+        .Err(_) => 0u64,
+    }
+    let host_port = authority[host_start..authority.len()]
+    let host = if host_port.starts_with("[") {
+        let close = host_port.find("]") ?? host_port.len()
+        if close > 1u64 { host_port[1u64..close] } else { host_port }
+    } else {
+        let colon = host_port.find(":") ?? host_port.len()
+        host_port[0u64..colon]
+    }
+    is_forbidden_telegram_host(host)
+}
+
+/// Generates a canonical self-hosted invite URL under `public_base_url` (never `t.me`).
+pub fn build_invite_url(public_base_url: str, code: str) -> str {
+    let base = trim_trailing_slash(public_base_url)
+    "$base/join/$code"
+}
+
+/// Generates a canonical self-hosted chat folder share URL.
+pub fn build_folder_url(public_base_url: str, slug: str) -> str {
+    let base = trim_trailing_slash(public_base_url)
+    "$base/addlist/$slug"
+}
+
+/// Generates a canonical self-hosted MiniApp launch URL.
+pub fn build_miniapp_url(public_base_url: str, bot_username: str, short_name: str) -> str {
+    let base = trim_trailing_slash(public_base_url)
+    "$base/miniapps/$bot_username/$short_name"
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}

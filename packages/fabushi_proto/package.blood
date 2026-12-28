@@ -1,0 +1,11 @@
+/// Pure wire protocol DTOs, rich message models, interactive cards, PTS sync events,
+/// and WebSocket framing for Fabushi (`caps: []`).
+Package {
+    name: "fabushi_proto"
+    version: "4.0.0-beta.1"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "fabushi_core", source: .Path { path: "../fabushi_core" } }
+    ]
+}

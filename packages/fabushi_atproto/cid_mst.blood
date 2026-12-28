@@ -1,0 +1,1444 @@
+/// Pure ATProto core primitives:
+/// - DID (`did:plc:*`, `did:web:*`), Handle, NSID, Rkey, AT-URI (`at://<repo>/<collection>/<rkey>`),
+///   and 13-char base32-sortable TID generator/parser
+/// - CIDv1 (`0x01, 0x71, 0x12, 0x20, sha256`) with base32/hex display and block verification
+/// - Deterministic fanout-4 Merkle Search Tree (`MstNode` / `MerkleSearchTree`) with canonical
+///   DAG-CBOR node encoding and CARv1 (`encode_car_v1` / `decode_car_v1`) export & verification
+/// - RichText UTF-8 byte-span `Facet` (`Mention`, `Link`, `Tag`) extractor
+namespace fabushi_atproto
+
+pub const CID_VERSION_1: u8 = 0x01u8
+pub const CID_CODEC_DAG_CBOR: u8 = 0x71u8
+pub const CID_CODEC_RAW: u8 = 0x55u8
+pub const MULTIHASH_SHA2_256: u8 = 0x12u8
+pub const SHA2_256_LEN: u8 = 0x20u8
+pub const CID_V1_BINARY_LEN: u64 = 36u64
+pub const CAR_V1_VERSION: u64 = 1u64
+
+priv const TID_ALPHABET: str = "234567abcdefghijklmnopqrstuvwxyz"
+priv const TID_MAX_TIMESTAMP_US: u64 = 0x001F_FFFF_FFFF_FFFFu64
+priv const TID_MAX_CLOCK_ID: u16 = 1023u16
+priv const MAX_DID_LEN: u64 = 2048u64
+priv const MAX_HANDLE_LEN: u64 = 253u64
+priv const MAX_NSID_LEN: u64 = 317u64
+priv const MAX_RKEY_LEN: u64 = 512u64
+priv const MAX_AT_URI_LEN: u64 = 8192u64
+priv const MAX_TAG_BYTES: u64 = 640u64
+priv const MAX_TAG_CHARS: u64 = 64u64
+priv const MAX_CAR_BLOCKS: u64 = 1_000_000u64
+
+// ============================================================================
+// ASCII / Character Validation Helpers
+// ============================================================================
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn is_base32_plc_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 50u8 && b <= 55u8)
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    for i in 0u64..n {
+        let b = s.byte(i)
+        let ub = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+        out.push_byte(ub)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_valid_domain_labels(host: str) -> bool {
+    let n = host.len()
+    if n == 0u64 || n > MAX_HANDLE_LEN { return false }
+    if host.byte(0u64) == 46u8 || host.byte(n - 1u64) == 46u8 { return false }
+    let labels = host.split(".")
+    let count = labels.len()
+    if count < 2u64 { return false }
+    for idx in 0u64..count {
+        let seg = labels[idx]
+        let slen = seg.len()
+        if slen == 0u64 || slen > 63u64 { return false }
+        if seg.byte(0u64) == 45u8 || seg.byte(slen - 1u64) == 45u8 { return false }
+        for j in 0u64..slen {
+            let b = seg.byte(j)
+            if !is_ascii_alnum(b) && b != 45u8 { return false }
+        }
+        if idx + 1u64 == count {
+            // TLD must start with an ASCII letter (never numeric)
+            if !is_ascii_alpha(seg.byte(0u64)) { return false }
+        }
+    }
+    true
+}
+
+// ============================================================================
+// DID (`did:plc:*`, `did:web:*`)
+// ============================================================================
+
+@derive(std.Eq, std.Hash, std.Show, std.Json)
+pub struct Did {
+    pub raw: str,
+}
+
+/// Validates an ATProto DID (`did:plc:<24-base32>` or `did:web:<hostname>[%3A<port>]`).
+pub fn is_valid_did(raw: str) -> bool {
+    let n = raw.len()
+    if n < 8u64 || n > MAX_DID_LEN { return false }
+    if raw.starts_with("did:plc:") {
+        let id_len = n - 8u64
+        if id_len != 24u64 { return false }
+        for i in 8u64..n {
+            if !is_base32_plc_byte(raw.byte(i)) { return false }
+        }
+        return true
+    }
+    if raw.starts_with("did:web:") {
+        let rest: view str = raw[8u64..n]
+        if rest.is_empty() { return false }
+        // Disallow path segments, query, fragment, whitespace
+        for i in 0u64..rest.len() {
+            let b = rest.byte(i)
+            if b == 47u8 || b == 63u8 || b == 35u8 || b <= 32u8 || b >= 127u8 {
+                return false
+            }
+        }
+        let host_end: u64 = match (try rest.find("%")) {
+            .Ok(pct_idx) => {
+                if pct_idx + 4u64 > rest.len() { return false }
+                let p1 = rest.byte(pct_idx + 1u64)
+                let p2 = rest.byte(pct_idx + 2u64)
+                if p1 != 51u8 || (p2 != 65u8 && p2 != 97u8) { return false }
+                for j in (pct_idx + 3u64)..rest.len() {
+                    if !is_ascii_digit(rest.byte(j)) { return false }
+                }
+                8u64 + pct_idx
+            },
+            .Err(_) => n,
+        }
+        let host_str = raw[8u64..host_end]
+        if host_str == "localhost" { return true }
+        return is_valid_domain_labels(host_str)
+    }
+    false
+}
+
+pub fn Did.parse(raw: str) -> Did fails { fabushi_core.FabushiError } {
+    if !is_valid_did(raw) {
+        fail fabushi_core.FabushiError.Validation { message: "Invalid ATProto DID: $raw" }
+    }
+    Did { raw: raw.clone() }
+}
+
+pub fn Did.method(d: Did) -> str {
+    if d.raw.starts_with("did:plc:") { "plc" }
+    else if d.raw.starts_with("did:web:") { "web" }
+    else { "" }
+}
+
+pub fn Did.identifier(d: Did) -> str {
+    if d.raw.len() > 8u64 { d.raw[8u64..d.raw.len()].clone() } else { "" }
+}
+
+pub fn Did.as_str(d: Did) -> str {
+    d.raw.clone()
+}
+
+// ============================================================================
+// Handle (`alice.bsky.social`, `bot.connect.ombhrum.com`)
+// ============================================================================
+
+@derive(std.Eq, std.Hash, std.Show, std.Json)
+pub struct Handle {
+    pub raw: str,
+}
+
+/// Validates an ATProto handle per the Lexicon Handle syntax specification.
+pub fn is_valid_handle(raw: str) -> bool {
+    is_valid_domain_labels(raw)
+}
+
+/// Parses and normalizes an ATProto handle to lowercase ASCII.
+pub fn Handle.parse(raw: str) -> Handle fails { fabushi_core.FabushiError } {
+    if !is_valid_handle(raw) {
+        fail fabushi_core.FabushiError.Validation { message: "Invalid ATProto handle: $raw" }
+    }
+    Handle { raw: fabushi_core.ascii_lower(raw) }
+}
+
+pub fn Handle.as_str(h: Handle) -> str {
+    h.raw.clone()
+}
+
+// ============================================================================
+// NSID & Record Key (`rkey`) Validators
+// ============================================================================
+
+/// Validates an ATProto Namespaced Identifier (e.g. `app.bsky.feed.post`, `app.fabushi.creation.item`).
+pub fn is_valid_nsid(raw: str) -> bool {
+    let n = raw.len()
+    if n < 5u64 || n > MAX_NSID_LEN { return false }
+    if raw.byte(0u64) == 46u8 || raw.byte(n - 1u64) == 46u8 { return false }
+    let segs = raw.split(".")
+    let count = segs.len()
+    if count < 3u64 { return false }
+    for idx in 0u64..count {
+        let seg = segs[idx]
+        let slen = seg.len()
+        if slen == 0u64 || slen > 63u64 { return false }
+        if idx + 1u64 == count {
+            // Final name segment: starts with ASCII letter, followed by ASCII alnum only
+            if !is_ascii_alpha(seg.byte(0u64)) { return false }
+            for j in 1u64..slen {
+                if !is_ascii_alnum(seg.byte(j)) { return false }
+            }
+        } else {
+            // Domain authority segment: lowercase letters, digits, hyphens (not leading/trailing)
+            if seg.byte(0u64) == 45u8 || seg.byte(slen - 1u64) == 45u8 { return false }
+            if idx == 0u64 && is_ascii_digit(seg.byte(0u64)) { return false }
+            for j in 0u64..slen {
+                let b = seg.byte(j)
+                if !is_ascii_lower(b) && !is_ascii_digit(b) && b != 45u8 { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Validates an ATProto Record Key (`rkey`).
+pub fn is_valid_rkey(raw: str) -> bool {
+    let n = raw.len()
+    if n == 0u64 || n > MAX_RKEY_LEN { return false }
+    if raw == "." || raw == ".." { return false }
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        let ok = is_ascii_alnum(b)
+            || b == 46u8   // '.'
+            || b == 45u8   // '-'
+            || b == 95u8   // '_'
+            || b == 126u8  // '~'
+            || b == 58u8   // ':'
+        if !ok { return false }
+    }
+    true
+}
+
+// ============================================================================
+// AT-URI (`at://<repo>[/<collection>[/<rkey>]]`)
+// ============================================================================
+
+@derive(std.Eq, std.Hash, std.Show, std.Json)
+pub struct AtUri {
+    pub authority: str,
+    pub collection: Option<str>,
+    pub rkey: Option<str>,
+}
+
+pub fn AtUri.parse(raw: str) -> AtUri fails { fabushi_core.FabushiError } {
+    let n = raw.len()
+    if n < 6u64 || n > MAX_AT_URI_LEN || !raw.starts_with("at://") {
+        fail fabushi_core.FabushiError.Validation { message: "AT-URI must start with at://: $raw" }
+    }
+    if raw.byte(n - 1u64) == 47u8 {
+        fail fabushi_core.FabushiError.Validation { message: "AT-URI must not have trailing slash: $raw" }
+    }
+    let body = raw[5u64..n].clone()
+    let parts = body.split("/")
+    let count = parts.len()
+    if count == 0u64 || count > 3u64 {
+        fail fabushi_core.FabushiError.Validation { message: "AT-URI must have 1 to 3 path segments: $raw" }
+    }
+    let auth_raw = parts[0u64]
+    let authority = if is_valid_did(auth_raw) {
+        auth_raw.clone()
+    } else if is_valid_handle(auth_raw) {
+        fabushi_core.ascii_lower(auth_raw)
+    } else {
+        fail fabushi_core.FabushiError.Validation { message: "Invalid AT-URI authority: $auth_raw" }
+    }
+    if count == 1u64 {
+        return AtUri { authority: authority, collection: .None, rkey: .None }
+    }
+    let col = parts[1u64]
+    if !is_valid_nsid(col) {
+        fail fabushi_core.FabushiError.Validation { message: "Invalid AT-URI collection NSID: $col" }
+    }
+    if count == 2u64 {
+        return AtUri { authority: authority, collection: .Some(col.clone()), rkey: .None }
+    }
+    let rk = parts[2u64]
+    if !is_valid_rkey(rk) {
+        fail fabushi_core.FabushiError.Validation { message: "Invalid AT-URI rkey: $rk" }
+    }
+    AtUri { authority: authority, collection: .Some(col.clone()), rkey: .Some(rk.clone()) }
+}
+
+pub fn AtUri.new(authority: str, collection: str, rkey: str) -> AtUri fails { fabushi_core.FabushiError } {
+    AtUri.parse("at://$authority/$collection/$rkey")?
+}
+
+pub fn AtUri.to_string(u: AtUri) -> str {
+    match u.collection {
+        .None => "at://${u.authority}",
+        .Some(col) => match u.rkey {
+            .None => "at://${u.authority}/$col",
+            .Some(rk) => "at://${u.authority}/$col/$rk",
+        },
+    }
+}
+
+pub fn AtUri.repo_path(u: AtUri) -> Option<str> {
+    match u.collection {
+        .None => .None,
+        .Some(col) => match u.rkey {
+            .None => .None,
+            .Some(rk) => .Some("$col/$rk"),
+        },
+    }
+}
+
+// ============================================================================
+// TID (13-character base32-sortable Timestamp Identifier)
+// ============================================================================
+
+@derive(std.Eq, std.Hash, std.Show, std.Json)
+pub struct Tid {
+    pub raw: str,
+    pub timestamp_us: u64,
+    pub clock_id: u16,
+}
+
+priv fn tid_char_to_val(b: u8) -> Option<u64> {
+    if b >= 50u8 && b <= 55u8 {
+        .Some((b - 50u8).to_u64())
+    } else if b >= 97u8 && b <= 122u8 {
+        .Some((b - 97u8 + 6u8).to_u64())
+    } else {
+        .None
+    }
+}
+
+/// Generates a 13-character base32-sortable ATProto TID from `(timestamp_us, clock_id)`.
+pub fn Tid.from_parts(timestamp_us: u64, clock_id: u16) -> Tid fails { fabushi_core.FabushiError } {
+    if timestamp_us > TID_MAX_TIMESTAMP_US {
+        fail fabushi_core.FabushiError.Validation { message: "TID timestamp exceeds 53-bit limit" }
+    }
+    if clock_id > TID_MAX_CLOCK_ID {
+        fail fabushi_core.FabushiError.Validation { message: "TID clock_id exceeds 10-bit limit" }
+    }
+    let packed: u64 = (timestamp_us << 10u64) | clock_id.to_u64()
+    let out = std.bytes.Bytes.with_capacity(13u64)
+    for i in 0u64..13u64 {
+        let shift: u64 = (12u64 - i) * 5u64
+        let idx: u64 = (packed >> shift) & 31u64
+        out.push_byte(TID_ALPHABET.byte(idx))
+    }
+    let raw = out.to_str() ?? ""
+    Tid { raw: raw, timestamp_us: timestamp_us, clock_id: clock_id }
+}
+
+/// Parses and validates a 13-character base32-sortable ATProto TID.
+pub fn Tid.parse(raw: str) -> Tid fails { fabushi_core.FabushiError } {
+    if raw.len() != 13u64 {
+        fail fabushi_core.FabushiError.Validation { message: "TID must be exactly 13 chars: $raw" }
+    }
+    let first = match tid_char_to_val(raw.byte(0u64)) {
+        .Some(v) => v,
+        .None => fail fabushi_core.FabushiError.Validation { message: "Invalid TID char at index 0: $raw" },
+    }
+    if first > 15u64 {
+        fail fabushi_core.FabushiError.Validation { message: "TID first char must be in [234567abcdefghij]: $raw" }
+    }
+    let acc: u64 = first
+    for i in 1u64..13u64 {
+        let v = match tid_char_to_val(raw.byte(i)) {
+            .Some(d) => d,
+            .None => fail fabushi_core.FabushiError.Validation { message: "Invalid TID char in: $raw" },
+        }
+        acc = (acc << 5u64) | v
+    }
+    let timestamp_us = (acc >> 10u64) & TID_MAX_TIMESTAMP_US
+    let clock_id = (acc & 0x3FFu64).to_u16()
+    Tid { raw: raw.clone(), timestamp_us: timestamp_us, clock_id: clock_id }
+}
+
+pub fn Tid.as_str(t: Tid) -> str {
+    t.raw.clone()
+}
+
+pub fn Tid.raw_u64(t: Tid) -> u64 {
+    (t.timestamp_us << 10u64) | t.clock_id.to_u64()
+}
+
+/// Deterministic strictly-monotonic TID clock for single-repo commit and rkey generation.
+@derive(Copy)
+pub struct TidClock {
+    pub last_us: u64,
+    pub clock_id: u16,
+}
+
+pub fn TidClock.new(clock_id: u16) -> TidClock {
+    TidClock { last_us: 0u64, clock_id: clock_id & TID_MAX_CLOCK_ID }
+}
+
+pub fn TidClock.next(mut c: TidClock, now_us: u64) -> Tid fails { fabushi_core.FabushiError } {
+    let ts = if now_us > c.last_us {
+        now_us
+    } else {
+        match (try std.u64.checked_add(c.last_us, 1u64)) {
+            .Ok(v) => v,
+            .Err(_) => fail fabushi_core.FabushiError.Validation { message: "TID clock overflow" },
+        }
+    }
+    c.last_us = ts
+    Tid.from_parts(ts, c.clock_id)?
+}
+
+// ============================================================================
+// CIDv1 (`0x01, 0x71|0x55, 0x12, 0x20, sha256[32]`)
+// ============================================================================
+
+@derive(std.Eq, std.Hash, std.Show, std.Json)
+pub struct CidV1 {
+    pub version: u8,
+    pub codec: u8,
+    pub hash_code: u8,
+    pub hash_len: u8,
+    pub digest: Vec<u8>,
+}
+
+priv fn digest_array_to_vec(d: [u8; 32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(32u64)
+    for i in 0u64..32u64 {
+        out.push(d[i])
+    }
+    out
+}
+
+/// Computes a DASL/DAG-CBOR CIDv1 (`0x01, 0x71, 0x12, 0x20, sha256(block)`).
+pub fn CidV1.from_dag_cbor(block: [u8]) -> CidV1 {
+    let digest = std.crypto.sha256(block)
+    CidV1 {
+        version: CID_VERSION_1,
+        codec: CID_CODEC_DAG_CBOR,
+        hash_code: MULTIHASH_SHA2_256,
+        hash_len: SHA2_256_LEN,
+        digest: digest_array_to_vec(digest),
+    }
+}
+
+/// Computes a raw-block CIDv1 (`0x01, 0x55, 0x12, 0x20, sha256(block)`).
+pub fn CidV1.from_raw(block: [u8]) -> CidV1 {
+    let digest = std.crypto.sha256(block)
+    CidV1 {
+        version: CID_VERSION_1,
+        codec: CID_CODEC_RAW,
+        hash_code: MULTIHASH_SHA2_256,
+        hash_len: SHA2_256_LEN,
+        digest: digest_array_to_vec(digest),
+    }
+}
+
+/// Parses a 36-byte binary CIDv1 (`0x01, codec, 0x12, 0x20, digest32`).
+pub fn CidV1.from_bytes(bytes: [u8]) -> CidV1 fails { fabushi_core.FabushiError } {
+    if bytes.len != CID_V1_BINARY_LEN {
+        fail fabushi_core.FabushiError.Validation { message: "CIDv1 must be exactly 36 bytes" }
+    }
+    let ver = bytes[0u64]
+    let codec = bytes[1u64]
+    let hash_code = bytes[2u64]
+    let hash_len = bytes[3u64]
+    if ver != CID_VERSION_1 {
+        fail fabushi_core.FabushiError.Validation { message: "Unsupported CID version" }
+    }
+    if codec != CID_CODEC_DAG_CBOR && codec != CID_CODEC_RAW {
+        fail fabushi_core.FabushiError.Validation { message: "Unsupported CID multicodec" }
+    }
+    if hash_code != MULTIHASH_SHA2_256 || hash_len != SHA2_256_LEN {
+        fail fabushi_core.FabushiError.Validation { message: "Unsupported CID multihash (expected sha2-256)" }
+    }
+    let digest = Vec.with_capacity<u8>(32u64)
+    for i in 4u64..CID_V1_BINARY_LEN {
+        digest.push(bytes[i])
+    }
+    CidV1 {
+        version: ver,
+        codec: codec,
+        hash_code: hash_code,
+        hash_len: hash_len,
+        digest: digest,
+    }
+}
+
+/// Serializes CIDv1 to its canonical 36-byte binary multiformat representation.
+pub fn CidV1.to_bytes(c: CidV1) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(CID_V1_BINARY_LEN)
+    out.push(c.version)
+    out.push(c.codec)
+    out.push(c.hash_code)
+    out.push(c.hash_len)
+    for i in 0u64..c.digest.len() {
+        out.push(c.digest[i])
+    }
+    out
+}
+
+/// Encodes CIDv1 in canonical multibase lowercase base32 without padding (`bafyrei...`).
+pub fn CidV1.to_base32(c: CidV1) -> str {
+    let raw = c.to_bytes()
+    let b32_upper = std.enc.base32_str(raw.view_of(), .StandardNoPad)
+    let b32_lower = fabushi_core.ascii_lower(b32_upper)
+    "b$b32_lower"
+}
+
+/// Parses a multibase base32 CIDv1 string (`b...`).
+pub fn CidV1.from_base32(s: str) -> CidV1 fails { fabushi_core.FabushiError } {
+    if s.len() < 2u64 || s.byte(0u64) != 98u8 {
+        fail fabushi_core.FabushiError.Validation { message: "CIDv1 base32 must start with multibase prefix 'b'" }
+    }
+    let upper = ascii_upper(s[1u64..s.len()].clone())
+    let upper_bytes = std.bytes.of_str(upper)
+    let decoded = match (try std.enc.base32_decode_vec(upper_bytes.view_of(), .StandardNoPad)) {
+        .Ok(bs) => bs,
+        .Err(_) => fail fabushi_core.FabushiError.Validation { message: "Malformed base32 CIDv1 string" },
+    }
+    CidV1.from_bytes(decoded.view_of())?
+}
+
+/// Returns the full 72-char lowercase hexadecimal encoding of the 36-byte binary CIDv1.
+pub fn CidV1.to_hex(c: CidV1) -> str {
+    let raw = c.to_bytes()
+    std.enc.hex_str(raw.view_of())
+}
+
+/// Returns the 64-char lowercase hexadecimal SHA-256 digest of the CIDv1.
+pub fn CidV1.digest_hex(c: CidV1) -> str {
+    if c.digest.len() == 32u64 {
+        let arr: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 { arr[i] = c.digest[i] }
+        std.enc.hex_32(arr)
+    } else {
+        std.enc.hex_str(c.digest.view_of())
+    }
+}
+
+/// Verifies that `block` hashes to this CIDv1's SHA-256 digest in constant time.
+pub fn CidV1.verify_block(c: CidV1, block: [u8]) -> bool {
+    if c.digest.len() != 32u64 { return false }
+    let computed = std.crypto.sha256(block)
+    let comp_vec = digest_array_to_vec(computed)
+    std.crypto.ct_eq(c.digest.view_of(), comp_vec.view_of())
+}
+
+// ============================================================================
+// Canonical DAG-CBOR & Unsigned LEB128 Varint Helpers (Fallible, Zero-Trap)
+// ============================================================================
+
+priv fn push_uvarint(mut out: std.bytes.Bytes, value: u64) {
+    let v = value
+    loop {
+        let low: u8 = (v & 0x7Fu64).to_u8()
+        v = v >> 7u64
+        if v == 0u64 {
+            out.push_byte(low)
+            break
+        }
+        out.push_byte(low | 0x80u8)
+    }
+}
+
+priv fn read_uvarint(bytes: [u8], mut offset: u64) -> u64 fails { fabushi_core.FabushiError } {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    for _step in 0u64..10u64 {
+        if offset >= bytes.len {
+            fail fabushi_core.FabushiError.Serialization { message: "Unexpected EOF reading uvarint" }
+        }
+        let b = bytes[offset]
+        offset += 1u64
+        if shift == 63u64 && b > 1u8 {
+            fail fabushi_core.FabushiError.Serialization { message: "uvarint overflow (>64 bits)" }
+        }
+        let part: u64 = (b & 0x7Fu8).to_u64() << shift
+        result = result | part
+        if (b & 0x80u8) == 0u8 {
+            return result
+        }
+        shift += 7u64
+    }
+    fail fabushi_core.FabushiError.Serialization { message: "uvarint exceeds 10 bytes" }
+}
+
+priv fn cbor_push_head(mut out: std.bytes.Bytes, major: u8, val: u64) {
+    let maj: u8 = major << 5u8
+    if val < 24u64 {
+        out.push_byte(maj | val.to_u8())
+    } else if val <= 0xFFu64 {
+        out.push_byte(maj | 24u8)
+        out.push_byte(val.to_u8())
+    } else if val <= 0xFFFFu64 {
+        out.push_byte(maj | 25u8)
+        out.push_u16_be(val.to_u16())
+    } else if val <= 0xFFFF_FFFFu64 {
+        out.push_byte(maj | 26u8)
+        out.push_u32_be(val.to_u32())
+    } else {
+        out.push_byte(maj | 27u8)
+        out.push_u64_be(val)
+    }
+}
+
+priv fn cbor_push_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    cbor_push_head(mut out, 2u8, data.len)
+    out.push_bytes(data)
+}
+
+priv fn cbor_push_text(mut out: std.bytes.Bytes, text: str) {
+    let bs = std.bytes.of_str(text)
+    cbor_push_head(mut out, 3u8, bs.len())
+    out.push_bytes(bs.view_of())
+}
+
+priv fn cbor_push_null(mut out: std.bytes.Bytes) {
+    out.push_byte(0xF6u8)
+}
+
+/// Encodes a DAG-CBOR Tag 42 CID link: tag(42) + bytes([0x00, cid_36_bytes...]).
+priv fn cbor_push_cid_link(mut out: std.bytes.Bytes, cid: CidV1) {
+    cbor_push_head(mut out, 6u8, 42u64)
+    let raw = cid.to_bytes()
+    cbor_push_head(mut out, 2u8, raw.len() + 1u64)
+    out.push_byte(0x00u8)
+    out.push_bytes(raw.view_of())
+}
+
+priv fn cbor_read_head(bytes: [u8], mut offset: u64) -> (u8, u64) fails { fabushi_core.FabushiError } {
+    if offset >= bytes.len {
+        fail fabushi_core.FabushiError.Serialization { message: "Unexpected EOF in DAG-CBOR head" }
+    }
+    let b = bytes[offset]
+    offset += 1u64
+    let major: u8 = b >> 5u8
+    let ai: u8 = b & 0x1Fu8
+    if ai < 24u8 {
+        return (major, ai.to_u64())
+    }
+    if ai == 24u8 {
+        if offset >= bytes.len {
+            fail fabushi_core.FabushiError.Serialization { message: "Truncated DAG-CBOR 1-byte arg" }
+        }
+        let v = bytes[offset].to_u64()
+        offset += 1u64
+        return (major, v)
+    }
+    if ai == 25u8 {
+        let end = match (try std.u64.checked_add(offset, 2u64)) {
+            .Ok(e) => e,
+            .Err(_) => fail fabushi_core.FabushiError.Serialization { message: "DAG-CBOR offset overflow" },
+        }
+        if end > bytes.len {
+            fail fabushi_core.FabushiError.Serialization { message: "Truncated DAG-CBOR 2-byte arg" }
+        }
+        let v: u64 = (bytes[offset].to_u64() << 8u64) | bytes[offset + 1u64].to_u64()
+        offset = end
+        return (major, v)
+    }
+    if ai == 26u8 {
+        let end = match (try std.u64.checked_add(offset, 4u64)) {
+            .Ok(e) => e,
+            .Err(_) => fail fabushi_core.FabushiError.Serialization { message: "DAG-CBOR offset overflow" },
+        }
+        if end > bytes.len {
+            fail fabushi_core.FabushiError.Serialization { message: "Truncated DAG-CBOR 4-byte arg" }
+        }
+        let v: u64 = (bytes[offset].to_u64() << 24u64)
+            | (bytes[offset + 1u64].to_u64() << 16u64)
+            | (bytes[offset + 2u64].to_u64() << 8u64)
+            | bytes[offset + 3u64].to_u64()
+        offset = end
+        return (major, v)
+    }
+    if ai == 27u8 {
+        let end = match (try std.u64.checked_add(offset, 8u64)) {
+            .Ok(e) => e,
+            .Err(_) => fail fabushi_core.FabushiError.Serialization { message: "DAG-CBOR offset overflow" },
+        }
+        if end > bytes.len {
+            fail fabushi_core.FabushiError.Serialization { message: "Truncated DAG-CBOR 8-byte arg" }
+        }
+        let v: u64 = (bytes[offset].to_u64() << 56u64)
+            | (bytes[offset + 1u64].to_u64() << 48u64)
+            | (bytes[offset + 2u64].to_u64() << 40u64)
+            | (bytes[offset + 3u64].to_u64() << 32u64)
+            | (bytes[offset + 4u64].to_u64() << 24u64)
+            | (bytes[offset + 5u64].to_u64() << 16u64)
+            | (bytes[offset + 6u64].to_u64() << 8u64)
+            | bytes[offset + 7u64].to_u64()
+        offset = end
+        return (major, v)
+    }
+    fail fabushi_core.FabushiError.Serialization { message: "Unsupported DAG-CBOR additional info" }
+}
+
+priv fn cbor_read_bytes(bytes: [u8], mut offset: u64) -> Vec<u8> fails { fabushi_core.FabushiError } {
+    let (major, len) = cbor_read_head(bytes, mut offset)?
+    if major != 2u8 {
+        fail fabushi_core.FabushiError.Serialization { message: "Expected DAG-CBOR byte string" }
+    }
+    let end = match (try std.u64.checked_add(offset, len)) {
+        .Ok(e) => e,
+        .Err(_) => fail fabushi_core.FabushiError.Serialization { message: "DAG-CBOR byte length overflow" },
+    }
+    if end > bytes.len {
+        fail fabushi_core.FabushiError.Serialization { message: "Truncated DAG-CBOR byte string" }
+    }
+    let out = Vec.with_capacity<u8>(len)
+    for i in offset..end {
+        out.push(bytes[i])
+    }
+    offset = end
+    out
+}
+
+priv fn cbor_read_text(bytes: [u8], mut offset: u64) -> str fails { fabushi_core.FabushiError } {
+    let (major, len) = cbor_read_head(bytes, mut offset)?
+    if major != 3u8 {
+        fail fabushi_core.FabushiError.Serialization { message: "Expected DAG-CBOR text string" }
+    }
+    let end = match (try std.u64.checked_add(offset, len)) {
+        .Ok(e) => e,
+        .Err(_) => fail fabushi_core.FabushiError.Serialization { message: "DAG-CBOR text length overflow" },
+    }
+    if end > bytes.len {
+        fail fabushi_core.FabushiError.Serialization { message: "Truncated DAG-CBOR text string" }
+    }
+    let s = match (try std.text.from_utf8_slice(bytes[offset..end])) {
+        .Ok(v) => v,
+        .Err(_) => fail fabushi_core.FabushiError.Serialization { message: "Invalid UTF-8 in DAG-CBOR text" },
+    }
+    offset = end
+    s
+}
+
+priv fn cbor_read_cid_link(bytes: [u8], mut offset: u64) -> CidV1 fails { fabushi_core.FabushiError } {
+    let (major, tag) = cbor_read_head(bytes, mut offset)?
+    if major != 6u8 || tag != 42u64 {
+        fail fabushi_core.FabushiError.Serialization { message: "Expected DAG-CBOR Tag 42 CID link" }
+    }
+    let raw = cbor_read_bytes(bytes, mut offset)?
+    if raw.len() != CID_V1_BINARY_LEN + 1u64 || raw[0u64] != 0x00u8 {
+        fail fabushi_core.FabushiError.Serialization { message: "Invalid Tag 42 multibase prefix or CID length" }
+    }
+    let cid_slice = raw.view_of()[1u64..raw.len()]
+    CidV1.from_bytes(cid_slice)?
+}
+
+priv fn cbor_read_opt_cid_link(bytes: [u8], mut offset: u64) -> Option<CidV1> fails { fabushi_core.FabushiError } {
+    if offset >= bytes.len {
+        fail fabushi_core.FabushiError.Serialization { message: "Unexpected EOF reading optional CID link" }
+    }
+    if bytes[offset] == 0xF6u8 {
+        offset += 1u64
+        return .None
+    }
+    let cid = cbor_read_cid_link(bytes, mut offset)?
+    .Some(cid)
+}
+
+// ============================================================================
+// Deterministic Fanout-4 Merkle Search Tree (MST) & CARv1
+// ============================================================================
+
+/// Computes the ATProto MST fanout-4 layer depth of a key:
+/// count of leading zero 2-bit pairs in `SHA-256(key_utf8)`.
+pub fn mst_key_depth(key: str) -> u32 {
+    let key_bytes = std.bytes.of_str(key)
+    let digest = std.crypto.sha256(key_bytes.view_of())
+    let depth: u32 = 0u32
+    for i in 0u64..32u64 {
+        let b = digest[i]
+        if b == 0u8 {
+            depth += 4u32
+        } else if b < 4u8 {
+            depth += 3u32
+            break
+        } else if b < 16u8 {
+            depth += 2u32
+            break
+        } else if b < 64u8 {
+            depth += 1u32
+            break
+        } else {
+            break
+        }
+    }
+    depth
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MstEntry {
+    pub prefix_len: u64,
+    pub key_suffix: Vec<u8>,
+    pub value: CidV1,
+    pub tree: Option<CidV1>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MstNode {
+    pub left: Option<CidV1>,
+    pub entries: Vec<MstEntry>,
+}
+
+/// Encodes an `MstNode` in canonical ATProto DAG-CBOR (`{"e": [...], "l": cid|null}`).
+pub fn MstNode.encode_dag_cbor(node: MstNode) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    // Map with 2 keys sorted by DAG-CBOR key order: "e" then "l"
+    cbor_push_head(mut out, 5u8, 2u64)
+    cbor_push_text(mut out, "e")
+    cbor_push_head(mut out, 4u8, node.entries.len())
+    for i in 0u64..node.entries.len() {
+        let entry = node.entries[i]
+        // Entry map with 4 keys sorted: "k", "p", "t", "v"
+        cbor_push_head(mut out, 5u8, 4u64)
+        cbor_push_text(mut out, "k")
+        cbor_push_bytes(mut out, entry.key_suffix.view_of())
+        cbor_push_text(mut out, "p")
+        cbor_push_head(mut out, 0u8, entry.prefix_len)
+        cbor_push_text(mut out, "t")
+        match entry.tree {
+            .Some(t_cid) => cbor_push_cid_link(mut out, t_cid),
+            .None => cbor_push_null(mut out),
+        }
+        cbor_push_text(mut out, "v")
+        cbor_push_cid_link(mut out, entry.value)
+    }
+    cbor_push_text(mut out, "l")
+    match node.left {
+        .Some(l_cid) => cbor_push_cid_link(mut out, l_cid),
+        .None => cbor_push_null(mut out),
+    }
+    out.into_vec()
+}
+
+/// Decodes a canonical DAG-CBOR `MstNode` from bytes with full structural validation.
+pub fn MstNode.decode_dag_cbor(bytes: [u8]) -> MstNode fails { fabushi_core.FabushiError } {
+    let offset: u64 = 0u64
+    let (major, map_len) = cbor_read_head(bytes, mut offset)?
+    if major != 5u8 || map_len != 2u64 {
+        fail fabushi_core.FabushiError.Serialization { message: "MST node must be a 2-key DAG-CBOR map" }
+    }
+    let left: Option<CidV1> = .None
+    let entries: Vec<MstEntry> = []
+    let saw_e = false
+    let saw_l = false
+    for _k in 0u64..2u64 {
+        let key = cbor_read_text(bytes, mut offset)?
+        if key == "e" {
+            let (arr_maj, arr_len) = cbor_read_head(bytes, mut offset)?
+            if arr_maj != 4u8 {
+                fail fabushi_core.FabushiError.Serialization { message: "MST node 'e' must be an array" }
+            }
+            for _ei in 0u64..arr_len {
+                let (emaj, elen) = cbor_read_head(bytes, mut offset)?
+                if emaj != 5u8 || elen != 4u64 {
+                    fail fabushi_core.FabushiError.Serialization { message: "MST entry must be a 4-key map" }
+                }
+                let k_suffix: Vec<u8> = []
+                let p_len: u64 = 0u64
+                let t_cid: Option<CidV1> = .None
+                let v_cid: Option<CidV1> = .None
+                let saw_k = false
+                let saw_p = false
+                let saw_t = false
+                let saw_v = false
+                for _ek in 0u64..4u64 {
+                    let ek = cbor_read_text(bytes, mut offset)?
+                    if ek == "k" {
+                        k_suffix = cbor_read_bytes(bytes, mut offset)?
+                        saw_k = true
+                    } else if ek == "p" {
+                        let (pmaj, pv) = cbor_read_head(bytes, mut offset)?
+                        if pmaj != 0u8 {
+                            fail fabushi_core.FabushiError.Serialization { message: "MST entry 'p' must be uint" }
+                        }
+                        p_len = pv
+                        saw_p = true
+                    } else if ek == "t" {
+                        t_cid = cbor_read_opt_cid_link(bytes, mut offset)?
+                        saw_t = true
+                    } else if ek == "v" {
+                        v_cid = .Some(cbor_read_cid_link(bytes, mut offset)?)
+                        saw_v = true
+                    } else {
+                        fail fabushi_core.FabushiError.Serialization { message: "Unexpected MST entry key: $ek" }
+                    }
+                }
+                if !saw_k || !saw_p || !saw_t || !saw_v {
+                    fail fabushi_core.FabushiError.Serialization { message: "Incomplete MST entry fields" }
+                }
+                let val = match v_cid {
+                    .Some(c) => c,
+                    .None => fail fabushi_core.FabushiError.Serialization { message: "Missing MST entry value CID" },
+                }
+                entries.push(MstEntry {
+                    prefix_len: p_len,
+                    key_suffix: k_suffix,
+                    value: val,
+                    tree: t_cid,
+                })
+            }
+            saw_e = true
+        } else if key == "l" {
+            left = cbor_read_opt_cid_link(bytes, mut offset)?
+            saw_l = true
+        } else {
+            fail fabushi_core.FabushiError.Serialization { message: "Unexpected MST node key: $key" }
+        }
+    }
+    if !saw_e || !saw_l || offset != bytes.len {
+        fail fabushi_core.FabushiError.Serialization { message: "Malformed or trailing bytes in MST node" }
+    }
+    MstNode { left: left, entries: entries }
+}
+
+pub fn MstNode.cid(node: MstNode) -> CidV1 {
+    let encoded = node.encode_dag_cbor()
+    CidV1.from_dag_cbor(encoded.view_of())
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct CarBlock {
+    pub cid: CidV1,
+    pub bytes: Vec<u8>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct CarArchive {
+    pub version: u64,
+    pub roots: Vec<CidV1>,
+    pub blocks: Vec<CarBlock>,
+}
+
+/// Deterministic, history-independent ATProto fanout-4 Merkle Search Tree.
+/// Any sequence of `put` and `delete` operations arriving at the same key-value map
+/// yields the exact same canonical node DAG, block set, and `root_cid()`.
+pub struct MerkleSearchTree {
+    priv items: std.BTreeMap<str, CidV1>,
+}
+
+pub fn MerkleSearchTree.new() -> MerkleSearchTree {
+    MerkleSearchTree { items: std.BTreeMap.new<str, CidV1>() }
+}
+
+pub fn MerkleSearchTree.put(mut t: MerkleSearchTree, key: str, value_cid: CidV1) {
+    t.items.insert(key.clone(), value_cid.clone())
+}
+
+pub fn MerkleSearchTree.get(t: MerkleSearchTree, key: str) -> Option<CidV1> {
+    t.items.get_cloned(key)
+}
+
+pub fn MerkleSearchTree.delete(mut t: MerkleSearchTree, key: str) -> Option<CidV1> {
+    t.items.remove(key)
+}
+
+pub fn MerkleSearchTree.len(t: MerkleSearchTree) -> u64 {
+    t.items.len()
+}
+
+pub fn MerkleSearchTree.is_empty(t: MerkleSearchTree) -> bool {
+    t.items.is_empty()
+}
+
+pub fn MerkleSearchTree.entries(t: MerkleSearchTree) -> Vec<(str, CidV1)> {
+    t.items.entries_cloned()
+}
+
+priv fn common_prefix_len(a: str, b: str) -> u64 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < min_len && a.byte(i) == b.byte(i) {
+        i += 1u64
+    }
+    i
+}
+
+priv struct MstBuildItem {
+    priv key: str,
+    priv depth: u32,
+    priv value: CidV1,
+}
+
+priv fn build_mst_layer(
+    items: Vec<MstBuildItem>,
+    lo: u64,
+    hi: u64,
+    layer: u32,
+    mut blocks: Vec<CarBlock>,
+    mut seen: Set<CidV1>,
+) -> CidV1 {
+    // Collect indices in [lo..hi) whose depth == layer
+    let split_indices: Vec<u64> = []
+    for i in lo..hi {
+        if items[i].depth == layer {
+            split_indices.push(i)
+        }
+    }
+
+    if split_indices.is_empty() {
+        // Intermediate empty node (decrements strictly by 1 layer until reaching entries)
+        let left_cid: Option<CidV1> = if lo < hi && layer > 0u32 {
+            .Some(build_mst_layer(items, lo, hi, layer - 1u32, mut blocks, mut seen))
+        } else {
+            .None
+        }
+        let node = MstNode { left: left_cid, entries: [] }
+        let encoded = node.encode_dag_cbor()
+        let cid = CidV1.from_dag_cbor(encoded.view_of())
+        if !seen.contains(cid) {
+            let _ = seen.insert(cid.clone())
+            blocks.push(CarBlock { cid: cid.clone(), bytes: encoded })
+        }
+        return cid
+    }
+
+    let first_idx = split_indices[0u64]
+    let left_cid: Option<CidV1> = if first_idx > lo && layer > 0u32 {
+        .Some(build_mst_layer(items, lo, first_idx, layer - 1u32, mut blocks, mut seen))
+    } else {
+        .None
+    }
+
+    let entries = Vec.with_capacity<MstEntry>(split_indices.len())
+    let prev_key = ""
+    let scount = split_indices.len()
+    for si in 0u64..scount {
+        let cur_idx = split_indices[si]
+        let cur_key = items[cur_idx].key
+        let p_len = if si == 0u64 { 0u64 } else { common_prefix_len(prev_key, cur_key) }
+        let key_bytes = std.bytes.of_str(cur_key)
+        let suffix = Vec.with_capacity<u8>(key_bytes.len() - p_len)
+        for bi in p_len..key_bytes.len() {
+            suffix.push(key_bytes[bi])
+        }
+        let right_lo = cur_idx + 1u64
+        let right_hi = if si + 1u64 < scount { split_indices[si + 1u64] } else { hi }
+        let right_cid: Option<CidV1> = if right_lo < right_hi && layer > 0u32 {
+            .Some(build_mst_layer(items, right_lo, right_hi, layer - 1u32, mut blocks, mut seen))
+        } else {
+            .None
+        }
+        entries.push(MstEntry {
+            prefix_len: p_len,
+            key_suffix: suffix,
+            value: items[cur_idx].value.clone(),
+            tree: right_cid,
+        })
+        prev_key = cur_key.clone()
+    }
+
+    let node = MstNode { left: left_cid, entries: entries }
+    let encoded = node.encode_dag_cbor()
+    let cid = CidV1.from_dag_cbor(encoded.view_of())
+    if !seen.contains(cid) {
+        let _ = seen.insert(cid.clone())
+        blocks.push(CarBlock { cid: cid.clone(), bytes: encoded })
+    }
+    cid
+}
+
+/// Builds the canonical MST DAG and returns `(root_cid, deterministic_blocks)`.
+pub fn MerkleSearchTree.collect_blocks(t: MerkleSearchTree) -> (CidV1, Vec<CarBlock>) {
+    let raw_entries = t.items.entries_cloned()
+    let blocks: Vec<CarBlock> = []
+    let seen = Set.new<CidV1>()
+    if raw_entries.is_empty() {
+        let empty = MstNode { left: .None, entries: [] }
+        let encoded = empty.encode_dag_cbor()
+        let cid = CidV1.from_dag_cbor(encoded.view_of())
+        blocks.push(CarBlock { cid: cid.clone(), bytes: encoded })
+        return (cid, blocks)
+    }
+    let items = Vec.with_capacity<MstBuildItem>(raw_entries.len())
+    let max_depth: u32 = 0u32
+    for i in 0u64..raw_entries.len() {
+        let (k, v) = raw_entries[i]
+        let d = mst_key_depth(k)
+        if d > max_depth { max_depth = d }
+        items.push(MstBuildItem { key: k.clone(), depth: d, value: v.clone() })
+    }
+    let root = build_mst_layer(items, 0u64, items.len(), max_depth, mut blocks, mut seen)
+    // Reverse post-order blocks so root appears first deterministically
+    blocks.reverse()
+    (root, blocks)
+}
+
+/// Computes the deterministic canonical root CIDv1 of the Merkle Search Tree.
+pub fn MerkleSearchTree.root_cid(t: MerkleSearchTree) -> CidV1 {
+    let (root, _) = t.collect_blocks()
+    root
+}
+
+/// Exports the MST's canonical blocks as a verified CARv1 binary archive.
+pub fn MerkleSearchTree.export_car_v1(t: MerkleSearchTree) -> Vec<u8> {
+    let (root, blocks) = t.collect_blocks()
+    encode_car_v1([root], blocks)
+}
+
+// ============================================================================
+// CARv1 Encoder & Decoder (`encode_car_v1`, `decode_car_v1`)
+// ============================================================================
+
+/// Encodes `(roots, blocks)` into a standard IPLD CARv1 binary stream:
+/// `[uvarint(header_len)][DAG-CBOR {"roots": [Tag42...], "version": 1}][uvarint(36+len)][cid][bytes]...`.
+pub fn encode_car_v1(roots: Vec<CidV1>, blocks: Vec<CarBlock>) -> Vec<u8> {
+    let header = std.bytes.Bytes.new()
+    // Map with 2 keys sorted by DAG-CBOR length-first order: "roots" (5) then "version" (7)
+    cbor_push_head(mut header, 5u8, 2u64)
+    cbor_push_text(mut header, "roots")
+    cbor_push_head(mut header, 4u8, roots.len())
+    for i in 0u64..roots.len() {
+        cbor_push_cid_link(mut header, roots[i])
+    }
+    cbor_push_text(mut header, "version")
+    cbor_push_head(mut header, 0u8, CAR_V1_VERSION)
+
+    let out = std.bytes.Bytes.new()
+    push_uvarint(mut out, header.len())
+    out.push_bytes(header.view_of())
+
+    for i in 0u64..blocks.len() {
+        let blk = blocks[i]
+        let cid_bytes = blk.cid.to_bytes()
+        let frame_len = cid_bytes.len() + blk.bytes.len()
+        push_uvarint(mut out, frame_len)
+        out.push_bytes(cid_bytes.view_of())
+        out.push_bytes(blk.bytes.view_of())
+    }
+    out.into_vec()
+}
+
+/// Decodes and cryptographically verifies a CARv1 archive.
+/// Fails cleanly on truncated streams, integer overflows, unsupported versions,
+/// or any block whose SHA-256 digest does not match its CIDv1.
+pub fn decode_car_v1(bytes: [u8]) -> CarArchive fails { fabushi_core.FabushiError } {
+    if bytes.len == 0u64 {
+        fail fabushi_core.FabushiError.Serialization { message: "Empty CARv1 stream" }
+    }
+    let offset: u64 = 0u64
+    let header_len = read_uvarint(bytes, mut offset)?
+    if header_len == 0u64 {
+        fail fabushi_core.FabushiError.Serialization { message: "Empty CARv1 header" }
+    }
+    let header_end = match (try std.u64.checked_add(offset, header_len)) {
+        .Ok(e) => e,
+        .Err(_) => fail fabushi_core.FabushiError.Serialization { message: "CARv1 header length overflow" },
+    }
+    if header_end > bytes.len {
+        fail fabushi_core.FabushiError.Serialization { message: "Truncated CARv1 header" }
+    }
+    let header_slice = bytes[offset..header_end]
+    offset = header_end
+
+    // Parse DAG-CBOR header map
+    let hoff: u64 = 0u64
+    let (hmaj, hlen) = cbor_read_head(header_slice, mut hoff)?
+    if hmaj != 5u8 || hlen != 2u64 {
+        fail fabushi_core.FabushiError.Serialization { message: "CARv1 header must be a 2-key DAG-CBOR map" }
+    }
+    let version: u64 = 0u64
+    let roots: Vec<CidV1> = []
+    let saw_roots = false
+    let saw_version = false
+    for _hk in 0u64..2u64 {
+        let hk = cbor_read_text(header_slice, mut hoff)?
+        if hk == "roots" {
+            let (amaj, alen) = cbor_read_head(header_slice, mut hoff)?
+            if amaj != 4u8 {
+                fail fabushi_core.FabushiError.Serialization { message: "CARv1 'roots' must be an array" }
+            }
+            for _ri in 0u64..alen {
+                roots.push(cbor_read_cid_link(header_slice, mut hoff)?)
+            }
+            saw_roots = true
+        } else if hk == "version" {
+            let (vmaj, vval) = cbor_read_head(header_slice, mut hoff)?
+            if vmaj != 0u8 {
+                fail fabushi_core.FabushiError.Serialization { message: "CARv1 'version' must be unsigned int" }
+            }
+            version = vval
+            saw_version = true
+        } else {
+            fail fabushi_core.FabushiError.Serialization { message: "Unexpected CARv1 header key: $hk" }
+        }
+    }
+    if !saw_roots || !saw_version || version != CAR_V1_VERSION || hoff != header_slice.len {
+        fail fabushi_core.FabushiError.Serialization { message: "Invalid CARv1 header version or trailing bytes" }
+    }
+
+    // Parse and verify each block
+    let blocks: Vec<CarBlock> = []
+    while offset < bytes.len {
+        if blocks.len() >= MAX_CAR_BLOCKS {
+            fail fabushi_core.FabushiError.Validation { message: "CARv1 block count exceeds safety cap" }
+        }
+        let section_len = read_uvarint(bytes, mut offset)?
+        if section_len < CID_V1_BINARY_LEN {
+            fail fabushi_core.FabushiError.Serialization { message: "CARv1 section shorter than CIDv1" }
+        }
+        let section_end = match (try std.u64.checked_add(offset, section_len)) {
+            .Ok(e) => e,
+            .Err(_) => fail fabushi_core.FabushiError.Serialization { message: "CARv1 section length overflow" },
+        }
+        if section_end > bytes.len {
+            fail fabushi_core.FabushiError.Serialization { message: "Truncated CARv1 block section" }
+        }
+        let cid_end = offset + CID_V1_BINARY_LEN
+        let cid = CidV1.from_bytes(bytes[offset..cid_end])?
+        let data_slice = bytes[cid_end..section_end]
+        if !cid.verify_block(data_slice) {
+            fail fabushi_core.FabushiError.Validation { message: "CARv1 block SHA-256 mismatch for CID" }
+        }
+        let data_vec = Vec.with_capacity<u8>(data_slice.len)
+        for bi in 0u64..data_slice.len {
+            data_vec.push(data_slice[bi])
+        }
+        blocks.push(CarBlock { cid: cid, bytes: data_vec })
+        offset = section_end
+    }
+    CarArchive { version: version, roots: roots, blocks: blocks }
+}
+
+// ============================================================================
+// RichText Facets (`Mention`, `Link`, `Tag`) — UTF-8 Byte-Span Extractor
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub struct ByteSlice {
+    pub byte_start: u64,
+    pub byte_end: u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub enum FacetFeature {
+    Mention { handle: str, did: Option<str> },
+    Link { uri: str },
+    Tag { tag: str },
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Facet {
+    pub index: ByteSlice,
+    pub features: Vec<FacetFeature>,
+}
+
+priv fn is_facet_boundary_before(text: str, pos: u64) -> bool {
+    if pos == 0u64 { return true }
+    let prev = text.byte(pos - 1u64)
+    prev == 32u8   // ' '
+        || prev == 9u8    // '\t'
+        || prev == 10u8   // '\n'
+        || prev == 13u8   // '\r'
+        || prev == 40u8   // '('
+        || prev == 91u8   // '['
+        || prev == 123u8  // '{'
+        || prev == 34u8   // '"'
+        || prev == 39u8   // '\''
+        || prev == 60u8   // '<'
+}
+
+priv fn is_whitespace_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_ascii_punct_stop(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        || b == 33u8 || b == 34u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 38u8
+        || b == 39u8 || b == 40u8 || b == 41u8 || b == 42u8 || b == 43u8 || b == 44u8
+        || b == 46u8 || b == 47u8 || b == 58u8 || b == 59u8 || b == 60u8 || b == 61u8
+        || b == 62u8 || b == 63u8 || b == 64u8 || b == 91u8 || b == 92u8 || b == 93u8
+        || b == 94u8 || b == 96u8 || b == 123u8 || b == 124u8 || b == 125u8 || b == 126u8
+}
+
+priv fn is_url_trailing_punct(b: u8) -> bool {
+    b == 46u8   // '.'
+        || b == 44u8  // ','
+        || b == 59u8  // ';'
+        || b == 58u8  // ':'
+        || b == 33u8  // '!'
+        || b == 63u8  // '?'
+        || b == 93u8  // ']'
+        || b == 125u8 // '}'
+        || b == 62u8  // '>'
+        || b == 34u8  // '"'
+        || b == 39u8  // '\''
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0u64..s.len() {
+        if !is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// Extracts ATProto RichText facets (`Mention`, `Link`, `Tag`) with exact UTF-8 byte spans.
+pub fn extract_facets(text: str) -> Vec<Facet> {
+    let out: Vec<Facet> = []
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+
+        // 1. Mentions: `@handle`
+        if b == 64u8 && is_facet_boundary_before(text, i) {
+            let j = i + 1u64
+            while j < n {
+                let c = text.byte(j)
+                if is_ascii_alnum(c) || c == 46u8 || c == 45u8 {
+                    j += 1u64
+                } else {
+                    break
+                }
+            }
+            let end = j
+            while end > i + 1u64 && (text.byte(end - 1u64) == 46u8 || text.byte(end - 1u64) == 45u8) {
+                end -= 1u64
+            }
+            if end > i + 1u64 && text.is_char_boundary(i + 1u64) && text.is_char_boundary(end) {
+                let cand = text[(i + 1u64)..end].clone()
+                if is_valid_handle(cand) {
+                    out.push(Facet {
+                        index: ByteSlice { byte_start: i, byte_end: end },
+                        features: [.Mention { handle: fabushi_core.ascii_lower(cand), did: .None }],
+                    })
+                    i = end
+                    continue
+                }
+            }
+        }
+
+        // 2. Links: `https://...` or `http://...`
+        if b == 104u8 && is_facet_boundary_before(text, i) {
+            let tail: view str = text[i..n]
+            let scheme_len: u64 = if tail.starts_with("https://") {
+                8u64
+            } else if tail.starts_with("http://") {
+                7u64
+            } else {
+                0u64
+            }
+            if scheme_len > 0u64 {
+                let j = i + scheme_len
+                while j < n && !is_whitespace_byte(text.byte(j)) && text.byte(j) >= 33u8 {
+                    j += 1u64
+                }
+                let end = j
+                while end > i + scheme_len {
+                    let last = text.byte(end - 1u64)
+                    if is_url_trailing_punct(last) {
+                        end -= 1u64
+                    } else if last == 41u8 {
+                        // Trim unmatched trailing ')'
+                        let open_cnt: u64 = 0u64
+                        let close_cnt: u64 = 0u64
+                        for k in i..end {
+                            if text.byte(k) == 40u8 { open_cnt += 1u64 }
+                            else if text.byte(k) == 41u8 { close_cnt += 1u64 }
+                        }
+                        if close_cnt > open_cnt {
+                            end -= 1u64
+                        } else {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+                if end > i + scheme_len && text.is_char_boundary(i) && text.is_char_boundary(end) {
+                    let uri = text[i..end].clone()
+                    let after_scheme: view str = text[(i + scheme_len)..end]
+                    let host_end = after_scheme.find("/") ?? after_scheme.len()
+                    let host_part: view str = after_scheme[0u64..host_end]
+                    if !host_part.is_empty() && (host_part.contains(".") || host_part.starts_with("localhost")) {
+                        out.push(Facet {
+                            index: ByteSlice { byte_start: i, byte_end: end },
+                            features: [.Link { uri: uri }],
+                        })
+                        i = end
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 3. Tags: `#hashtag` (supports Unicode/CJK hashtags with exact UTF-8 byte spans)
+        if b == 35u8 && is_facet_boundary_before(text, i) {
+            let j = i + 1u64
+            let char_count: u64 = 0u64
+            while j < n {
+                let cur = text.byte(j)
+                if cur < 128u8 {
+                    if is_ascii_punct_stop(cur) || cur < 32u8 {
+                        break
+                    }
+                    j += 1u64
+                    char_count += 1u64
+                } else {
+                    let dec = std.text.decode_char_bounded(text, j, n)
+                    let step = dec.len
+                    if step == 0u64 { break }
+                    // Stop on common full-width CJK punctuation (U+3000..U+303F, U+FF00..U+FF0F)
+                    let cp: u32 = dec.c
+                    if (cp >= 0x3000u32 && cp <= 0x303Fu32) || (cp >= 0xFF01u32 && cp <= 0xFF0Fu32) || cp == 0xFF1Fu32 || cp == 0xFF1Au32 || cp == 0xFF1Bu32 {
+                        break
+                    }
+                    j += step
+                    char_count += 1u64
+                }
+            }
+            let end = j
+            while end > i + 1u64 && text.byte(end - 1u64) == 45u8 {
+                end -= 1u64
+            }
+            let tag_bytes = end - (i + 1u64)
+            if tag_bytes > 0u64 && tag_bytes <= MAX_TAG_BYTES && char_count <= MAX_TAG_CHARS
+                && text.is_char_boundary(i + 1u64) && text.is_char_boundary(end)
+            {
+                let tag_str = text[(i + 1u64)..end].clone()
+                if !is_all_ascii_digits(tag_str) {
+                    out.push(Facet {
+                        index: ByteSlice { byte_start: i, byte_end: end },
+                        features: [.Tag { tag: tag_str }],
+                    })
+                    i = end
+                    continue
+                }
+            }
+        }
+
+        // Advance to next UTF-8 scalar boundary safely
+        if b < 128u8 {
+            i += 1u64
+        } else {
+            let dec = std.text.decode_char_bounded(text, i, n)
+            let step = dec.len
+            i += if step > 0u64 { step } else { 1u64 }
+        }
+    }
+    out
+}

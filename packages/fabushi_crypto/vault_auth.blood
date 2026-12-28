@@ -1,0 +1,147 @@
+/// Argon2id password KDF, Split-Key V2 verifier & anti-enumeration salt,
+/// ChaCha20-Poly1305 User Vault, Device Trust Ring (`DEVICE_SYNC_CODE_DOMAIN_V1`),
+/// RFC 5389 HMAC-SHA1 TURN credentials, and Ed25519 manifest signing.
+namespace fabushi_crypto
+
+/// Preserved byte-for-byte cryptographic domain separator from `gpui-fabushi` (`AGENTS.md` §2).
+pub const DEVICE_SYNC_CODE_DOMAIN_V1: str = "fabushi-device-sync-code-v1"
+pub const MAX_PASSWORD_BYTES: u64 = 1024u64
+
+/// Derives an Argon2id 32-byte key from `password` and `salt` (RFC 9106 safe parameters).
+pub fn derive_argon2id_32(
+    password: [u8],
+    salt: [u8],
+    mem_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+) -> [u8; 32] fails { fabushi_core.FabushiError } {
+    if password.len > MAX_PASSWORD_BYTES {
+        fail fabushi_core.FabushiError.Validation { message: "Password exceeds 1024-byte ceiling" }
+    }
+    if salt.len < 8u64 {
+        fail fabushi_core.FabushiError.Validation { message: "Argon2id salt must be at least 8 bytes" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let res = try std.crypto.argon2id_into(password, salt, mem_kib, iterations, parallelism, mut out)
+    match res {
+        .Ok(_) => out,
+        .Err(_) => fail fabushi_core.FabushiError.Internal { message: "Argon2id derivation failed" },
+    }
+}
+
+/// Computes a deterministic anti-enumeration fake salt for non-existent usernames in Split-Key V2.
+pub fn split_key_fake_salt(server_pepper: [u8], normalized_identifier: str) -> str {
+    let input = "split-key-v2-salt:$normalized_identifier"
+    let mac = std.crypto.hmac_sha256(server_pepper, std.bytes.of_str(input).view_of())
+    std.enc.base64_str(mac[0u64..16u64], std.enc.Base64.Standard)
+}
+
+/// Computes the Split-Key V2 auth verifier (server stores SHA-256 of client-derived verifier,
+/// never seeing the raw user password or local vault encryption key).
+pub fn split_key_store_hash(auth_verifier_b64: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(auth_verifier_b64).view_of())
+    std.enc.hex_32(digest)
+}
+
+pub fn split_key_verify(stored_hash_hex: str, candidate_verifier_b64: str) -> bool {
+    let cand = split_key_store_hash(candidate_verifier_b64)
+    let a = std.bytes.of_str(stored_hash_hex)
+    let b = std.bytes.of_str(cand)
+    a.len() == b.len() && std.crypto.ct_eq(a.view_of(), b.view_of())
+}
+
+// --- ChaCha20-Poly1305 User Vault AEAD (nonce 12B || ciphertext || 16B tag) ---
+
+pub fn vault_seal(
+    master_key: [u8; 32],
+    nonce: [u8; 12],
+    aad: [u8],
+    plaintext: [u8],
+) -> Vec<u8> fails { fabushi_core.FabushiError } {
+    let out = std.bytes.Bytes.with_capacity(12u64 + plaintext.len + 16u64)
+    out.push_bytes(nonce)
+    let res = try std.crypto.chacha20_poly1305_seal(master_key, nonce, aad, plaintext, mut out)
+    match res {
+        .Ok(_) => std.bytes.Bytes.into_vec(move out),
+        .Err(_) => fail fabushi_core.FabushiError.Internal { message: "Vault ChaCha20-Poly1305 seal failed" },
+    }
+}
+
+pub fn vault_open(
+    master_key: [u8; 32],
+    aad: [u8],
+    blob: [u8],
+) -> Vec<u8> fails { fabushi_core.FabushiError } {
+    if blob.len < 28u64 {
+        fail fabushi_core.FabushiError.Validation { message: "Vault ciphertext truncated" }
+    }
+    let nonce: [u8; 12] = [0u8; 12]
+    for i in 0u64..12u64 { nonce[i] = blob[i] }
+    let sealed = blob[12u64..blob.len]
+    let out = std.bytes.Bytes.with_capacity(sealed.len - 16u64)
+    let res = try std.crypto.chacha20_poly1305_open(master_key, nonce, aad, sealed, mut out)
+    match res {
+        .Ok(_) => std.bytes.Bytes.into_vec(move out),
+        .Err(_) => fail fabushi_core.FabushiError.AuthFailed { message: "Vault AEAD authentication failed" },
+    }
+}
+
+/// Derives a 6-digit device-sync pairing code bound to `DEVICE_SYNC_CODE_DOMAIN_V1`.
+pub fn derive_device_sync_code(shared_secret: [u8; 32], request_id: str) -> str {
+    let msg = "$DEVICE_SYNC_CODE_DOMAIN_V1:$request_id"
+    let mac = std.crypto.hmac_sha256(shared_secret, std.bytes.of_str(msg).view_of())
+    let raw: u64 = (mac[0u64].to_u64() << 24u64)
+        | (mac[1u64].to_u64() << 16u64)
+        | (mac[2u64].to_u64() << 8u64)
+        | mac[3u64].to_u64()
+    let code = raw % 1_000_000u64
+    let s = "$code"
+    if s.len() >= 6u64 { return s }
+    let pad = std.bytes.Bytes.with_capacity(6u64)
+    for _ in 0u64..(6u64 - s.len()) { pad.push_byte(48u8) }
+    pad.push_str(s)
+    pad.to_str() ?? s
+}
+
+// --- RFC 5389 / coturn HMAC-SHA1 Ephemeral TURN Credentials ---
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TurnCredentials {
+    pub username: str,
+    pub credential: str,
+    pub ttl_seconds: u64,
+    pub urls: Vec<str>,
+}
+
+pub fn generate_turn_credentials(
+    turn_secret: str,
+    user_id: u64,
+    now_secs: i64,
+    ttl_seconds: u64,
+    urls: Vec<str>,
+) -> TurnCredentials {
+    let expires = now_secs + ttl_seconds.to_i64()
+    let username = "$expires:$user_id"
+    let mac: [u8; 20] = std.crypto.hmac_sha1(
+        std.bytes.of_str(turn_secret).view_of(),
+        std.bytes.of_str(username).view_of(),
+    )
+    let credential = std.enc.base64_str(mac, std.enc.Base64.Standard)
+    TurnCredentials { username, credential, ttl_seconds, urls: urls.clone() }
+}
+
+// --- Ed25519 Signing & Verification (`.fapp` packages, manifests, labels) ---
+
+pub fn ed25519_sign_hex(seed: [u8; 32], message: [u8]) -> str {
+    let sig: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, message)
+    std.enc.hex_str(sig)
+}
+
+pub fn ed25519_verify_hex(public_key: [u8; 32], message: [u8], sig_hex: str) -> bool {
+    let sig_vec = match (try std.enc.hex_decode_vec(sig_hex)) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if sig_vec.len() != 64u64 { return false }
+    std.crypto.ed25519_verify_bytes(public_key, message, sig_vec.view_of()) == std.crypto.SignatureCheck.Valid
+}

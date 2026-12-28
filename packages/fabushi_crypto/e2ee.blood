@@ -1,0 +1,227 @@
+/// E2EE Secret Chats & Encrypted Groups:
+/// - X25519 X3DH key agreement
+/// - Symmetric Double Ratchet KDF chain (`HKDF-SHA256` + `ChaCha20-Poly1305`)
+/// - Group Sender Keys with monotonic chain step & rotation
+/// - Authentic 4-emoji safety-number fingerprint over key pairs
+namespace fabushi_crypto
+
+@derive(Copy, std.Eq, std.Show)
+pub struct KeyPair32 {
+    pub secret: [u8; 32],
+    pub public: [u8; 32],
+}
+
+pub fn KeyPair32.from_secret(secret: [u8; 32]) -> KeyPair32 {
+    let public = std.crypto.x25519_public(secret)
+    KeyPair32 { secret, public }
+}
+
+/// Computes X3DH shared root key from identity + ephemeral X25519 Diffie-Hellman exchanges.
+pub fn x3dh_derive_root_key(
+    ik_a_secret: [u8; 32],
+    ek_a_secret: [u8; 32],
+    ik_b_public: [u8; 32],
+    spk_b_public: [u8; 32],
+    opk_b_public: Option<[u8; 32]>,
+) -> [u8; 32] fails { fabushi_core.FabushiError } {
+    let dh1 = x25519_checked(ik_a_secret, spk_b_public)?
+    let dh2 = x25519_checked(ek_a_secret, ik_b_public)?
+    let dh3 = x25519_checked(ek_a_secret, spk_b_public)?
+    let ikm = std.bytes.Bytes.with_capacity(128u64)
+    ikm.push_bytes(dh1)
+    ikm.push_bytes(dh2)
+    ikm.push_bytes(dh3)
+    if opk_b_public is .Some(opk) {
+        let dh4 = x25519_checked(ek_a_secret, opk)?
+        ikm.push_bytes(dh4)
+    }
+    let prk = std.crypto.hkdf_sha256_extract(std.bytes.of_str("fabushi-x3dh-v1").view_of(), ikm.view_of())
+    let out: [u8; 32] = [0u8; 32]
+    let res = try std.crypto.hkdf_sha256_expand_into(prk, std.bytes.of_str("root-key").view_of(), mut out)
+    match res {
+        .Ok(_) => out,
+        .Err(_) => fail fabushi_core.FabushiError.Internal { message: "HKDF expand failed" },
+    }
+}
+
+priv fn x25519_checked(secret: [u8; 32], peer_pub: [u8; 32]) -> [u8; 32] fails { fabushi_core.FabushiError } {
+    match (try std.crypto.x25519_shared(secret, peer_pub)) {
+        .Ok(s) => s,
+        .Err(_) => fail fabushi_core.FabushiError.AuthFailed { message: "Low-order X25519 public key rejected" },
+    }
+}
+
+/// Symmetric Double Ratchet chain state supporting forward-secret per-message keys.
+@derive(Copy, std.Eq, std.Show)
+pub struct DoubleRatchetState {
+    pub root_key: [u8; 32],
+    pub send_chain_key: [u8; 32],
+    pub recv_chain_key: [u8; 32],
+    pub send_counter: u32 = 0u32,
+    pub recv_counter: u32 = 0u32,
+}
+
+pub fn DoubleRatchetState.init(root_key: [u8; 32], is_initiator: bool) -> DoubleRatchetState {
+    let c1 = std.crypto.hmac_sha256(root_key, std.bytes.of_str("chain-a").view_of())
+    let c2 = std.crypto.hmac_sha256(root_key, std.bytes.of_str("chain-b").view_of())
+    if is_initiator {
+        DoubleRatchetState { root_key, send_chain_key: c1, recv_chain_key: c2 }
+    } else {
+        DoubleRatchetState { root_key, send_chain_key: c2, recv_chain_key: c1 }
+    }
+}
+
+priv fn ratchet_step(chain_key: [u8; 32]) -> ([u8; 32], [u8; 32]) {
+    let msg_key = std.crypto.hmac_sha256(chain_key, std.bytes.of_str("msg").view_of())
+    let next_chain = std.crypto.hmac_sha256(chain_key, std.bytes.of_str("next").view_of())
+    (msg_key, next_chain)
+}
+
+priv fn counter_nonce(counter: u32) -> [u8; 12] {
+    let n: [u8; 12] = [0u8; 12]
+    n[8u64] = ((counter >> 24u32) & 0xFFu32).to_u8()
+    n[9u64] = ((counter >> 16u32) & 0xFFu32).to_u8()
+    n[10u64] = ((counter >> 8u32) & 0xFFu32).to_u8()
+    n[11u64] = (counter & 0xFFu32).to_u8()
+    n
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RatchetCiphertext {
+    pub counter: u32,
+    pub ciphertext_b64: str,
+}
+
+/// Encrypts a plaintext payload advancing the send chain forward-secretly.
+pub fn DoubleRatchetState.encrypt(
+    mut s: DoubleRatchetState,
+    aad: [u8],
+    plaintext: [u8],
+) -> RatchetCiphertext fails { fabushi_core.FabushiError } {
+    let (msg_key, next_chain) = ratchet_step(s.send_chain_key)
+    let counter = s.send_counter
+    s.send_chain_key = next_chain
+    s.send_counter += 1u32
+    let nonce = counter_nonce(counter)
+    let out = std.bytes.Bytes.with_capacity(plaintext.len + 16u64)
+    let res = try std.crypto.chacha20_poly1305_seal(msg_key, nonce, aad, plaintext, mut out)
+    match res {
+        .Ok(_) => RatchetCiphertext {
+            counter,
+            ciphertext_b64: std.enc.base64_str(out.view_of(), std.enc.Base64.Standard),
+        },
+        .Err(_) => fail fabushi_core.FabushiError.Internal { message: "Double Ratchet encrypt failed" },
+    }
+}
+
+/// Decrypts a received ciphertext advancing the receive chain.
+pub fn DoubleRatchetState.decrypt(
+    mut s: DoubleRatchetState,
+    aad: [u8],
+    ct: RatchetCiphertext,
+) -> Vec<u8> fails { fabushi_core.FabushiError } {
+    if ct.counter < s.recv_counter || ct.counter - s.recv_counter > 1000u32 {
+        fail fabushi_core.FabushiError.AuthFailed { message: "Ratchet message counter out of window" }
+    }
+    while s.recv_counter < ct.counter {
+        let (_, next_chain) = ratchet_step(s.recv_chain_key)
+        s.recv_chain_key = next_chain
+        s.recv_counter += 1u32
+    }
+    let (msg_key, next_chain) = ratchet_step(s.recv_chain_key)
+    let sealed = match (try std.enc.base64_decode_vec(std.bytes.of_str(ct.ciphertext_b64).view_of(), std.enc.Base64.Standard)) {
+        .Ok(v) => v,
+        .Err(_) => fail fabushi_core.FabushiError.Validation { message: "Invalid base64 ciphertext" },
+    }
+    if sealed.len() < 16u64 {
+        fail fabushi_core.FabushiError.Validation { message: "Truncated ciphertext" }
+    }
+    let out = std.bytes.Bytes.with_capacity(sealed.len() - 16u64)
+    let nonce = counter_nonce(ct.counter)
+    let res = try std.crypto.chacha20_poly1305_open(msg_key, nonce, aad, sealed.view_of(), mut out)
+    match res {
+        .Ok(_) => {
+            s.recv_chain_key = next_chain
+            s.recv_counter += 1u32
+            std.bytes.Bytes.into_vec(move out)
+        }
+        .Err(_) => fail fabushi_core.FabushiError.AuthFailed { message: "Double Ratchet AEAD tag mismatch" },
+    }
+}
+
+// --- Group Sender Key State ---
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SenderKeyState {
+    pub key_id: u32,
+    pub chain_key: [u8; 32],
+    pub iteration: u32 = 0u32,
+}
+
+pub fn SenderKeyState.encrypt_group(
+    mut sk: SenderKeyState,
+    group_id: i64,
+    plaintext: [u8],
+) -> RatchetCiphertext fails { fabushi_core.FabushiError } {
+    let (msg_key, next_chain) = ratchet_step(sk.chain_key)
+    let iter = sk.iteration
+    sk.chain_key = next_chain
+    sk.iteration += 1u32
+    let aad_s = "group:$group_id:${sk.key_id}:$iter"
+    let out = std.bytes.Bytes.with_capacity(plaintext.len + 16u64)
+    let res = try std.crypto.chacha20_poly1305_seal(msg_key, counter_nonce(iter), std.bytes.of_str(aad_s).view_of(), plaintext, mut out)
+    match res {
+        .Ok(_) => RatchetCiphertext {
+            counter: iter,
+            ciphertext_b64: std.enc.base64_str(out.view_of(), std.enc.Base64.Standard),
+        },
+        .Err(_) => fail fabushi_core.FabushiError.Internal { message: "SenderKey encrypt failed" },
+    }
+}
+
+// --- Authentic 4-Emoji Safety Number Fingerprint (Order-Independent) ---
+
+priv fn safety_emoji_table() -> Vec<str> {
+    [
+        "🦊", "🐋", "🦉", "🦁", "🐼", "🐬", "🦅", "🦋",
+        "🌺", "🌻", "🍀", "🍁", "🌈", "⚡", "🔥", "❄️",
+        "💎", "🎯", "🧭", "⚓", "🚀", "🛸", "🎸", "🎻",
+        "🏔️", "🌋", "🏝️", "🌌", "🌙", "☀️", "⭐", "🪐",
+        "🎨", "📚", "🔑", "🛡️", "⚖️", "🔮", "🧩", "🏆",
+        "🍒", "🍊", "🍋", "🍉", "🍇", "🍓", "🥝", "🍑",
+        "🐝", "🐢", "🐙", "🦚", "🦩", "🦢", "🦌", "🐉",
+        "🏰", "🗼", "⛵", "🚂", "🚲", "🎭", "👑", "🕊️",
+    ]
+}
+
+/// Computes a symmetric, order-independent 4-emoji verification fingerprint for E2EE chats and WebRTC calls.
+pub fn compute_safety_number_emojis(key_a: [u8], key_b: [u8]) -> Vec<str> {
+    let a_first = compare_bytes(key_a, key_b) <= 0i32
+    let buf = std.bytes.Bytes.with_capacity(key_a.len + key_b.len + 16u64)
+    buf.push_str("fabushi-fp-v1:")
+    if a_first {
+        buf.push_bytes(key_a)
+        buf.push_bytes(key_b)
+    } else {
+        buf.push_bytes(key_b)
+        buf.push_bytes(key_a)
+    }
+    let digest = std.crypto.sha256(buf.view_of())
+    let table = safety_emoji_table()
+    let tlen = table.len()
+    let out = Vec.with_capacity<str>(4u64)
+    for i in 0u64..4u64 {
+        let w = (digest[i * 2u64].to_u64() << 8u64) | digest[i * 2u64 + 1u64].to_u64()
+        out.push(table[w % tlen].clone())
+    }
+    out
+}
+
+priv fn compare_bytes(a: [u8], b: [u8]) -> i32 {
+    let min_len = std.num.min(a.len, b.len)
+    for i in 0u64..min_len {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    if a.len < b.len { -1i32 } else if a.len > b.len { 1i32 } else { 0i32 }
+}

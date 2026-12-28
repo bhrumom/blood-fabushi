@@ -1,0 +1,17 @@
+/// Fabushi Client SDK:
+/// AccountScopeKey multi-account isolation, PTS sequence sync coordinator with gap buffering,
+/// durable optimistic outbox with crash recovery & jittered exponential backoff,
+/// WebSocket reconnect/heartbeat state machine, LocalStore index, and HTTP client transport.
+Package {
+    name: "fabushi_client"
+    version: "4.0.0-beta.1"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "fabushi_core", source: .Path { path: "../fabushi_core" } },
+        Dep { name: "fabushi_proto", source: .Path { path: "../fabushi_proto" } },
+        Dep { name: "fabushi_opencode", source: .Path { path: "../fabushi_opencode" } },
+        Dep { name: "fabushi_crypto", source: .Path { path: "../fabushi_crypto" }, caps: [.Random] },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+}

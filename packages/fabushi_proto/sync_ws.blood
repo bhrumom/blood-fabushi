@@ -1,0 +1,435 @@
+/// PTS sync sequence envelopes, all 35 real-time UpdateEvent variants,
+/// difference sync DTOs, and WebSocket client (17) / server (6) frames.
+namespace fabushi_proto
+
+/// Monotonically sequenced chat state update carrying PTS continuity counters.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PtsUpdate {
+    pub chat_id: i64,
+    pub pts: u64,
+    pub pts_count: u64,
+    pub timestamp_ms: i64,
+    pub event: UpdateEvent,
+}
+
+/// Returns the PTS immediately preceding this update (`pts - pts_count`, saturating at `0`).
+pub fn PtsUpdate.prev_pts(u: PtsUpdate) -> u64 {
+    (try std.u64.checked_sub(u.pts, u.pts_count)).ok() ?? 0u64
+}
+
+/// Returns `true` iff this update advances `last_pts` with zero gap (`last_pts + pts_count == pts`).
+pub fn PtsUpdate.is_continuous(u: PtsUpdate, last_pts: u64) -> bool {
+    match (try std.u64.checked_add(last_pts, u.pts_count)) {
+        .Ok(expected) => expected == u.pts,
+        .Err(_) => false,
+    }
+}
+
+/// Returns `true` iff this update is already reflected in `last_pts` (stale or duplicate).
+pub fn PtsUpdate.is_stale_or_duplicate(u: PtsUpdate, last_pts: u64) -> bool {
+    if u.pts_count == 0u64 {
+        return u.pts < last_pts
+    }
+    u.pts <= last_pts
+}
+
+/// Returns `true` iff applying this update requires fetching missing difference updates first.
+pub fn PtsUpdate.has_gap(u: PtsUpdate, last_pts: u64) -> bool {
+    !u.is_stale_or_duplicate(last_pts) && !u.is_continuous(last_pts)
+}
+
+/// All 35 real-time domain, messaging, agent, miniapp, community, and computer-use update events.
+@derive(std.Eq, std.Show, std.Json)
+pub enum UpdateEvent {
+    NewMessage {
+        message: MessageItem,
+    },
+    EditMessage {
+        message: MessageItem,
+    },
+    DeleteMessages {
+        chat_id: i64,
+        msg_ids: Vec<i64>,
+        tombstones: Vec<DeleteTombstone>,
+    },
+    UserTyping {
+        chat_id: i64,
+        user_id: u64,
+        topic_id: Option<i64>,
+        status: fabushi_core.TypingStatus,
+    },
+    ChatAction {
+        chat_id: i64,
+        user_id: u64,
+        topic_id: Option<i64>,
+        action: fabushi_core.TypingStatus,
+    },
+    ReadHistory {
+        chat_id: i64,
+        max_id: i64,
+        unread_count: u32,
+    },
+    ReadHistoryOut {
+        chat_id: i64,
+        max_id: i64,
+    },
+    ReadHistoryIn {
+        chat_id: i64,
+        max_id: i64,
+        unread_count: u32,
+    },
+    ReactionUpdated {
+        chat_id: i64,
+        msg_id: i64,
+        reactions: Vec<ReactionCount>,
+    },
+    UserStatusChanged {
+        user_id: u64,
+        status: fabushi_core.UserStatus,
+    },
+    PinnedMessagesChanged {
+        chat_id: i64,
+        pinned_msg_ids: Vec<i64>,
+    },
+    PollUpdated {
+        chat_id: i64,
+        msg_id: i64,
+        poll: PollCard,
+    },
+    TodoUpdated {
+        chat_id: i64,
+        msg_id: i64,
+        todo: TodoCard,
+    },
+    DraftUpdated {
+        chat_id: i64,
+        topic_id: Option<i64>,
+        text: str,
+        reply_to_msg_id: Option<i64>,
+        updated_at_ms: i64,
+    },
+    ForumTopicChanged {
+        chat_id: i64,
+        topic_id: i64,
+        title: str,
+        closed: bool,
+        pinned: bool,
+        deleted: bool,
+    },
+    FolderChanged {
+        folder_id: u32,
+        title: str,
+        deleted: bool,
+    },
+    CallUpdated {
+        call_id: str,
+        chat_id: i64,
+        state: str,
+        is_video: bool,
+        participant_ids: Vec<u64>,
+    },
+    GroupCallUpdated {
+        call_id: str,
+        chat_id: i64,
+        active: bool,
+        participant_count: u32,
+        recording: bool,
+    },
+    StoryUpdated {
+        story_id: u64,
+        author_id: u64,
+        expired: bool,
+        deleted: bool,
+    },
+    SecretChatUpdated {
+        chat_id: i64,
+        state: str,
+        key_fingerprint_hex: Option<str>,
+    },
+    AdminLogEntryAdded {
+        chat_id: i64,
+        entry_id: u64,
+        actor_id: u64,
+        action: str,
+        timestamp_ms: i64,
+    },
+    JoinRequestUpdated {
+        chat_id: i64,
+        user_id: u64,
+        status: str,
+        reviewer_id: Option<u64>,
+    },
+    CallbackQueryAnswered {
+        query_id: str,
+        chat_id: i64,
+        msg_id: i64,
+        text: Option<str>,
+        show_alert: bool,
+        url: Option<str>,
+    },
+    AgentFloorChanged {
+        chat_id: i64,
+        active_agent_id: Option<str>,
+        queued_agent_ids: Vec<str>,
+        turn_epoch: u64,
+    },
+    AgentWorkspaceUpdated {
+        chat_id: i64,
+        agent_id: str,
+        run_id: str,
+        status: str,
+        summary: str,
+    },
+    AgentHandoffEvent {
+        chat_id: i64,
+        from_agent_id: str,
+        to_agent_id: str,
+        reason: str,
+        handoff_id: str,
+    },
+    BotActivityChanged {
+        chat_id: i64,
+        bot_id: u64,
+        activity: str,
+        progress_pct: Option<u8>,
+    },
+    MiniAppWebMcpCommand {
+        session_id: str,
+        app_id: str,
+        tool_name: str,
+        args_json: str,
+        request_id: str,
+    },
+    MiniAppControlStatus {
+        session_id: str,
+        app_id: str,
+        status: str,
+        detail: Option<str>,
+    },
+    CodingHostCommand {
+        host_id: str,
+        command_id: str,
+        command: str,
+        cwd: Option<str>,
+        status: str,
+    },
+    UserCreationChanged {
+        creation_id: str,
+        user_id: u64,
+        kind: str,
+        status: str,
+    },
+    PublicCatalogChanged {
+        catalog_kind: str,
+        item_id: str,
+        action: str,
+        version: u64,
+    },
+    CommunityEvent {
+        community_id: str,
+        event_kind: str,
+        actor_id: u64,
+        target_id: Option<str>,
+        payload_json: str,
+    },
+    ComputerCommandDispatched {
+        command_id: str,
+        node_id: str,
+        action: str,
+        args_json: str,
+        approval_token: Option<str>,
+    },
+    ComputerCommandCancelled {
+        command_id: str,
+        node_id: str,
+        reason: str,
+    },
+}
+
+/// Returns a canonical event type name for routing and telemetry.
+pub fn UpdateEvent.kind_name(ev: UpdateEvent) -> str {
+    match ev {
+        .NewMessage { .. } => "new_message",
+        .EditMessage { .. } => "edit_message",
+        .DeleteMessages { .. } => "delete_messages",
+        .UserTyping { .. } => "user_typing",
+        .ChatAction { .. } => "chat_action",
+        .ReadHistory { .. } => "read_history",
+        .ReadHistoryOut { .. } => "read_history_out",
+        .ReadHistoryIn { .. } => "read_history_in",
+        .ReactionUpdated { .. } => "reaction_updated",
+        .UserStatusChanged { .. } => "user_status_changed",
+        .PinnedMessagesChanged { .. } => "pinned_messages_changed",
+        .PollUpdated { .. } => "poll_updated",
+        .TodoUpdated { .. } => "todo_updated",
+        .DraftUpdated { .. } => "draft_updated",
+        .ForumTopicChanged { .. } => "forum_topic_changed",
+        .FolderChanged { .. } => "folder_changed",
+        .CallUpdated { .. } => "call_updated",
+        .GroupCallUpdated { .. } => "group_call_updated",
+        .StoryUpdated { .. } => "story_updated",
+        .SecretChatUpdated { .. } => "secret_chat_updated",
+        .AdminLogEntryAdded { .. } => "admin_log_entry_added",
+        .JoinRequestUpdated { .. } => "join_request_updated",
+        .CallbackQueryAnswered { .. } => "callback_query_answered",
+        .AgentFloorChanged { .. } => "agent_floor_changed",
+        .AgentWorkspaceUpdated { .. } => "agent_workspace_updated",
+        .AgentHandoffEvent { .. } => "agent_handoff_event",
+        .BotActivityChanged { .. } => "bot_activity_changed",
+        .MiniAppWebMcpCommand { .. } => "miniapp_webmcp_command",
+        .MiniAppControlStatus { .. } => "miniapp_control_status",
+        .CodingHostCommand { .. } => "coding_host_command",
+        .UserCreationChanged { .. } => "user_creation_changed",
+        .PublicCatalogChanged { .. } => "public_catalog_changed",
+        .CommunityEvent { .. } => "community_event",
+        .ComputerCommandDispatched { .. } => "computer_command_dispatched",
+        .ComputerCommandCancelled { .. } => "computer_command_cancelled",
+    }
+}
+
+/// Request to fetch missing PTS updates after a detected sequence gap or reconnect.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct SyncGetDifferenceRequest {
+    pub chat_id: i64,
+    pub from_pts: u64,
+    pub limit: u32 = 100u32,
+}
+
+/// Paginated response carrying missed `PtsUpdate` deltas or signaling a full snapshot reset.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SyncGetDifferenceResponse {
+    pub chat_id: i64,
+    pub updates: Vec<PtsUpdate> = [],
+    pub latest_pts: u64,
+    pub has_more: bool = false,
+    pub snapshot_required: bool = false,
+}
+
+/// All 17 client-to-server WebSocket frames.
+@derive(std.Eq, std.Show, std.Json)
+pub enum WsClientFrame {
+    Ping {
+        ts_ms: i64,
+    },
+    Auth {
+        token: str,
+        device_id: str,
+        generation: u64,
+    },
+    SubscribeChat {
+        chat_id: i64,
+        last_pts: u64,
+    },
+    UnsubscribeChat {
+        chat_id: i64,
+    },
+    SyncDifference {
+        request: SyncGetDifferenceRequest,
+    },
+    SendMessage {
+        chat_id: i64,
+        topic_id: Option<i64>,
+        content: MessageContent,
+        reply_to_msg_id: Option<i64>,
+        client_nonce: str,
+    },
+    EditMessage {
+        chat_id: i64,
+        msg_id: i64,
+        content: MessageContent,
+    },
+    DeleteMessages {
+        chat_id: i64,
+        msg_ids: Vec<i64>,
+        revoke_for_all: bool,
+    },
+    SendTyping {
+        chat_id: i64,
+        topic_id: Option<i64>,
+        status: fabushi_core.TypingStatus,
+    },
+    MarkRead {
+        chat_id: i64,
+        max_id: i64,
+    },
+    ToggleReaction {
+        chat_id: i64,
+        msg_id: i64,
+        emoji: str,
+        custom_emoji_id: Option<u64>,
+    },
+    VotePoll {
+        chat_id: i64,
+        msg_id: i64,
+        option_ids: Vec<u32>,
+    },
+    CallbackQuery {
+        query_id: str,
+        chat_id: i64,
+        msg_id: i64,
+        data: str,
+    },
+    CallSignal {
+        call_id: str,
+        target_user_id: u64,
+        signal_type: str,
+        payload_json: str,
+    },
+    UpdatePresence {
+        online: bool,
+        ttl_seconds: u32,
+    },
+    MiniAppResponse {
+        request_id: str,
+        session_id: str,
+        ok: bool,
+        result_json: str,
+    },
+    ComputerCommandResult {
+        command_id: str,
+        node_id: str,
+        ok: bool,
+        output_json: str,
+        error: Option<str>,
+    },
+}
+
+/// All 6 server-to-client WebSocket frames.
+@derive(std.Eq, std.Show, std.Json)
+pub enum WsServerFrame {
+    Pong {
+        ts_ms: i64,
+        server_time_ms: i64,
+    },
+    Update {
+        event: UpdateEvent,
+    },
+    PtsPush {
+        update: PtsUpdate,
+    },
+    SyncDiff {
+        response: SyncGetDifferenceResponse,
+    },
+    Ack {
+        req_id: str,
+        pts: Option<u64>,
+        msg_id: Option<i64>,
+    },
+    Error {
+        req_id: Option<str>,
+        code: str,
+        message: str,
+        retry_after_secs: Option<u64>,
+    },
+}
+
+pub fn WsServerFrame.kind_name(frame: WsServerFrame) -> str {
+    match frame {
+        .Pong { .. } => "pong",
+        .Update { .. } => "update",
+        .PtsPush { .. } => "pts_push",
+        .SyncDiff { .. } => "sync_diff",
+        .Ack { .. } => "ack",
+        .Error { .. } => "error",
+    }
+}

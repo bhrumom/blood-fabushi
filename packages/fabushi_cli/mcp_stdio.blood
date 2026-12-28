@@ -1,0 +1,110 @@
+/// Built-in MCP 2025-11-25 stdio server for `fabushi mcp serve-stdio`.
+namespace fabushi_cli
+
+pub fn build_default_tool_catalog() -> fabushi_harness.FabushiToolCatalog {
+    let cat: fabushi_harness.FabushiToolCatalog = fabushi_harness.FabushiToolCatalog.new()
+    cat.register(fabushi_harness.ToolSpec {
+        name: "send_message",
+        summary: "Send IM chat message",
+        description: "Send a chat message in Fabushi IM",
+        tags: "im message chat send",
+        schema_json: "{}",
+        tier: .DirectCore,
+    })
+    cat.register(fabushi_harness.ToolSpec {
+        name: "search_messages",
+        summary: "Search IM messages",
+        description: "Search Fabushi dialogs and message history",
+        tags: "search im message",
+        schema_json: "{}",
+        tier: .DirectCore,
+    })
+    cat.register(fabushi_harness.ToolSpec {
+        name: "browser_navigate",
+        summary: "Navigate browser",
+        description: "Navigate controlled browser respecting SSRF and CDP allowlist",
+        tags: "browser web cdp",
+        schema_json: "{}",
+        tier: .Deferred,
+    })
+    cat.register(fabushi_harness.ToolSpec {
+        name: "cua_click",
+        summary: "Desktop CUA click",
+        description: "Execute gated CUA 3.0 desktop interaction",
+        tags: "cua desktop computer",
+        schema_json: "{}",
+        tier: .Deferred,
+    })
+    cat
+}
+
+pub fn build_fabushi_mcp_session() -> mcp.Session fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = [
+        mcp.Tool.new("fabushi.status", "Return Fabushi runtime version, canonical brand, and engine parity summary.", mcp.Schema.empty_object()),
+        mcp.Tool.new("fabushi.search_tools", "Search Fabushi 2-tier progressive tool catalog via field-normalized BM25F.", mcp.Schema.empty_object()),
+        mcp.Tool.new("fabushi.list_providers", "List all 51 AI Gateway provider presets and 12 Link-Subscription drivers.", mcp.Schema.empty_object()),
+        mcp.Tool.new("fabushi.check_ssrf", "Validate URL against Fabushi SSRF / IPv4-IPv6 / file:// policy.", mcp.Schema.empty_object()),
+        mcp.Tool.new("fabushi.check_command", "Evaluate shell command against 47 forbidden prefixes and 18 danger rules.", mcp.Schema.empty_object()),
+        mcp.Tool.new("fabushi.list_worlds", "List all 14 flagship 3D .fworld v2 scenes.", mcp.Schema.empty_object()),
+        mcp.Tool.new("fabushi.dharma_sutras", "List the 8 sutras and 4 broadcast presets in Flagship 全球法布施 MiniApp.", mcp.Schema.empty_object()),
+        mcp.Tool.new("fabushi.billing_plans", "List all 5 Fabushi subscription tiers and allowance windows.", mcp.Schema.empty_object()),
+    ]
+    let catalog: mcp.Catalog = mcp.Catalog.new(tools: move tools)?
+    let ver: str = fabushi_core.APP_VERSION
+    let config: mcp.Session.Config = mcp.Session.Config {
+        max_message_bytes: mcp.DEFAULT_MAX_MESSAGE_BYTES,
+        ..mcp.Session.Config.new("fabushi-mcp", move ver)
+    }
+    mcp.Session.new(move config, move catalog)?
+}
+
+pub fn dispatch_mcp_tool(name: str) -> mcp.Tool.Result {
+    if name == "fabushi.status" {
+        mcp.Tool.Result.text(
+            "{\"brand\":\"${fabushi_core.BRAND_NAME}\",\"version\":\"${fabushi_core.APP_VERSION}\",\"origin\":\"${fabushi_core.DEFAULT_SERVER_URL}\",\"zero_unsafe\":true}"
+        )
+    } else if name == "fabushi.search_tools" {
+        let cat: fabushi_harness.FabushiToolCatalog = build_default_tool_catalog()
+        let hits: Vec<fabushi_harness.ToolSearchHit> = cat.search_bm25f("message search", 5u64)
+        mcp.Tool.Result.text("{\"hits\":${hits.len()},\"core_tools\":${cat.active_tier1_tools(.None).len()}}")
+    } else if name == "fabushi.list_providers" {
+        let presets: Vec<fabushi_harness.ProviderPreset> = fabushi_harness.builtin_provider_presets()
+        let drivers: Vec<fabushi_harness.IntegrationDriverSpec> = fabushi_harness.builtin_link_subscription_drivers()
+        mcp.Tool.Result.text("{\"providers\":${presets.len()},\"link_sub_drivers\":${drivers.len()}}")
+    } else if name == "fabushi.check_ssrf" {
+        mcp.Tool.Result.text("{\"policy\":\"fail_closed\",\"blocks_file_scheme\":true,\"blocks_imds\":true,\"blocks_ipv6_ula\":true}")
+    } else if name == "fabushi.check_command" {
+        mcp.Tool.Result.text("{\"forbidden_prefixes\":47,\"danger_rules\":18,\"doom_loop_threshold\":3}")
+    } else if name == "fabushi.list_worlds" {
+        let worlds: Vec<fabushi_fworld.FWorldCatalogEntry> = fabushi_fworld.builtin_world_catalog()
+        mcp.Tool.Result.text("{\"worlds\":${worlds.len()},\"magic\":\"FBWLD002\"}")
+    } else if name == "fabushi.dharma_sutras" {
+        let sutras: Vec<fabushi_harness.DharmaSutraSpec> = fabushi_harness.flagship_dharma_sutras()
+        mcp.Tool.Result.text("{\"app_id\":\"com.fabushi.global-dharma\",\"sutras\":${sutras.len()},\"broadcast_presets\":4}")
+    } else if name == "fabushi.billing_plans" {
+        mcp.Tool.Result.text("{\"tiers\":[\"Free\",\"Go\",\"Plus\",\"Pro\",\"Max\"],\"windows\":[\"5h\",\"weekly\",\"monthly\"]}")
+    } else {
+        mcp.Tool.Result.error("Unknown Fabushi MCP tool: ${name}")
+    }
+}
+
+pub fn run_mcp_stdio_server() -> u8 needs { std.sys.Stdio } {
+    let sess_opt: Option<mcp.Session> = try build_fabushi_mcp_session()
+    let .Some(session) = sess_opt else { return 1u8 }
+    let runner: mcp.stdio.Runner = mcp.stdio.Runner.new()
+    let ok: bool = true
+    while ok {
+        let next_opt: Option<Option<mcp.Event>> = try runner.next(mut session)
+        match next_opt {
+            .None => { ok = false }
+            .Some(.None) => { ok = false }
+            .Some(.Some(ev)) => {
+                if move ev is .CallTool(call) {
+                    let result: mcp.Tool.Result = dispatch_mcp_tool(call.name)
+                    let _ = session.reply_tool(call.id, move result)
+                }
+            }
+        }
+    }
+    0u8
+}

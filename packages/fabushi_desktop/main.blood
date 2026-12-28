@@ -1,0 +1,124 @@
+/// Entrypoint for `fabushi-desktop` (`Fabushi` Pure-Blood Native GPU Desktop GUI):
+/// - `--help` / `-h`: usage summary
+/// - `--version` / `-V`: canonical version string
+/// - `--headless-probe`: headless `ui.Scene.open` + `ui.FakeShell` + `ui.OutlineText` render probe
+///   printing a JSON verification summary and exiting `0` (safe on headless Linux CI)
+/// - default: native GPU desktop window via `provide { ui.WindowHost } { ui.app.run(...) }`
+namespace fabushi_desktop
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct HeadlessProbeSummary {
+    pub ok: bool,
+    pub brand: str,
+    pub version: str,
+    pub origin: str,
+    pub ux_mode: str,
+    pub simple_nodes: u64,
+    pub pro_nodes: u64,
+    pub narrow_sidebar_collapsed: bool,
+    pub panel_count: u64,
+    pub settings_sections: u64,
+    pub theme_presets: u64,
+    pub worlds_3d: u64,
+    pub ai_providers: u64,
+    pub warm_frame_allocs: u64,
+}
+
+/// Runs a complete deterministic headless desktop scene probe using `ui.Scene.open`,
+/// `ui.FakeShell`, and `ui.OutlineText` without requiring an OS display server.
+pub fn run_headless_probe() -> HeadlessProbeSummary {
+    let s = DesktopState.new()
+    let scene = ui.Scene.open<DesktopMsg>(512u64, 1280.0f32, 800.0f32)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    let simple_nodes = scene.node_count()
+
+    let toggle_id = ui.key("root").child("shell_zones").child("page_rail").child("rail_ux_toggle")
+    scene.input_with(mut s, .Activate { id: toggle_id }, draw_desktop, update_desktop_scene)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    let pro_nodes = scene.node_count()
+
+    let narrow_s = DesktopState.new()
+    narrow_s.window_w = 640.0f32
+    let narrow_plan = narrow_s.layout_plan()
+
+    // Warm-frame zero-allocation probe on `draw_shell_skeleton`
+    let sk_state = DesktopState.new()
+    let sk_scene = ui.Scene.open<DesktopMsg>(256u64, 1280.0f32, 800.0f32)
+    let sk_sh = ui.FakeShell {}
+    let _ = sk_scene.step_with(sk_state, mut sk_sh, ui.OutlineText {}, draw_shell_skeleton)
+    sk_scene.invalidate()
+    let _ = sk_scene.step_with(sk_state, mut sk_sh, ui.OutlineText {}, draw_shell_skeleton)
+    sk_scene.invalidate()
+    let alloc_before = std.perf.heap_allocs()
+    let _ = sk_scene.step_with(sk_state, mut sk_sh, ui.OutlineText {}, draw_shell_skeleton)
+    let alloc_after = std.perf.heap_allocs()
+    let warm_allocs = if alloc_after >= alloc_before { alloc_after - alloc_before } else { 0u64 }
+
+    HeadlessProbeSummary {
+        ok: simple_nodes > 0u64 && pro_nodes > 0u64 && narrow_plan.sidebar_collapsed,
+        brand: fabushi_core.BRAND_NAME,
+        version: fabushi_core.APP_VERSION,
+        origin: fabushi_core.DEFAULT_SERVER_URL,
+        ux_mode: "simple_default",
+        simple_nodes,
+        pro_nodes,
+        narrow_sidebar_collapsed: narrow_plan.sidebar_collapsed,
+        panel_count: all_workspace_panels().len(),
+        settings_sections: all_settings_sections().len(),
+        theme_presets: fabushi_ui_specs.all_theme_presets().len(),
+        worlds_3d: fabushi_fworld.builtin_world_catalog().len(),
+        ai_providers: fabushi_harness.builtin_provider_presets().len(),
+        warm_frame_allocs: warm_allocs,
+    }
+}
+
+priv fn write_stdout_line(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("fabushi-desktop: failed to write stdout")
+            return 1u8
+        },
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let show_help = false
+        let show_version = false
+        let headless_probe = false
+        for i in 0u64..args.len() {
+            if args.get_view(i) is .Some(arg) {
+                if arg == "--help" || arg == "-h" {
+                    show_help = true
+                } else if arg == "--version" || arg == "-V" {
+                    show_version = true
+                } else if arg == "--headless-probe" {
+                    headless_probe = true
+                }
+            }
+        }
+        if show_help {
+            let usage = "fabushi-desktop ${fabushi_core.APP_VERSION} — Pure-Blood Native GPU Desktop GUI\nUsage: fabushi-desktop [--help] [--version] [--headless-probe]\n"
+            return write_stdout_line(usage)
+        }
+        if show_version {
+            let ver = "fabushi-desktop ${fabushi_core.APP_VERSION}\n"
+            return write_stdout_line(ver)
+        }
+        if headless_probe {
+            let summary = run_headless_probe()
+            let json = std.json.encode(summary)
+            let code = write_stdout_line("${json}\n")
+            if code != 0u8 { return code }
+            return if summary.ok { 0u8 } else { 1u8 }
+        }
+    }
+
+    let title = "${fabushi_core.BRAND_NAME} ${fabushi_core.APP_VERSION}"
+    provide { ui.WindowHost } {
+        ui.app.run(title, 1280.0f32, 800.0f32, DesktopState.new(), draw_desktop, update_desktop)
+    }
+}

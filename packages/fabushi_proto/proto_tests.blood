@@ -1,0 +1,472 @@
+/// Unit tests verifying UTF-16 entity validation, all 24 MessageEntityType & MessageContent
+/// variants, interactive cards, PtsUpdate math, all 35 UpdateEvents, WS frames, and wire DTOs.
+namespace fabushi_proto
+
+priv fn assert_json_roundtrip<T: std.Json + std.Eq>(value: T) {
+    let encoded = std.json.encode(value)
+    match (try std.json.decode<T>(encoded)) {
+        .Ok(decoded) => assert decoded == value,
+        .Err(_) => assert false,
+    }
+}
+
+priv fn sample_message_item() -> MessageItem {
+    MessageItem {
+        id: 101i64,
+        chat_id: -100_42i64,
+        sender_id: 7u64,
+        topic_id: .Some(1i64),
+        date_ms: 1_700_000_000_000i64,
+        edit_date_ms: .Some(1_700_000_005_000i64),
+        flags: fabushi_core.MessageFlags.empty().with(fabushi_core.MSG_FLAG_OUT).with(fabushi_core.MSG_FLAG_EDITED),
+        content: .Text {
+            text: "Hello Fabushi 🚀",
+            entities: [
+                MessageEntity { offset: 0u32, length: 5u32, entity_type: .Bold },
+                MessageEntity { offset: 14u32, length: 2u32, entity_type: .CustomEmoji { document_id: 999u64 } },
+            ],
+        },
+        reply_to: .Some(ReplyHeader {
+            reply_to_msg_id: 100i64,
+            reply_to_chat_id: .Some(-100_42i64),
+            reply_to_topic_id: .Some(1i64),
+            quote_text: .Some("Hello"),
+            quote_entities: [MessageEntity { offset: 0u32, length: 5u32, entity_type: .Italic }],
+            quote_offset: .Some(0u32),
+        }),
+        forward_info: .Some(ForwardInfo {
+            from_user_id: .Some(9u64),
+            from_chat_id: .Some(-100_1i64),
+            from_name: .Some("Alice"),
+            original_msg_id: .Some(55i64),
+            original_date_ms: 1_699_999_000_000i64,
+            post_author: .Some("Editorial"),
+        }),
+        reply_markup: .Some(.InlineKeyboard {
+            rows: [
+                [
+                    InlineKeyboardButton {
+                        text: "Open",
+                        callback_data: .Some("act:open"),
+                        url: .Some("https://connect.ombhrum.com/app"),
+                        web_app: .Some(WebAppInfo { url: "https://connect.ombhrum.com/miniapps/fabushi_bot/main" }),
+                        switch_inline_query: .Some("q"),
+                        switch_inline_query_current_chat: .Some("local"),
+                        copy_text: .Some(CopyTextButton { text: "FABUSHI-123" }),
+                        login_url: .Some(LoginUrl {
+                            url: "https://connect.ombhrum.com/auth",
+                            forward_text: .Some("Sign in"),
+                            bot_username: .Some("fabushi_bot"),
+                            request_write_access: true,
+                        }),
+                        pay: true,
+                    },
+                ],
+            ],
+        }),
+        reactions: [
+            ReactionCount { emoji: "🔥", custom_emoji_id: .None, count: 3u32, chosen_by_me: true, recent_reactor_ids: [7u64, 8u64] },
+        ],
+        views: .Some(42u32),
+        forwards: .Some(2u32),
+        grouped_id: .Some(888_001i64),
+        media_spoiler: true,
+        invert_caption: true,
+        ttl_seconds: .Some(60u32),
+        expires_at_ms: .Some(1_700_000_060_000i64),
+        effect_id: .Some(5104841245755180586u64),
+        client_nonce: .Some("nonce-abc-1"),
+        via_bot_id: .Some(42u64),
+    }
+}
+
+priv fn sample_poll_card() -> PollCard {
+    PollCard {
+        id: "poll_1",
+        question: "Best pure-Blood layer?",
+        options: [
+            PollOption { id: 0u32, text: "Layer 0 Core", voter_count: 5u32, chosen: true, correct: true },
+            PollOption { id: 1u32, text: "Layer 1 Engines", voter_count: 2u32, chosen: false, correct: false },
+        ],
+        is_anonymous: false,
+        allows_multiple_answers: false,
+        is_quiz: true,
+        is_closed: false,
+        public_voters: true,
+        allow_revote: false,
+        hide_results_until_close: false,
+        shuffle_options: true,
+        correct_option_id: .Some(0u32),
+        solution: .Some("Zero caps core is mathematically pure."),
+        solution_entities: [MessageEntity { offset: 0u32, length: 9u32, entity_type: .Bold }],
+        close_period: .Some(300u32),
+        close_date: .Some(2_000_000_000_000i64),
+        total_voters: 7u32,
+        chosen_option_ids: [0u32],
+        recent_voter_ids: [7u64, 8u64],
+        creator_id: .Some(7u64),
+    }
+}
+
+priv fn sample_todo_card() -> TodoCard {
+    TodoCard {
+        id: "todo_1",
+        title: "Release Checklist",
+        items: [
+            TodoItem { id: 1u32, title: "Pass blood check", completed: true, completed_by: .Some(7u64), completed_at_ms: .Some(100i64) },
+            TodoItem { id: 2u32, title: "Pass blood test", completed: false, assignee_id: .Some(8u64), due_at_ms: .Some(500i64) },
+        ],
+        others_can_append: true,
+        others_can_mark_done: true,
+        creator_id: 7u64,
+        updated_at_ms: 200i64,
+    }
+}
+
+priv fn sample_invoice_card() -> InvoiceCard {
+    InvoiceCard {
+        invoice_id: "inv_1",
+        title: "Fabushi Pro",
+        description: "Monthly quota top-up",
+        currency: "USD",
+        prices: [
+            PriceLine { label: "Base", amount_minor: 1_900i64 },
+            PriceLine { label: "Tax", amount_minor: 100i64 },
+        ],
+        total_amount_minor: 2_000i64,
+        status: .Pending,
+        payload: "sub:pro:v1",
+        is_test: true,
+        need_email: true,
+    }
+}
+
+priv fn sample_generative_card() -> GenerativeCard {
+    GenerativeCard {
+        card_id: "gen_1",
+        schema_version: 1u32,
+        title: "Cluster Health",
+        subtitle: .Some("connect.ombhrum.com"),
+        accent_color: .Some("#2563EB"),
+        components: [
+            .Heading { text: "Status", level: 2u8 },
+            .Stack {
+                direction: "horizontal",
+                gap_px: 8u16,
+                children: [
+                    .Metric { label: "Uptime", value: "99.99%", delta: .Some("+0.02%") },
+                    .Badge { label: "Healthy", tone: "success" },
+                ],
+            },
+            .Section {
+                title: "Controls",
+                collapsible: true,
+                collapsed: false,
+                children: [
+                    .Toggle { id: "auto", label: "Auto-heal", checked: true },
+                    .Button { id: "refresh", label: "Refresh", action: "cluster.refresh", style: "primary", disabled: false },
+                ],
+            },
+            .Divider,
+            .Table { headers: ["Node", "Latency"], rows: [["us-1", "12ms"], ["eu-1", "28ms"]] },
+        ],
+        state: [KeyValuePair { key: "auto", value: "true" }],
+        interactive: true,
+        expires_at_ms: .Some(2_000_000_000_000i64),
+        source_agent_id: .Some("butler-1"),
+    }
+}
+
+test "UTF-16 entity validation handles ASCII, BMP CJK, surrogate emojis, and rejects invalid splits" {
+    assert utf16_len("") == 0u64
+    assert utf16_len("hello") == 5u64
+    assert utf16_len("你好世界") == 4u64
+    assert utf16_len("a🚀b") == 4u64
+
+    assert validate_message_entities("", [])
+    assert !validate_message_entities("", [MessageEntity { offset: 0u32, length: 1u32, entity_type: .Bold }])
+
+    // Valid spans on "a🚀b": 'a'=[0..1), '🚀'=[1..3), 'b'=[3..4)
+    assert validate_message_entities("a🚀b", [
+        MessageEntity { offset: 0u32, length: 1u32, entity_type: .Bold },
+        MessageEntity { offset: 1u32, length: 2u32, entity_type: .CustomEmoji { document_id: 1u64 } },
+        MessageEntity { offset: 3u32, length: 1u32, entity_type: .Italic },
+        MessageEntity { offset: 0u32, length: 4u32, entity_type: .Underline },
+    ])
+
+    // Reject splitting surrogate pair in half
+    assert !validate_message_entities("a🚀b", [MessageEntity { offset: 1u32, length: 1u32, entity_type: .Bold }])
+    assert !validate_message_entities("a🚀b", [MessageEntity { offset: 2u32, length: 1u32, entity_type: .Bold }])
+    assert !validate_message_entities("a🚀b", [MessageEntity { offset: 2u32, length: 2u32, entity_type: .Bold }])
+    assert !validate_message_entities("a🚀b", [MessageEntity { offset: 0u32, length: 2u32, entity_type: .Bold }])
+
+    // Reject zero length, out of bounds, and u32 overflow
+    assert !validate_message_entities("abc", [MessageEntity { offset: 1u32, length: 0u32, entity_type: .Code }])
+    assert !validate_message_entities("abc", [MessageEntity { offset: 2u32, length: 2u32, entity_type: .Code }])
+    assert !validate_message_entities("abc", [MessageEntity { offset: std.u32.MAX, length: 2u32, entity_type: .Code }])
+
+    // CJK BMP chars are 1 UTF-16 code unit each
+    assert validate_message_entities("你好世界", [MessageEntity { offset: 1u32, length: 2u32, entity_type: .Spoiler }])
+    assert !validate_message_entities("你好世界", [MessageEntity { offset: 3u32, length: 2u32, entity_type: .Spoiler }])
+}
+
+test "All 24 MessageEntityType variants round-trip through JSON" {
+    let all_types: Vec<MessageEntityType> = [
+        .Bold,
+        .Italic,
+        .Underline,
+        .Strikethrough,
+        .Spoiler,
+        .Code,
+        .Pre { language: .Some("blood") },
+        .Url,
+        .TextUrl { url: "https://connect.ombhrum.com" },
+        .Mention,
+        .Hashtag,
+        .BotCommand,
+        .CustomEmoji { document_id: 42u64 },
+        .Blockquote { collapsed: true },
+        .MentionName { user_id: 7u64 },
+        .Email,
+        .Phone,
+        .Cashtag,
+        .BankCard,
+        .FormattedDate { timestamp: 1_700_000_000i64, format: "r" },
+        .DiffInsert,
+        .DiffDelete,
+        .DiffReplace,
+        .Unknown,
+    ]
+    assert all_types.len() == 24u64
+    assert_json_roundtrip(all_types)
+}
+
+test "All 24 MessageContent variants and ReplyMarkup union round-trip through JSON" {
+    let contents: Vec<MessageContent> = [
+        .Text { text: "hi", entities: [] },
+        .Photo { file_id: "f1", width: 800u32, height: 600u32, size_bytes: 12000u64, thumb_file_id: .None, caption: "pic", entities: [] },
+        .Video { file_id: "f2", width: 1920u32, height: 1080u32, duration_seconds: 12u32, size_bytes: 90000u64, mime_type: "video/mp4", thumb_file_id: .None, supports_streaming: true, caption: "", entities: [] },
+        .Audio { file_id: "f3", duration_seconds: 180u32, title: .Some("Track"), performer: .Some("Artist"), mime_type: "audio/mpeg", size_bytes: 50000u64, thumb_file_id: .None, caption: "", entities: [] },
+        .Document { file_id: "f4", file_name: "spec.pdf", mime_type: "application/pdf", size_bytes: 4096u64, thumb_file_id: .None, caption: "spec", entities: [] },
+        .Voice { file_id: "f5", duration_seconds: 5u32, waveform: [1u8, 4u8, 9u8, 3u8], mime_type: "audio/ogg", transcript: .Some("testing") },
+        .VideoNote { file_id: "f6", duration_seconds: 8u32, length_px: VIDEO_NOTE_DIAMETER_PX, size_bytes: 32000u64, thumb_file_id: .None },
+        .Sticker { file_id: "f7", set_name: .Some("fabushi_pack"), emoji: .Some("✨"), width: 512u32, height: 512u32, is_animated: true, is_video: false },
+        .Animation { file_id: "f8", width: 320u32, height: 240u32, duration_seconds: 3u32, mime_type: "video/mp4", size_bytes: 15000u64, thumb_file_id: .None, caption: "", entities: [] },
+        .Contact { phone_number: "+15550100", first_name: "Ada", last_name: .Some("Lovelace"), user_id: .Some(1u64), vcard: .None },
+        .Location { latitude: 37.7749, longitude: -122.4194, horizontal_accuracy: .Some(5.0) },
+        .LiveLocation { latitude: 37.7749, longitude: -122.4194, heading: .Some(90u16), live_period_seconds: 900u32, proximity_alert_radius: .Some(100u32), expires_at_ms: 999_999i64 },
+        .Venue { latitude: 37.7749, longitude: -122.4194, title: "HQ", address: "1 Market St", provider: .None, provider_id: .None },
+        .WebPage { url: "https://connect.ombhrum.com", display_url: "connect.ombhrum.com", site_name: .Some("Fabushi"), title: .Some("Home"), description: .None, photo_file_id: .None, caption: "", entities: [] },
+        .Dice { emoji: "🎲", value: 6u8 },
+        .Call { call_id: "c1", is_video: true, duration_seconds: 120u32, reason: "ended" },
+        .ServiceAction { action: "chat_created", actor_id: .Some(7u64), target_user_ids: [8u64], title: .Some("Core"), detail: .None },
+        .HtmlWidget { title: "Chart", html: "<div>ok</div>", height_px: 300u32, sandbox_id: .Some("sb1"), interactive: true },
+        .Poll { poll: sample_poll_card() },
+        .Todo { todo: sample_todo_card() },
+        .Invoice { invoice: sample_invoice_card() },
+        .GenerativeCard { card: sample_generative_card() },
+        .Encrypted { ciphertext_b64: "AA==", nonce_b64: "BB==", sender_device_id: "dev1", algorithm: "xchacha20poly1305", key_epoch: 2u32 },
+        .Media { file_id: "f9", media_kind: "binary", mime_type: "application/octet-stream", size_bytes: 64u64, width: .None, height: .None, duration_seconds: .None, caption: "", entities: [] },
+    ]
+    assert contents.len() == 24u64
+    for i in 0u64..contents.len() {
+        let .Some(item) = contents.get_view(i) else { assert false }
+        assert !item.kind_name().is_empty()
+    }
+    assert_json_roundtrip(contents)
+
+    let msg = sample_message_item()
+    assert !msg.is_expired_at(1_700_000_059_999i64)
+    assert msg.is_expired_at(1_700_000_060_000i64)
+    assert_json_roundtrip(msg)
+
+    let markups: Vec<ReplyMarkup> = [
+        .ReplyKeyboard {
+            rows: [[ReplyKeyboardButton { text: "Share", request_contact: true }]],
+            resize_keyboard: true,
+            one_time_keyboard: true,
+            selective: false,
+            input_field_placeholder: .Some("Type..."),
+        },
+        .ReplyKeyboardRemove { remove_keyboard: true, selective: false },
+        .ForceReply { force_reply: true, selective: true, input_field_placeholder: .Some("Reply...") },
+    ]
+    assert_json_roundtrip(markups)
+}
+
+test "Interactive cards enforce poll voting, todo completion, invoice totals, and tree counts" {
+    let poll = sample_poll_card()
+    assert poll.is_open_at(1_000i64)
+    assert !poll.is_open_at(2_000_000_000_000i64)
+    assert poll.validate_vote([0u32], 1_000i64)
+    assert !poll.validate_vote([0u32, 1u32], 1_000i64)
+    assert !poll.validate_vote([99u32], 1_000i64)
+    assert !poll.validate_vote([], 1_000i64)
+    assert_json_roundtrip(poll)
+
+    let todo = sample_todo_card()
+    assert todo.completed_count() == 1u32
+    assert !todo.is_all_done()
+    assert_json_roundtrip(todo)
+
+    let inv = sample_invoice_card()
+    assert inv.computed_total() == .Some(2_000i64)
+    assert !inv.status.is_terminal()
+    assert PaymentStatus.Paid.is_terminal()
+    assert_json_roundtrip(inv)
+
+    let card = sample_generative_card()
+    assert card.component_count() == 9u64
+    assert_json_roundtrip(card)
+}
+
+test "PtsUpdate continuity, stale/duplicate, gap detection, and saturating prev_pts" {
+    let ev = UpdateEvent.ReadHistoryOut { chat_id: 10i64, max_id: 50i64 }
+    let continuous = PtsUpdate { chat_id: 10i64, pts: 11u64, pts_count: 1u64, timestamp_ms: 1_000i64, event: ev.clone() }
+    assert continuous.prev_pts() == 10u64
+    assert continuous.is_continuous(10u64)
+    assert !continuous.is_stale_or_duplicate(10u64)
+    assert !continuous.has_gap(10u64)
+
+    let batch = PtsUpdate { chat_id: 10i64, pts: 13u64, pts_count: 3u64, timestamp_ms: 1_001i64, event: ev.clone() }
+    assert batch.prev_pts() == 10u64
+    assert batch.is_continuous(10u64)
+    assert !batch.has_gap(10u64)
+
+    let gap = PtsUpdate { chat_id: 10i64, pts: 15u64, pts_count: 1u64, timestamp_ms: 1_002i64, event: ev.clone() }
+    assert !gap.is_continuous(10u64)
+    assert !gap.is_stale_or_duplicate(10u64)
+    assert gap.has_gap(10u64)
+
+    let dup = PtsUpdate { chat_id: 10i64, pts: 10u64, pts_count: 1u64, timestamp_ms: 1_003i64, event: ev.clone() }
+    assert dup.is_stale_or_duplicate(10u64)
+    assert !dup.is_continuous(10u64)
+    assert !dup.has_gap(10u64)
+
+    let underflow = PtsUpdate { chat_id: 10i64, pts: 2u64, pts_count: 5u64, timestamp_ms: 1_004i64, event: ev.clone() }
+    assert underflow.prev_pts() == 0u64
+
+    let ephemeral = PtsUpdate { chat_id: 10i64, pts: 10u64, pts_count: 0u64, timestamp_ms: 1_005i64, event: ev }
+    assert ephemeral.is_continuous(10u64)
+    assert !ephemeral.is_stale_or_duplicate(10u64)
+    assert ephemeral.is_stale_or_duplicate(11u64)
+}
+
+test "All 35 UpdateEvent variants and all 17/6 WS frames round-trip through JSON" {
+    let msg = sample_message_item()
+    let events: Vec<UpdateEvent> = [
+        .NewMessage { message: msg.clone() },
+        .EditMessage { message: msg.clone() },
+        .DeleteMessages { chat_id: 1i64, msg_ids: [101i64], tombstones: [DeleteTombstone { chat_id: 1i64, msg_id: 101i64, deleted_at_ms: 99i64, revoke_for_all: true, pts: 5u64 }] },
+        .UserTyping { chat_id: 1i64, user_id: 7u64, topic_id: .None, status: .Typing },
+        .ChatAction { chat_id: 1i64, user_id: 7u64, topic_id: .Some(1i64), action: .RecordAudio },
+        .ReadHistory { chat_id: 1i64, max_id: 101i64, unread_count: 0u32 },
+        .ReadHistoryOut { chat_id: 1i64, max_id: 101i64 },
+        .ReadHistoryIn { chat_id: 1i64, max_id: 101i64, unread_count: 2u32 },
+        .ReactionUpdated { chat_id: 1i64, msg_id: 101i64, reactions: [] },
+        .UserStatusChanged { user_id: 7u64, status: .Online { expires_at_ms: 9999i64 } },
+        .PinnedMessagesChanged { chat_id: 1i64, pinned_msg_ids: [101i64] },
+        .PollUpdated { chat_id: 1i64, msg_id: 101i64, poll: sample_poll_card() },
+        .TodoUpdated { chat_id: 1i64, msg_id: 101i64, todo: sample_todo_card() },
+        .DraftUpdated { chat_id: 1i64, topic_id: .None, text: "draft", reply_to_msg_id: .None, updated_at_ms: 10i64 },
+        .ForumTopicChanged { chat_id: 1i64, topic_id: 2i64, title: "Design", closed: false, pinned: true, deleted: false },
+        .FolderChanged { folder_id: 3u32, title: "Work", deleted: false },
+        .CallUpdated { call_id: "c1", chat_id: 1i64, state: "ringing", is_video: false, participant_ids: [7u64, 8u64] },
+        .GroupCallUpdated { call_id: "gc1", chat_id: 1i64, active: true, participant_count: 4u32, recording: false },
+        .StoryUpdated { story_id: 9u64, author_id: 7u64, expired: false, deleted: false },
+        .SecretChatUpdated { chat_id: 5i64, state: "ready", key_fingerprint_hex: .Some("deadbeef") },
+        .AdminLogEntryAdded { chat_id: 1i64, entry_id: 12u64, actor_id: 7u64, action: "pin", timestamp_ms: 50i64 },
+        .JoinRequestUpdated { chat_id: 1i64, user_id: 9u64, status: "pending", reviewer_id: .None },
+        .CallbackQueryAnswered { query_id: "q1", chat_id: 1i64, msg_id: 101i64, text: .Some("Done"), show_alert: false, url: .None },
+        .AgentFloorChanged { chat_id: 1i64, active_agent_id: .Some("a1"), queued_agent_ids: ["a2"], turn_epoch: 3u64 },
+        .AgentWorkspaceUpdated { chat_id: 1i64, agent_id: "a1", run_id: "r1", status: "running", summary: "Indexing" },
+        .AgentHandoffEvent { chat_id: 1i64, from_agent_id: "a1", to_agent_id: "a2", reason: "specialist", handoff_id: "h1" },
+        .BotActivityChanged { chat_id: 1i64, bot_id: 42u64, activity: "thinking", progress_pct: .Some(50u8) },
+        .MiniAppWebMcpCommand { session_id: "s1", app_id: "app1", tool_name: "read", args_json: "{}", request_id: "req1" },
+        .MiniAppControlStatus { session_id: "s1", app_id: "app1", status: "ready", detail: .None },
+        .CodingHostCommand { host_id: "h1", command_id: "cmd1", command: "blood test", cwd: .Some("/repo"), status: "ok" },
+        .UserCreationChanged { creation_id: "cr1", user_id: 7u64, kind: "scene", status: "published" },
+        .PublicCatalogChanged { catalog_kind: "miniapp", item_id: "app1", action: "upsert", version: 2u64 },
+        .CommunityEvent { community_id: "cm1", event_kind: "post", actor_id: 7u64, target_id: .Some("p1"), payload_json: "{}" },
+        .ComputerCommandDispatched { command_id: "cc1", node_id: "n1", action: "click", args_json: "{}", approval_token: .Some("tok") },
+        .ComputerCommandCancelled { command_id: "cc1", node_id: "n1", reason: "user_abort" },
+    ]
+    assert events.len() == 35u64
+    for i in 0u64..events.len() {
+        let .Some(ev) = events.get_view(i) else { assert false }
+        assert !ev.kind_name().is_empty()
+    }
+    assert_json_roundtrip(events)
+
+    let client_frames: Vec<WsClientFrame> = [
+        .Ping { ts_ms: 1i64 },
+        .Auth { token: "tok", device_id: "dev1", generation: 1u64 },
+        .SubscribeChat { chat_id: 1i64, last_pts: 10u64 },
+        .UnsubscribeChat { chat_id: 1i64 },
+        .SyncDifference { request: SyncGetDifferenceRequest { chat_id: 1i64, from_pts: 10u64, limit: 50u32 } },
+        .SendMessage { chat_id: 1i64, topic_id: .None, content: .Text { text: "yo", entities: [] }, reply_to_msg_id: .None, client_nonce: "n1" },
+        .EditMessage { chat_id: 1i64, msg_id: 101i64, content: .Text { text: "yo2", entities: [] } },
+        .DeleteMessages { chat_id: 1i64, msg_ids: [101i64], revoke_for_all: false },
+        .SendTyping { chat_id: 1i64, topic_id: .None, status: .Typing },
+        .MarkRead { chat_id: 1i64, max_id: 101i64 },
+        .ToggleReaction { chat_id: 1i64, msg_id: 101i64, emoji: "👍", custom_emoji_id: .None },
+        .VotePoll { chat_id: 1i64, msg_id: 101i64, option_ids: [0u32] },
+        .CallbackQuery { query_id: "q1", chat_id: 1i64, msg_id: 101i64, data: "ok" },
+        .CallSignal { call_id: "c1", target_user_id: 8u64, signal_type: "offer", payload_json: "{}" },
+        .UpdatePresence { online: true, ttl_seconds: 60u32 },
+        .MiniAppResponse { request_id: "req1", session_id: "s1", ok: true, result_json: "{}" },
+        .ComputerCommandResult { command_id: "cc1", node_id: "n1", ok: true, output_json: "{}", error: .None },
+    ]
+    assert client_frames.len() == 17u64
+    assert_json_roundtrip(client_frames)
+
+    let pts_upd = PtsUpdate { chat_id: 1i64, pts: 11u64, pts_count: 1u64, timestamp_ms: 5i64, event: .ReadHistoryOut { chat_id: 1i64, max_id: 101i64 } }
+    let server_frames: Vec<WsServerFrame> = [
+        .Pong { ts_ms: 1i64, server_time_ms: 2i64 },
+        .Update { event: .ReadHistoryOut { chat_id: 1i64, max_id: 101i64 } },
+        .PtsPush { update: pts_upd.clone() },
+        .SyncDiff { response: SyncGetDifferenceResponse { chat_id: 1i64, updates: [pts_upd], latest_pts: 11u64, has_more: false, snapshot_required: false } },
+        .Ack { req_id: "r1", pts: .Some(11u64), msg_id: .Some(101i64) },
+        .Error { req_id: .Some("r1"), code: "rate_limited", message: "slow down", retry_after_secs: .Some(5u64) },
+    ]
+    assert server_frames.len() == 6u64
+    for i in 0u64..server_frames.len() {
+        let .Some(sf) = server_frames.get_view(i) else { assert false }
+        assert !sf.kind_name().is_empty()
+    }
+    assert_json_roundtrip(server_frames)
+}
+
+test "Wire contract DTOs round-trip cleanly through JSON" {
+    let profile = UserProfileDto { id: 7u64, username: .Some("alice"), display_name: "Alice", first_name: "Alice", is_verified: true, status: .Recently }
+    assert_json_roundtrip(StatusResponse { brand: fabushi_core.BRAND_NAME, version: fabushi_core.APP_VERSION, ok: true, server_time_ms: 10i64, public_base_url: fabushi_core.DEFAULT_SERVER_URL, api_prefix: fabushi_core.CANONICAL_API_PREFIX, federation_enabled: true, atproto_enabled: true })
+    assert_json_roundtrip(AuthResponse { session_id: "s1", access_token: "tok", expires_at_ms: 99i64, user: profile })
+    assert_json_roundtrip(SessionDto { session_id: "s1", device_name: "Linux", platform: "desktop", app_version: "4.0.0-beta.1", ip_masked: "198.51.100.x", created_at_ms: 1i64, last_active_ms: 2i64, is_current: true })
+    assert_json_roundtrip(UserPrivacySettingsDto { phone_number: .Nobody, agent_mentions: .Contacts, always_allow_ids: [8u64] })
+    assert_json_roundtrip(ContactDto { user_id: 8u64, first_name: "Bob", mutual: true })
+    assert_json_roundtrip(UserVaultKeyEnvelopeDto { key_id: "k1", algorithm: "xchacha20poly1305", kdf: "argon2id", salt_b64: "AA==", wrapped_key_b64: "BB==", nonce_b64: "CC==", created_at_ms: 1i64 })
+    assert_json_roundtrip(UserVaultItemDto { item_id: "v1", namespace_key: "api_keys", label: "openai", ciphertext_b64: "AA==", nonce_b64: "BB==", key_id: "k1", updated_at_ms: 2i64 })
+    assert_json_roundtrip(DevicePreKeyBundle { user_id: 7u64, device_id: "d1", identity_key_b64: "AA==", signed_pre_key_id: 1u32, signed_pre_key_b64: "BB==", signed_pre_key_sig_b64: "CC==", uploaded_at_ms: 3i64 })
+    assert_json_roundtrip(EncryptedEnvelope { algorithm: "xchacha20poly1305", sender_user_id: 7u64, sender_device_id: "d1", recipient_device_id: "d2", nonce_b64: "AA==", ciphertext_b64: "BB==" })
+    assert_json_roundtrip(ChatDetailDto { id: -100i64, title: "Core", flags: fabushi_core.ChatFlags.empty().with(fabushi_core.CHAT_FLAG_FORUM), member_count: 12u32, last_pts: 44u64 })
+    assert_json_roundtrip(MemberDto { chat_id: -100i64, user_id: 7u64, role: "owner", admin_rights: fabushi_core.AdminRights.owner() })
+    assert_json_roundtrip(InviteLinkDto { code: "abc", url: "https://connect.ombhrum.com/join/abc", chat_id: -100i64, creator_id: 7u64, is_primary: true })
+    assert_json_roundtrip(ForumTopicDto { chat_id: -100i64, topic_id: 1i64, title: "General", is_general: true })
+    assert_json_roundtrip(ChatFolderDto { folder_id: 1u32, title: "Dev", included_chat_ids: [-100i64], share_slug: .Some("dev") })
+    assert_json_roundtrip(DraftDto { chat_id: -100i64, text: "wip", updated_at_ms: 10i64 })
+    assert_json_roundtrip(StoryDto { story_id: 1u64, author_id: 7u64, media_file_id: "f1", media_kind: "photo", created_at_ms: 1i64, expires_at_ms: 86_400_001i64 })
+    assert_json_roundtrip(StickerSetDto { set_id: 1u64, short_name: "fabushi", title: "Fabushi", sticker_file_ids: ["s1"] })
+    assert_json_roundtrip(GifResultDto { id: "g1", file_id: "f1", preview_url: "https://connect.ombhrum.com/m/g1", width: 200u32, height: 200u32 })
+    assert_json_roundtrip(CallRecordDto { call_id: "c1", chat_id: -100i64, caller_id: 7u64, status: "ended", started_at_ms: 1i64 })
+    assert_json_roundtrip(SearchHitDto { chat_id: -100i64, msg_id: 101i64, sender_id: 7u64, snippet: "Fabushi", score: 0.95, date_ms: 10i64 })
+    assert_json_roundtrip(WalletBalanceDto { user_id: 7u64, currency: "FBC", available_minor: 5000i64, updated_at_ms: 10i64 })
+    assert_json_roundtrip(BillingSummaryDto { user_id: 7u64, plan_tier: "pro", status: "active", period_start_ms: 1i64, period_end_ms: 2i64 })
+    assert_json_roundtrip(UsageLimitsDto { plan_tier: "pro", window_5h_used: 10u64, window_5h_limit: 200u64, max_upload_bytes: 104_857_600u64 })
+    assert_json_roundtrip(BotProfileDto { bot_id: 42u64, username: "fabushi_bot", display_name: "Fabushi Bot", description: "Official helper", owner_user_id: 7u64, has_mini_app: true, commands: ["/start"] })
+    assert_json_roundtrip(MiniAppManifestSummaryDto { app_id: "app1", bot_username: "fabushi_bot", short_name: "dharma", title: "Dharma", version: "1.0.0", launch_url: "https://connect.ombhrum.com/miniapps/fabushi_bot/dharma", webmcp_enabled: true })
+    assert_json_roundtrip(FederatedSiteSummaryDto { site_id: "site1", origin: "https://connect.ombhrum.com", name: "Ombhrum", protocol: "fabushi-fed-v1", verified: true, status: "healthy", last_seen_ms: 10i64, trust_score: 100u32 })
+    assert_json_roundtrip(MomentCardDto { moment_id: "m1", author_id: 7u64, text: "Shipped Layer 0", created_at_ms: 10i64 })
+    assert_json_roundtrip(SceneCardDto { scene_id: "sc1", slug: "lotus", title: "Lotus Hall", description: "Pure 3D scene", author_id: 7u64, asset_bundle_hash: "sha256:abcd", updated_at_ms: 10i64 })
+    assert_json_roundtrip(ProactiveCommitmentDto { commitment_id: "pc1", user_id: 7u64, title: "Review PR", detail: "Check Layer 0", trigger_at_ms: 999i64, status: "scheduled" })
+    assert_json_roundtrip(ModerationReportDto { report_id: "mr1", reporter_id: 7u64, target_kind: "message", target_id: "101", reason_code: "spam", details: "Automated spam", status: "open", created_at_ms: 10i64 })
+}

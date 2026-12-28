@@ -1,0 +1,2372 @@
+/// Pure Layer-0 ATProto / Bluesky Federation + Moderation Services (`caps: []`):
+/// - `PdsRepoState`: embeddable PDS account & repo store emitting sequenced `RepoCommitEvent`s
+/// - `RelayJetstream`: subscribable sequenced event log with domain bans & repo takedowns
+/// - `AppViewIndex`: materialized timeline, author-feed, thread, likes, reposts, follows, blocks,
+///   mutes, notifications, bookmarks, drafts, `app.fabushi.bot.declaration`, `app.fabushi.creation.item`
+/// - `FeedGenEngine`: custom feed skeleton generator & interaction recorder
+/// - `OzoneLabeler`: `com.atproto.label`, `tools.ozone.moderation` events, reports, subject statuses,
+///   and cryptographic Ed25519 `creation-approved` label signing & verification
+namespace fabushi_atproto
+
+pub const NSID_POST: str = "app.bsky.feed.post"
+pub const NSID_LIKE: str = "app.bsky.feed.like"
+pub const NSID_REPOST: str = "app.bsky.feed.repost"
+pub const NSID_FOLLOW: str = "app.bsky.graph.follow"
+pub const NSID_BLOCK: str = "app.bsky.graph.block"
+pub const NSID_PROFILE: str = "app.bsky.actor.profile"
+pub const NSID_FEED_GENERATOR: str = "app.bsky.feed.generator"
+pub const NSID_BOT_DECLARATION: str = "app.fabushi.bot.declaration"
+pub const NSID_CREATION_ITEM: str = "app.fabushi.creation.item"
+pub const LABEL_CREATION_APPROVED: str = "creation-approved"
+
+// ============================================================================
+// 1. PdsRepoState (`atproto_pds`)
+// ============================================================================
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PdsAccount {
+    pub did: Did,
+    pub handle: Handle,
+    pub email: Option<str>,
+    pub signing_pubkey_hex: str,
+    pub created_at_ms: i64,
+    pub active: bool,
+    pub deactivated_reason: Option<str>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RepoRecord {
+    pub uri: AtUri,
+    pub cid: CidV1,
+    pub collection: str,
+    pub rkey: str,
+    pub value_json: str,
+    pub indexed_at_ms: i64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RepoCommit {
+    pub did: str,
+    pub rev: Tid,
+    pub prev: Option<CidV1>,
+    pub data_cid: CidV1,
+    pub commit_cid: CidV1,
+    pub created_at_ms: i64,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum RepoOpKind {
+    Create,
+    Update,
+    Delete,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RepoOp {
+    pub kind: RepoOpKind,
+    pub collection: str,
+    pub rkey: str,
+    pub cid: Option<CidV1>,
+    pub value_json: Option<str>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub enum RepoWriteOp {
+    Create { collection: str, rkey: Option<str>, value_json: str },
+    Update { collection: str, rkey: str, value_json: str, swap_record: Option<CidV1> },
+    Delete { collection: str, rkey: str, swap_record: Option<CidV1> },
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct RepoCommitEvent {
+    pub seq: u64,
+    pub did: str,
+    pub handle: str,
+    pub rev: Tid,
+    pub prev_commit: Option<CidV1>,
+    pub commit_cid: CidV1,
+    pub mst_root_cid: CidV1,
+    pub ops: Vec<RepoOp>,
+    pub time_ms: i64,
+    pub car_bytes: Vec<u8>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct DescribeRepoOutput {
+    pub did: str,
+    pub handle: str,
+    pub handle_is_correct: bool,
+    pub collections: Vec<str>,
+    pub record_count: u64,
+    pub latest_rev: Option<Tid>,
+    pub latest_commit_cid: Option<CidV1>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ListRecordsOutput {
+    pub records: Vec<RepoRecord>,
+    pub cursor: Option<str>,
+}
+
+priv struct PdsRepoEntry {
+    priv account: PdsAccount,
+    priv mst: MerkleSearchTree,
+    priv records: std.BTreeMap<str, RepoRecord>,
+    priv commits: Vec<RepoCommit>,
+    priv tid_clock: TidClock,
+}
+
+/// Embeddable pure-Blood ATProto Personal Data Server (PDS) repository engine.
+pub struct PdsRepoState {
+    priv repos: Vec<PdsRepoEntry>,
+    priv did_to_idx: Map<str, u64>,
+    priv handle_to_did: Map<str, str>,
+    priv event_log: Vec<RepoCommitEvent>,
+    priv next_seq: u64,
+}
+
+pub fn PdsRepoState.new() -> PdsRepoState {
+    PdsRepoState {
+        repos: [],
+        did_to_idx: Map.new<str, u64>(),
+        handle_to_did: Map.new<str, str>(),
+        event_log: [],
+        next_seq: 1u64,
+    }
+}
+
+priv fn compute_commit_block(did: str, rev: Tid, prev: Option<CidV1>, data_cid: CidV1) -> (CidV1, Vec<u8>) {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("com.atproto.sync.commit.v3\0")
+    buf.push_str(did)
+    buf.push_byte(0u8)
+    buf.push_str(rev.as_str())
+    buf.push_byte(0u8)
+    match prev {
+        .Some(p) => {
+            buf.push_byte(1u8)
+            let pb = p.to_bytes()
+            buf.push_bytes(pb.view_of())
+        },
+        .None => buf.push_byte(0u8),
+    }
+    let db = data_cid.to_bytes()
+    buf.push_bytes(db.view_of())
+    let raw = buf.into_vec()
+    let cid = CidV1.from_dag_cbor(raw.view_of())
+    (cid, raw)
+}
+
+priv fn record_cid_and_bytes(value_json: str) -> (CidV1, Vec<u8>) {
+    let raw = std.bytes.of_str(value_json)
+    let cid = CidV1.from_dag_cbor(raw.view_of())
+    (cid, raw)
+}
+
+priv fn now_ms_to_us(now_ms: i64) -> u64 {
+    if now_ms <= 0i64 { 1u64 } else { now_ms.to_u64() * 1000u64 }
+}
+
+/// Registers a new account and initializes its empty MST & genesis commit.
+pub fn PdsRepoState.create_account(
+    mut s: PdsRepoState,
+    did_str: str,
+    handle_str: str,
+    email: Option<str>,
+    signing_pubkey_hex: str,
+    now_ms: i64,
+) -> PdsAccount fails { fabushi_core.FabushiError } {
+    let did = Did.parse(did_str)?
+    let handle = Handle.parse(handle_str)?
+    if s.did_to_idx.contains_str(did.raw) {
+        fail fabushi_core.FabushiError.Validation { message: "Account DID already exists: ${did.raw}" }
+    }
+    if s.handle_to_did.contains_str(handle.raw) {
+        fail fabushi_core.FabushiError.Validation { message: "Account handle already taken: ${handle.raw}" }
+    }
+    let account = PdsAccount {
+        did: did.clone(),
+        handle: handle.clone(),
+        email: email.clone(),
+        signing_pubkey_hex: signing_pubkey_hex.clone(),
+        created_at_ms: now_ms,
+        active: true,
+        deactivated_reason: .None,
+    }
+    let clock = TidClock.new((s.repos.len() & 0x3FFu64).to_u16())
+    let rev = clock.next(now_ms_to_us(now_ms))?
+    let mst = MerkleSearchTree.new()
+    let data_cid = mst.root_cid()
+    let (commit_cid, _) = compute_commit_block(did.raw, rev, .None, data_cid)
+    let genesis = RepoCommit {
+        did: did.raw.clone(),
+        rev: rev,
+        prev: .None,
+        data_cid: data_cid,
+        commit_cid: commit_cid,
+        created_at_ms: now_ms,
+    }
+    let idx = s.repos.len()
+    s.repos.push(PdsRepoEntry {
+        account: account.clone(),
+        mst: mst,
+        records: std.BTreeMap.new<str, RepoRecord>(),
+        commits: [genesis],
+        tid_clock: clock,
+    })
+    s.did_to_idx.insert(did.raw.clone(), idx)
+    s.handle_to_did.insert(handle.raw.clone(), did.raw.clone())
+    account
+}
+
+/// Atomically applies a batch of Create/Update/Delete writes, updating the MST,
+/// appending a new signed commit, encoding CARv1 blocks, and emitting a sequenced `RepoCommitEvent`.
+pub fn PdsRepoState.apply_writes(
+    mut s: PdsRepoState,
+    did: str,
+    writes: Vec<RepoWriteOp>,
+    swap_commit: Option<CidV1>,
+    now_ms: i64,
+) -> RepoCommitEvent fails { fabushi_core.FabushiError } {
+    if writes.is_empty() {
+        fail fabushi_core.FabushiError.Validation { message: "apply_writes requires at least one write operation" }
+    }
+    let idx = match s.did_to_idx.get_view_str(did) {
+        .Some(i) => i,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "repo:$did" },
+    }
+    if !s.repos[idx].account.active {
+        fail fabushi_core.FabushiError.PermissionDenied { message: "Account repo is inactive: $did" }
+    }
+    let prev_commit: Option<CidV1> = if s.repos[idx].commits.is_empty() {
+        .None
+    } else {
+        .Some(s.repos[idx].commits[s.repos[idx].commits.len() - 1u64].commit_cid.clone())
+    }
+    if swap_commit.is_some() && prev_commit != swap_commit {
+        fail fabushi_core.FabushiError.StateStale { expected_epoch: 1u64, actual_epoch: 0u64 }
+    }
+
+    // Phase 1: Validate all writes before mutating state (atomic rollback guarantee)
+    let resolved_rkeys = Vec.with_capacity<str>(writes.len())
+    let staged_keys = Set.new<str>()
+    let shadow_clock = TidClock {
+        last_us: s.repos[idx].tid_clock.last_us,
+        clock_id: s.repos[idx].tid_clock.clock_id,
+    }
+    let now_us = now_ms_to_us(now_ms)
+    for wi in 0u64..writes.len() {
+        match writes[wi] {
+            .Create { collection, rkey, value_json } => {
+                if !is_valid_nsid(collection) {
+                    fail fabushi_core.FabushiError.Validation { message: "Invalid collection NSID: $collection" }
+                }
+                if value_json.is_empty() {
+                    fail fabushi_core.FabushiError.Validation { message: "Record value_json must not be empty" }
+                }
+                let rk = match rkey {
+                    .Some(explicit) => {
+                        if !is_valid_rkey(explicit) {
+                            fail fabushi_core.FabushiError.Validation { message: "Invalid rkey: $explicit" }
+                        }
+                        explicit.clone()
+                    },
+                    .None => shadow_clock.next(now_us)?.as_str(),
+                }
+                let path = "$collection/$rk"
+                if s.repos[idx].records.contains(path) || staged_keys.contains(path) {
+                    fail fabushi_core.FabushiError.Validation { message: "Record already exists: $path" }
+                }
+                let _ = staged_keys.insert(path)
+                resolved_rkeys.push(rk)
+            },
+            .Update { collection, rkey, value_json, swap_record } => {
+                if !is_valid_nsid(collection) || !is_valid_rkey(rkey) {
+                    fail fabushi_core.FabushiError.Validation { message: "Invalid collection or rkey in Update" }
+                }
+                if value_json.is_empty() {
+                    fail fabushi_core.FabushiError.Validation { message: "Record value_json must not be empty" }
+                }
+                let path = "$collection/$rkey"
+                if swap_record is .Some(expected_cid) {
+                    match s.repos[idx].records.get_view(path) {
+                        .Some(existing) => {
+                            if existing.cid != expected_cid {
+                                fail fabushi_core.FabushiError.StateStale { expected_epoch: 1u64, actual_epoch: 0u64 }
+                            }
+                        },
+                        .None => fail fabushi_core.FabushiError.NotFound { resource: "record:$path" },
+                    }
+                }
+                resolved_rkeys.push(rkey.clone())
+            },
+            .Delete { collection, rkey, swap_record } => {
+                if !is_valid_nsid(collection) || !is_valid_rkey(rkey) {
+                    fail fabushi_core.FabushiError.Validation { message: "Invalid collection or rkey in Delete" }
+                }
+                let path = "$collection/$rkey"
+                match s.repos[idx].records.get_view(path) {
+                    .Some(existing) => {
+                        if swap_record is .Some(expected_cid) {
+                            if existing.cid != expected_cid {
+                                fail fabushi_core.FabushiError.StateStale { expected_epoch: 1u64, actual_epoch: 0u64 }
+                            }
+                        }
+                    },
+                    .None => fail fabushi_core.FabushiError.NotFound { resource: "record:$path" },
+                }
+                resolved_rkeys.push(rkey.clone())
+            },
+        }
+    }
+
+    // Phase 2: Apply validated mutations to repo MST & record store
+    s.repos[idx].tid_clock.last_us = shadow_clock.last_us
+    let emitted_ops = Vec.with_capacity<RepoOp>(writes.len())
+    let changed_blocks: Vec<CarBlock> = []
+    for wi in 0u64..writes.len() {
+        let rk = resolved_rkeys[wi]
+        match writes[wi] {
+            .Create { collection, rkey: _, value_json } => {
+                let path = "$collection/$rk"
+                let (rec_cid, rec_bytes) = record_cid_and_bytes(value_json)
+                let uri = AtUri.new(did, collection, rk)?
+                let rec = RepoRecord {
+                    uri: uri,
+                    cid: rec_cid.clone(),
+                    collection: collection.clone(),
+                    rkey: rk.clone(),
+                    value_json: value_json.clone(),
+                    indexed_at_ms: now_ms,
+                }
+                s.repos[idx].records.insert(path.clone(), rec)
+                s.repos[idx].mst.put(path, rec_cid)
+                changed_blocks.push(CarBlock { cid: rec_cid.clone(), bytes: rec_bytes })
+                emitted_ops.push(RepoOp {
+                    kind: .Create,
+                    collection: collection.clone(),
+                    rkey: rk.clone(),
+                    cid: .Some(rec_cid),
+                    value_json: .Some(value_json.clone()),
+                })
+            },
+            .Update { collection, rkey: _, value_json, swap_record: _ } => {
+                let path = "$collection/$rk"
+                let existed = s.repos[idx].records.contains(path)
+                let (rec_cid, rec_bytes) = record_cid_and_bytes(value_json)
+                let uri = AtUri.new(did, collection, rk)?
+                let rec = RepoRecord {
+                    uri: uri,
+                    cid: rec_cid.clone(),
+                    collection: collection.clone(),
+                    rkey: rk.clone(),
+                    value_json: value_json.clone(),
+                    indexed_at_ms: now_ms,
+                }
+                s.repos[idx].records.insert(path.clone(), rec)
+                s.repos[idx].mst.put(path, rec_cid)
+                changed_blocks.push(CarBlock { cid: rec_cid.clone(), bytes: rec_bytes })
+                emitted_ops.push(RepoOp {
+                    kind: if existed { .Update } else { .Create },
+                    collection: collection.clone(),
+                    rkey: rk.clone(),
+                    cid: .Some(rec_cid),
+                    value_json: .Some(value_json.clone()),
+                })
+            },
+            .Delete { collection, rkey: _, swap_record: _ } => {
+                let path = "$collection/$rk"
+                let _ = s.repos[idx].records.remove(path)
+                let _ = s.repos[idx].mst.delete(path)
+                emitted_ops.push(RepoOp {
+                    kind: .Delete,
+                    collection: collection.clone(),
+                    rkey: rk.clone(),
+                    cid: .None,
+                    value_json: .None,
+                })
+            },
+        }
+    }
+
+    let rev = s.repos[idx].tid_clock.next(now_us)?
+    let (mst_root_cid, mst_blocks) = s.repos[idx].mst.collect_blocks()
+    let (commit_cid, commit_bytes) = compute_commit_block(did, rev, prev_commit, mst_root_cid)
+    let commit = RepoCommit {
+        did: did.clone(),
+        rev: rev.clone(),
+        prev: prev_commit.clone(),
+        data_cid: mst_root_cid.clone(),
+        commit_cid: commit_cid.clone(),
+        created_at_ms: now_ms,
+    }
+    s.repos[idx].commits.push(commit)
+
+    // Assemble verifiable CARv1 diff/commit archive (commit root + MST blocks + mutated record blocks)
+    let car_blocks: Vec<CarBlock> = [CarBlock { cid: commit_cid.clone(), bytes: commit_bytes }]
+    let seen = Set.new<CidV1>()
+    let _ = seen.insert(commit_cid.clone())
+    for bi in 0u64..mst_blocks.len() {
+        let blk = mst_blocks[bi]
+        if !seen.contains(blk.cid) {
+            let _ = seen.insert(blk.cid.clone())
+            car_blocks.push(blk.clone())
+        }
+    }
+    for ci in 0u64..changed_blocks.len() {
+        let blk = changed_blocks[ci]
+        if !seen.contains(blk.cid) {
+            let _ = seen.insert(blk.cid.clone())
+            car_blocks.push(blk.clone())
+        }
+    }
+    let car_bytes = encode_car_v1([commit_cid.clone()], car_blocks)
+
+    let seq = s.next_seq
+    s.next_seq += 1u64
+    let ev = RepoCommitEvent {
+        seq: seq,
+        did: did.clone(),
+        handle: s.repos[idx].account.handle.raw.clone(),
+        rev: rev,
+        prev_commit: prev_commit,
+        commit_cid: commit_cid,
+        mst_root_cid: mst_root_cid,
+        ops: emitted_ops,
+        time_ms: now_ms,
+        car_bytes: car_bytes,
+    }
+    s.event_log.push(ev.clone())
+    ev
+}
+
+pub fn PdsRepoState.create_record(
+    mut s: PdsRepoState,
+    did: str,
+    collection: str,
+    rkey: Option<str>,
+    value_json: str,
+    now_ms: i64,
+) -> (RepoRecord, RepoCommitEvent) fails { fabushi_core.FabushiError } {
+    let ev = s.apply_writes(
+        did,
+        [.Create { collection: collection.clone(), rkey: rkey.clone(), value_json: value_json.clone() }],
+        .None,
+        now_ms,
+    )?
+    let created_rkey = ev.ops[0u64].rkey
+    let rec = s.get_record(did, collection, created_rkey)?
+    (rec, ev)
+}
+
+pub fn PdsRepoState.put_record(
+    mut s: PdsRepoState,
+    did: str,
+    collection: str,
+    rkey: str,
+    value_json: str,
+    swap_record: Option<CidV1>,
+    now_ms: i64,
+) -> (RepoRecord, RepoCommitEvent) fails { fabushi_core.FabushiError } {
+    let ev = s.apply_writes(
+        did,
+        [.Update { collection: collection.clone(), rkey: rkey.clone(), value_json: value_json.clone(), swap_record: swap_record.clone() }],
+        .None,
+        now_ms,
+    )?
+    let rec = s.get_record(did, collection, rkey)?
+    (rec, ev)
+}
+
+pub fn PdsRepoState.delete_record(
+    mut s: PdsRepoState,
+    did: str,
+    collection: str,
+    rkey: str,
+    swap_record: Option<CidV1>,
+    now_ms: i64,
+) -> RepoCommitEvent fails { fabushi_core.FabushiError } {
+    s.apply_writes(
+        did,
+        [.Delete { collection: collection.clone(), rkey: rkey.clone(), swap_record: swap_record.clone() }],
+        .None,
+        now_ms,
+    )?
+}
+
+pub fn PdsRepoState.get_record(
+    s: PdsRepoState,
+    did: str,
+    collection: str,
+    rkey: str,
+) -> RepoRecord fails { fabushi_core.FabushiError } {
+    let idx = match s.did_to_idx.get_view_str(did) {
+        .Some(i) => i,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "repo:$did" },
+    }
+    let path = "$collection/$rkey"
+    match s.repos[idx].records.get_cloned(path) {
+        .Some(rec) => rec,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "record:$did/$path" },
+    }
+}
+
+pub fn PdsRepoState.list_records(
+    s: PdsRepoState,
+    did: str,
+    collection: str,
+    limit: u64,
+    cursor: Option<str>,
+    reverse: bool,
+) -> ListRecordsOutput fails { fabushi_core.FabushiError } {
+    let idx = match s.did_to_idx.get_view_str(did) {
+        .Some(i) => i,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "repo:$did" },
+    }
+    let effective_limit = if limit == 0u64 { 50u64 } else if limit > 100u64 { 100u64 } else { limit }
+    let prefix = "$collection/"
+    let all = s.repos[idx].records.entries_cloned()
+    let matched: Vec<RepoRecord> = []
+    for i in 0u64..all.len() {
+        let (path, rec) = all[i]
+        if path.starts_with(prefix) {
+            matched.push(rec.clone())
+        }
+    }
+    if reverse {
+        matched.reverse()
+    }
+    let page: Vec<RepoRecord> = []
+    let next_cursor: Option<str> = .None
+    for i in 0u64..matched.len() {
+        let rec = matched[i]
+        let pass_cursor = match cursor {
+            .None => true,
+            .Some(cur_rk) => {
+                let cmp = std.text.cmp(rec.rkey, cur_rk)
+                if reverse { cmp == .Less } else { cmp == .Greater }
+            },
+        }
+        if !pass_cursor { continue }
+        if page.len() < effective_limit {
+            page.push(rec.clone())
+        } else {
+            if !page.is_empty() {
+                next_cursor = .Some(page[page.len() - 1u64].rkey.clone())
+            }
+            break
+        }
+    }
+    ListRecordsOutput { records: page, cursor: next_cursor }
+}
+
+pub fn PdsRepoState.describe_repo(s: PdsRepoState, did: str) -> DescribeRepoOutput fails { fabushi_core.FabushiError } {
+    let idx = match s.did_to_idx.get_view_str(did) {
+        .Some(i) => i,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "repo:$did" },
+    }
+    let cols_seen = Set.new<str>()
+    let collections: Vec<str> = []
+    let all = s.repos[idx].records.entries_cloned()
+    for i in 0u64..all.len() {
+        let (_, rec) = all[i]
+        if !cols_seen.contains(rec.collection) {
+            let _ = cols_seen.insert(rec.collection.clone())
+            collections.push(rec.collection.clone())
+        }
+    }
+    let latest_rev: Option<Tid> = .None
+    let latest_cid: Option<CidV1> = .None
+    let clen = s.repos[idx].commits.len()
+    if clen > 0u64 {
+        let c = s.repos[idx].commits[clen - 1u64]
+        latest_rev = .Some(c.rev.clone())
+        latest_cid = .Some(c.commit_cid.clone())
+    }
+    DescribeRepoOutput {
+        did: s.repos[idx].account.did.raw.clone(),
+        handle: s.repos[idx].account.handle.raw.clone(),
+        handle_is_correct: true,
+        collections: collections,
+        record_count: s.repos[idx].records.len(),
+        latest_rev: latest_rev,
+        latest_commit_cid: latest_cid,
+    }
+}
+
+pub fn PdsRepoState.get_latest_commit(s: PdsRepoState, did: str) -> RepoCommit fails { fabushi_core.FabushiError } {
+    let idx = match s.did_to_idx.get_view_str(did) {
+        .Some(i) => i,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "repo:$did" },
+    }
+    let clen = s.repos[idx].commits.len()
+    if clen == 0u64 {
+        fail fabushi_core.FabushiError.NotFound { resource: "commit:$did" }
+    }
+    s.repos[idx].commits[clen - 1u64].clone()
+}
+
+/// Exports the full repository (latest commit + MST blocks + all record blocks) as CARv1.
+pub fn PdsRepoState.export_repo_car(s: PdsRepoState, did: str) -> Vec<u8> fails { fabushi_core.FabushiError } {
+    let idx = match s.did_to_idx.get_view_str(did) {
+        .Some(i) => i,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "repo:$did" },
+    }
+    let latest = s.get_latest_commit(did)?
+    let (commit_cid, commit_bytes) = compute_commit_block(latest.did, latest.rev, latest.prev, latest.data_cid)
+    let (_, mst_blocks) = s.repos[idx].mst.collect_blocks()
+    let blocks: Vec<CarBlock> = [CarBlock { cid: commit_cid.clone(), bytes: commit_bytes }]
+    let seen = Set.new<CidV1>()
+    let _ = seen.insert(commit_cid.clone())
+    for bi in 0u64..mst_blocks.len() {
+        let blk = mst_blocks[bi]
+        if !seen.contains(blk.cid) {
+            let _ = seen.insert(blk.cid.clone())
+            blocks.push(blk.clone())
+        }
+    }
+    let all = s.repos[idx].records.entries_cloned()
+    for ri in 0u64..all.len() {
+        let (_, rec) = all[ri]
+        let (rcid, rbytes) = record_cid_and_bytes(rec.value_json)
+        if !seen.contains(rcid) {
+            let _ = seen.insert(rcid.clone())
+            blocks.push(CarBlock { cid: rcid, bytes: rbytes })
+        }
+    }
+    encode_car_v1([commit_cid], blocks)
+}
+
+pub fn PdsRepoState.events_since(s: PdsRepoState, seq_cursor: u64, limit: u64) -> Vec<RepoCommitEvent> {
+    let out: Vec<RepoCommitEvent> = []
+    let cap = if limit == 0u64 { 100u64 } else { limit }
+    for i in 0u64..s.event_log.len() {
+        let ev = s.event_log[i]
+        if ev.seq > seq_cursor {
+            out.push(ev.clone())
+            if out.len() >= cap { break }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 2. RelayJetstream (`atproto_relay`)
+// ============================================================================
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum JetstreamEventKind {
+    Commit,
+    Identity,
+    Account,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct JetstreamEvent {
+    pub seq: u64,
+    pub kind: JetstreamEventKind,
+    pub did: str,
+    pub handle: str,
+    pub time_us: i64,
+    pub commit: Option<RepoCommitEvent>,
+    pub account_active: Option<bool>,
+    pub account_status: Option<str>,
+}
+
+/// Subscribable sequenced Relay / Jetstream firehose with domain bans & repo takedowns.
+pub struct RelayJetstream {
+    priv events: Vec<JetstreamEvent>,
+    priv next_seq: u64,
+    priv banned_domains: Set<str>,
+    priv taken_down_repos: Map<str, str>,
+}
+
+pub fn RelayJetstream.new() -> RelayJetstream {
+    RelayJetstream {
+        events: [],
+        next_seq: 1u64,
+        banned_domains: Set.new<str>(),
+        taken_down_repos: Map.new<str, str>(),
+    }
+}
+
+pub fn RelayJetstream.ban_domain(mut r: RelayJetstream, domain: str) {
+    let norm = fabushi_core.ascii_lower(domain.trim())
+    if !norm.is_empty() {
+        let _ = r.banned_domains.insert(norm)
+    }
+}
+
+pub fn RelayJetstream.unban_domain(mut r: RelayJetstream, domain: str) -> bool {
+    let norm = fabushi_core.ascii_lower(domain.trim())
+    r.banned_domains.remove(norm)
+}
+
+pub fn RelayJetstream.is_domain_banned(r: RelayJetstream, host_or_handle: str) -> bool {
+    let norm = fabushi_core.ascii_lower(host_or_handle.trim())
+    if norm.is_empty() { return false }
+    let domains = r.banned_domains.items_view()
+    for i in 0u64..domains.len {
+        let d = domains[i]
+        if norm == d || norm.ends_with(".$d") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn RelayJetstream.is_repo_taken_down(r: RelayJetstream, did: str) -> bool {
+    r.taken_down_repos.contains_str(did)
+}
+
+/// Marks a repository as taken down and emits a sequenced Jetstream `Account` takedown event.
+pub fn RelayJetstream.takedown_repo(
+    mut r: RelayJetstream,
+    did: str,
+    reason: str,
+    now_ms: i64,
+) -> JetstreamEvent {
+    r.taken_down_repos.insert(did.clone(), reason.clone())
+    let seq = r.next_seq
+    r.next_seq += 1u64
+    let ev = JetstreamEvent {
+        seq: seq,
+        kind: .Account,
+        did: did.clone(),
+        handle: "",
+        time_us: now_ms * 1000i64,
+        commit: .None,
+        account_active: .Some(false),
+        account_status: .Some("takendown"),
+    }
+    r.events.push(ev.clone())
+    ev
+}
+
+/// Restores a previously taken-down repository and emits an active `Account` event.
+pub fn RelayJetstream.restore_repo(
+    mut r: RelayJetstream,
+    did: str,
+    now_ms: i64,
+) -> JetstreamEvent {
+    let _ = r.taken_down_repos.remove(did)
+    let seq = r.next_seq
+    r.next_seq += 1u64
+    let ev = JetstreamEvent {
+        seq: seq,
+        kind: .Account,
+        did: did.clone(),
+        handle: "",
+        time_us: now_ms * 1000i64,
+        commit: .None,
+        account_active: .Some(true),
+        account_status: .Some("active"),
+    }
+    r.events.push(ev.clone())
+    ev
+}
+
+/// Ingests a PDS commit event into the sequenced Relay/Jetstream log after verifying
+/// domain ban lists, repo takedown state, and Zero-Telegram-DC host purity.
+pub fn RelayJetstream.ingest_commit(
+    mut r: RelayJetstream,
+    pds_host: str,
+    commit: RepoCommitEvent,
+) -> JetstreamEvent fails { fabushi_core.FabushiError } {
+    if fabushi_core.is_forbidden_telegram_host(pds_host) {
+        fail fabushi_core.FabushiError.GuardrailBlocked {
+            code: "zero_telegram_dc",
+            message: "Forbidden Telegram host in ATProto Relay ingest: $pds_host",
+        }
+    }
+    if r.is_domain_banned(pds_host) || r.is_domain_banned(commit.handle) {
+        fail fabushi_core.FabushiError.PermissionDenied {
+            message: "Domain is banned by Relay policy: $pds_host / ${commit.handle}",
+        }
+    }
+    if r.is_repo_taken_down(commit.did) {
+        fail fabushi_core.FabushiError.PermissionDenied {
+            message: "Repository is taken down: ${commit.did}",
+        }
+    }
+    let seq = r.next_seq
+    r.next_seq += 1u64
+    let ev = JetstreamEvent {
+        seq: seq,
+        kind: .Commit,
+        did: commit.did.clone(),
+        handle: commit.handle.clone(),
+        time_us: commit.time_ms * 1000i64,
+        commit: .Some(commit.clone()),
+        account_active: .None,
+        account_status: .None,
+    }
+    r.events.push(ev.clone())
+    ev
+}
+
+/// Polls sequenced Jetstream events strictly after `cursor` (`seq > cursor`), up to `limit`.
+pub fn RelayJetstream.poll_since(r: RelayJetstream, cursor: u64, limit: u64) -> Vec<JetstreamEvent> {
+    let out: Vec<JetstreamEvent> = []
+    let cap = if limit == 0u64 { 100u64 } else { limit }
+    for i in 0u64..r.events.len() {
+        let ev = r.events[i]
+        if ev.seq > cursor {
+            out.push(ev.clone())
+            if out.len() >= cap { break }
+        }
+    }
+    out
+}
+
+/// Polls Jetstream events filtered by optional `wanted_collections` and `wanted_dids`.
+pub fn RelayJetstream.poll_filtered(
+    r: RelayJetstream,
+    cursor: u64,
+    limit: u64,
+    wanted_collections: Vec<str>,
+    wanted_dids: Vec<str>,
+) -> Vec<JetstreamEvent> {
+    let out: Vec<JetstreamEvent> = []
+    let cap = if limit == 0u64 { 100u64 } else { limit }
+    for i in 0u64..r.events.len() {
+        let ev = r.events[i]
+        if ev.seq <= cursor { continue }
+        if !wanted_dids.is_empty() && !wanted_dids.contains(ev.did) {
+            continue
+        }
+        if !wanted_collections.is_empty() {
+            let matches_col = match ev.commit {
+                .Some(c) => for oi in 0u64..c.ops.len() {
+                    if wanted_collections.contains(c.ops[oi].collection) {
+                        break true
+                    }
+                } else {
+                    false
+                },
+                .None => false,
+            }
+            if !matches_col { continue }
+        }
+        out.push(ev.clone())
+        if out.len() >= cap { break }
+    }
+    out
+}
+
+pub fn RelayJetstream.latest_seq(r: RelayJetstream) -> u64 {
+    if r.next_seq > 1u64 { r.next_seq - 1u64 } else { 0u64 }
+}
+
+// ============================================================================
+// 3. AppViewIndex (`bsky_appview`)
+// ============================================================================
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct IndexedPost {
+    pub uri: str,
+    pub cid: str,
+    pub author_did: str,
+    pub author_handle: str,
+    pub text: str,
+    pub facets: Vec<Facet>,
+    pub reply_root_uri: Option<str>,
+    pub reply_parent_uri: Option<str>,
+    pub created_at_ms: i64,
+    pub like_count: u64,
+    pub repost_count: u64,
+    pub reply_count: u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PostThreadView {
+    pub post: IndexedPost,
+    pub parents: Vec<IndexedPost>,
+    pub replies: Vec<IndexedPost>,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum NotificationReason {
+    Like,
+    Repost,
+    Follow,
+    Mention,
+    Reply,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AppNotification {
+    pub id: u64,
+    pub recipient_did: str,
+    pub author_did: str,
+    pub reason: NotificationReason,
+    pub subject_uri: str,
+    pub record_uri: str,
+    pub created_at_ms: i64,
+    pub is_read: bool,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct BookmarkEntry {
+    pub viewer_did: str,
+    pub post_uri: str,
+    pub saved_at_ms: i64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PostDraft {
+    pub draft_id: str,
+    pub author_did: str,
+    pub text: str,
+    pub reply_parent_uri: Option<str>,
+    pub updated_at_ms: i64,
+}
+
+/// Indexed `app.fabushi.bot.declaration` record for decentralized AI bot discovery.
+@derive(std.Eq, std.Show, std.Json)
+pub struct BotDeclaration {
+    pub uri: str,
+    pub cid: str,
+    pub did: str,
+    pub handle: str,
+    pub display_name: str,
+    pub description: str,
+    pub capabilities: Vec<str>,
+    pub endpoint_url: Option<str>,
+    pub indexed_at_ms: i64,
+}
+
+/// Indexed `app.fabushi.creation.item` record for Fabushi Creation Store discovery.
+@derive(std.Eq, std.Show, std.Json)
+pub struct CreationItem {
+    pub uri: str,
+    pub cid: str,
+    pub author_did: str,
+    pub title: str,
+    pub description: str,
+    pub kind: str,
+    pub artifact_cid: Option<str>,
+    pub tags: Vec<str>,
+    pub indexed_at_ms: i64,
+}
+
+priv struct EdgeRecord {
+    priv actor_did: str,
+    priv subject: str,
+}
+
+/// Pure materialized AppView social graph, feed, notification, bookmark, draft,
+/// bot declaration, and creation store index.
+pub struct AppViewIndex {
+    priv posts: Map<str, IndexedPost>,
+    priv post_order: Vec<str>,
+    priv handle_to_did: Map<str, str>,
+    priv likes: Map<str, EdgeRecord>,
+    priv reposts: Map<str, EdgeRecord>,
+    priv follows: Map<str, EdgeRecord>,
+    priv blocks: Map<str, EdgeRecord>,
+    priv mutes: Map<str, Set<str>>,
+    priv notifications: Vec<AppNotification>,
+    priv next_notif_id: u64,
+    priv bookmarks: Vec<BookmarkEntry>,
+    priv drafts: Map<str, PostDraft>,
+    priv bot_declarations: Map<str, BotDeclaration>,
+    priv creations: Map<str, CreationItem>,
+}
+
+pub fn AppViewIndex.new() -> AppViewIndex {
+    AppViewIndex {
+        posts: Map.new<str, IndexedPost>(),
+        post_order: [],
+        handle_to_did: Map.new<str, str>(),
+        likes: Map.new<str, EdgeRecord>(),
+        reposts: Map.new<str, EdgeRecord>(),
+        follows: Map.new<str, EdgeRecord>(),
+        blocks: Map.new<str, EdgeRecord>(),
+        mutes: Map.new<str, Set<str>>(),
+        notifications: [],
+        next_notif_id: 1u64,
+        bookmarks: [],
+        drafts: Map.new<str, PostDraft>(),
+        bot_declarations: Map.new<str, BotDeclaration>(),
+        creations: Map.new<str, CreationItem>(),
+    }
+}
+
+priv fn json_opt_str_field(raw_json: str, field: str) -> Option<str> {
+    let bs = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(bs.view_of())
+    match (try cur.opt_str(field)) {
+        .Ok(opt) => opt,
+        .Err(_) => .None,
+    }
+}
+
+priv fn json_nested_opt_str(raw_json: str, outer: str, inner: str) -> Option<str> {
+    let bs = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(bs.view_of())
+    match (try cur.opt_field(outer)) {
+        .Ok(.Some(sub)) => match (try sub.opt_str(inner)) {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_deep_reply_uri(raw_json: str, branch: str) -> Option<str> {
+    let bs = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(bs.view_of())
+    match (try cur.opt_field("reply")) {
+        .Ok(.Some(rep)) => match (try rep.opt_field(branch)) {
+            .Ok(.Some(node)) => match (try node.opt_str("uri")) {
+                .Ok(v) => v,
+                .Err(_) => .None,
+            },
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_str_array_field(raw_json: str, field: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs = std.bytes.of_str(raw_json)
+    let cur = std.json.Cursor.new(bs.view_of())
+    match (try cur.opt_field(field)) {
+        .Ok(.Some(arr_cur)) => {
+            let iter = arr_cur
+            loop {
+                match (try iter.next_elem()) {
+                    .Ok(.Some(elem)) => {
+                        if (try elem.as_str()) is .Ok(s) {
+                            out.push(s)
+                        }
+                    },
+                    _ => break,
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn push_notification(
+    mut idx: AppViewIndex,
+    recipient_did: str,
+    author_did: str,
+    reason: NotificationReason,
+    subject_uri: str,
+    record_uri: str,
+    created_at_ms: i64,
+) {
+    if recipient_did.is_empty() || recipient_did == author_did { return }
+    let nid = idx.next_notif_id
+    idx.next_notif_id += 1u64
+    idx.notifications.push(AppNotification {
+        id: nid,
+        recipient_did: recipient_did.clone(),
+        author_did: author_did.clone(),
+        reason: reason,
+        subject_uri: subject_uri.clone(),
+        record_uri: record_uri.clone(),
+        created_at_ms: created_at_ms,
+        is_read: false,
+    })
+}
+
+priv fn adjust_post_counter(mut idx: AppViewIndex, post_uri: str, field: u8, delta_pos: bool) {
+    if idx.posts.index_of_str_opt(post_uri) is .Some(pi) {
+        idx.posts.with_value_mut(pi) { mut p =>
+            if field == 0u8 {
+                if delta_pos { p.like_count += 1u64 }
+                else if p.like_count > 0u64 { p.like_count -= 1u64 }
+            } else if field == 1u8 {
+                if delta_pos { p.repost_count += 1u64 }
+                else if p.repost_count > 0u64 { p.repost_count -= 1u64 }
+            } else if field == 2u8 {
+                if delta_pos { p.reply_count += 1u64 }
+                else if p.reply_count > 0u64 { p.reply_count -= 1u64 }
+            }
+        }
+    }
+}
+
+priv fn purge_actor_content(mut idx: AppViewIndex, actor_did: str) {
+    idx.posts.retain { _, p => p.author_did != actor_did }
+    idx.post_order.retain { uri => idx.posts.contains_str(uri) }
+    idx.bot_declarations.retain { _, b => b.did != actor_did }
+    idx.creations.retain { _, c => c.author_did != actor_did }
+}
+
+/// Zero-hop ingestion of a `JetstreamEvent` into all materialized AppView tables.
+pub fn AppViewIndex.ingest_event(mut idx: AppViewIndex, ev: JetstreamEvent) {
+    if !ev.handle.is_empty() {
+        idx.handle_to_did.insert(fabushi_core.ascii_lower(ev.handle), ev.did.clone())
+    }
+    if ev.kind == .Account {
+        if ev.account_active == .Some(false) {
+            purge_actor_content(mut idx, ev.did)
+        }
+        return
+    }
+    let commit = match ev.commit {
+        .Some(c) => c,
+        .None => return,
+    }
+    for oi in 0u64..commit.ops.len() {
+        let op = commit.ops[oi]
+        let uri = "at://${commit.did}/${op.collection}/${op.rkey}"
+        let cid_str = match op.cid {
+            .Some(c) => c.to_base32(),
+            .None => "",
+        }
+
+        if op.kind == .Delete {
+            if op.collection == NSID_POST {
+                if idx.posts.remove(uri) is .Some(removed) {
+                    if removed.reply_parent_uri is .Some(parent_uri) {
+                        adjust_post_counter(mut idx, parent_uri, 2u8, false)
+                    }
+                }
+                idx.post_order.retain { u => u != uri }
+            } else if op.collection == NSID_LIKE {
+                if idx.likes.remove(uri) is .Some(edge) {
+                    adjust_post_counter(mut idx, edge.subject, 0u8, false)
+                }
+            } else if op.collection == NSID_REPOST {
+                if idx.reposts.remove(uri) is .Some(edge) {
+                    adjust_post_counter(mut idx, edge.subject, 1u8, false)
+                }
+            } else if op.collection == NSID_FOLLOW {
+                let _ = idx.follows.remove(uri)
+            } else if op.collection == NSID_BLOCK {
+                let _ = idx.blocks.remove(uri)
+            } else if op.collection == NSID_BOT_DECLARATION {
+                let _ = idx.bot_declarations.remove(uri)
+            } else if op.collection == NSID_CREATION_ITEM {
+                let _ = idx.creations.remove(uri)
+            }
+            continue
+        }
+
+        let payload = match op.value_json {
+            .Some(j) => j,
+            .None => continue,
+        }
+
+        if op.collection == NSID_POST {
+            let text = json_opt_str_field(payload, "text") ?? ""
+            let raw_facets = extract_facets(text)
+            let resolved_facets = Vec.with_capacity<Facet>(raw_facets.len())
+            let mentioned_dids: Vec<str> = []
+            for fi in 0u64..raw_facets.len() {
+                let f = raw_facets[fi]
+                let feats = Vec.with_capacity<FacetFeature>(f.features.len())
+                for k in 0u64..f.features.len() {
+                    match f.features[k] {
+                        .Mention { handle, did: _ } => {
+                            let resolved = idx.handle_to_did.get_cloned_str(handle)
+                            if resolved is .Some(mdid) {
+                                if !mentioned_dids.contains(mdid) {
+                                    mentioned_dids.push(mdid.clone())
+                                }
+                            }
+                            feats.push(.Mention { handle: handle.clone(), did: resolved })
+                        },
+                        .Link { uri: luri } => feats.push(.Link { uri: luri.clone() }),
+                        .Tag { tag } => feats.push(.Tag { tag: tag.clone() }),
+                    }
+                }
+                resolved_facets.push(Facet { index: f.index, features: feats })
+            }
+            let reply_root = json_deep_reply_uri(payload, "root")
+            let reply_parent = json_deep_reply_uri(payload, "parent")
+            let is_new = !idx.posts.contains_str(uri)
+            let post = IndexedPost {
+                uri: uri.clone(),
+                cid: cid_str,
+                author_did: commit.did.clone(),
+                author_handle: commit.handle.clone(),
+                text: text,
+                facets: resolved_facets,
+                reply_root_uri: reply_root,
+                reply_parent_uri: reply_parent.clone(),
+                created_at_ms: commit.time_ms,
+                like_count: 0u64,
+                repost_count: 0u64,
+                reply_count: 0u64,
+            }
+            idx.posts.insert(uri.clone(), post)
+            if is_new {
+                idx.post_order.push(uri.clone())
+                if reply_parent is .Some(parent_uri) {
+                    adjust_post_counter(mut idx, parent_uri, 2u8, true)
+                    let parent_author = match idx.posts.get_view_str(parent_uri) {
+                        .Some(p) => p.author_did.clone(),
+                        .None => "",
+                    }
+                    push_notification(mut idx, parent_author, commit.did, .Reply, parent_uri, uri, commit.time_ms)
+                }
+                for mi in 0u64..mentioned_dids.len() {
+                    push_notification(mut idx, mentioned_dids[mi], commit.did, .Mention, uri, uri, commit.time_ms)
+                }
+            }
+        } else if op.collection == NSID_LIKE {
+            let subject_uri = json_nested_opt_str(payload, "subject", "uri")
+                ?? (json_opt_str_field(payload, "subjectUri") ?? "")
+            if !subject_uri.is_empty() {
+                let is_new = !idx.likes.contains_str(uri)
+                idx.likes.insert(uri.clone(), EdgeRecord { actor_did: commit.did.clone(), subject: subject_uri.clone() })
+                if is_new {
+                    adjust_post_counter(mut idx, subject_uri, 0u8, true)
+                    let post_author = match idx.posts.get_view_str(subject_uri) {
+                        .Some(p) => p.author_did.clone(),
+                        .None => "",
+                    }
+                    push_notification(mut idx, post_author, commit.did, .Like, subject_uri, uri, commit.time_ms)
+                }
+            }
+        } else if op.collection == NSID_REPOST {
+            let subject_uri = json_nested_opt_str(payload, "subject", "uri")
+                ?? (json_opt_str_field(payload, "subjectUri") ?? "")
+            if !subject_uri.is_empty() {
+                let is_new = !idx.reposts.contains_str(uri)
+                idx.reposts.insert(uri.clone(), EdgeRecord { actor_did: commit.did.clone(), subject: subject_uri.clone() })
+                if is_new {
+                    adjust_post_counter(mut idx, subject_uri, 1u8, true)
+                    let post_author = match idx.posts.get_view_str(subject_uri) {
+                        .Some(p) => p.author_did.clone(),
+                        .None => "",
+                    }
+                    push_notification(mut idx, post_author, commit.did, .Repost, subject_uri, uri, commit.time_ms)
+                }
+            }
+        } else if op.collection == NSID_FOLLOW {
+            let subject_did = json_opt_str_field(payload, "subject") ?? ""
+            if !subject_did.is_empty() {
+                let is_new = !idx.follows.contains_str(uri)
+                idx.follows.insert(uri.clone(), EdgeRecord { actor_did: commit.did.clone(), subject: subject_did.clone() })
+                if is_new {
+                    push_notification(mut idx, subject_did, commit.did, .Follow, subject_did, uri, commit.time_ms)
+                }
+            }
+        } else if op.collection == NSID_BLOCK {
+            let subject_did = json_opt_str_field(payload, "subject") ?? ""
+            if !subject_did.is_empty() {
+                idx.blocks.insert(uri.clone(), EdgeRecord { actor_did: commit.did.clone(), subject: subject_did })
+            }
+        } else if op.collection == NSID_BOT_DECLARATION {
+            let display_name = json_opt_str_field(payload, "displayName") ?? commit.handle.clone()
+            let description = json_opt_str_field(payload, "description") ?? ""
+            let caps = json_str_array_field(payload, "capabilities")
+            let endpoint_url = json_opt_str_field(payload, "endpointUrl")
+            idx.bot_declarations.insert(uri.clone(), BotDeclaration {
+                uri: uri,
+                cid: cid_str,
+                did: commit.did.clone(),
+                handle: commit.handle.clone(),
+                display_name: display_name,
+                description: description,
+                capabilities: caps,
+                endpoint_url: endpoint_url,
+                indexed_at_ms: commit.time_ms,
+            })
+        } else if op.collection == NSID_CREATION_ITEM {
+            let title = json_opt_str_field(payload, "title") ?? ""
+            let description = json_opt_str_field(payload, "description") ?? ""
+            let kind = json_opt_str_field(payload, "kind") ?? "fapp"
+            let artifact_cid = json_opt_str_field(payload, "artifactCid")
+            let tags = json_str_array_field(payload, "tags")
+            idx.creations.insert(uri.clone(), CreationItem {
+                uri: uri,
+                cid: cid_str,
+                author_did: commit.did.clone(),
+                title: title,
+                description: description,
+                kind: kind,
+                artifact_cid: artifact_cid,
+                tags: tags,
+                indexed_at_ms: commit.time_ms,
+            })
+        }
+    }
+}
+
+pub fn AppViewIndex.ingest_batch(mut idx: AppViewIndex, events: Vec<JetstreamEvent>) {
+    for i in 0u64..events.len() {
+        idx.ingest_event(events[i].clone())
+    }
+}
+
+pub fn AppViewIndex.is_blocked(idx: AppViewIndex, viewer_did: str, target_did: str) -> bool {
+    let vals = idx.blocks.values_view()
+    for i in 0u64..vals.len {
+        let e = vals[i]
+        if (e.actor_did == viewer_did && e.subject == target_did)
+            || (e.actor_did == target_did && e.subject == viewer_did)
+        {
+            return true
+        }
+    }
+    false
+}
+
+pub fn AppViewIndex.mute_actor(mut idx: AppViewIndex, viewer_did: str, target_did: str) {
+    if idx.mutes.index_of_str_opt(viewer_did) is .Some(mi) {
+        idx.mutes.with_value_mut(mi) { mut s =>
+            let _ = s.insert(target_did.clone())
+        }
+    } else {
+        let s = Set.new<str>()
+        let _ = s.insert(target_did.clone())
+        idx.mutes.insert(viewer_did.clone(), s)
+    }
+}
+
+pub fn AppViewIndex.unmute_actor(mut idx: AppViewIndex, viewer_did: str, target_did: str) -> bool {
+    let removed = false
+    if idx.mutes.index_of_str_opt(viewer_did) is .Some(mi) {
+        idx.mutes.with_value_mut(mi) { mut s =>
+            removed = s.remove(target_did)
+        }
+    }
+    removed
+}
+
+pub fn AppViewIndex.is_muted(idx: AppViewIndex, viewer_did: str, target_did: str) -> bool {
+    match idx.mutes.get_view_str(viewer_did) {
+        .Some(s) => s.contains(target_did),
+        .None => false,
+    }
+}
+
+pub fn AppViewIndex.get_follows(idx: AppViewIndex, actor_did: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let vals = idx.follows.values_view()
+    for i in 0u64..vals.len {
+        let e = vals[i]
+        if e.actor_did == actor_did && !out.contains(e.subject) {
+            out.push(e.subject.clone())
+        }
+    }
+    out
+}
+
+pub fn AppViewIndex.get_followers(idx: AppViewIndex, actor_did: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let vals = idx.follows.values_view()
+    for i in 0u64..vals.len {
+        let e = vals[i]
+        if e.subject == actor_did && !out.contains(e.actor_did) {
+            out.push(e.actor_did.clone())
+        }
+    }
+    out
+}
+
+/// Returns reverse-chronological timeline posts by `viewer_did` and accounts they follow,
+/// excluding blocked or muted authors.
+pub fn AppViewIndex.get_timeline(idx: AppViewIndex, viewer_did: str, limit: u64) -> Vec<IndexedPost> {
+    let followed = idx.get_follows(viewer_did)
+    let cap = if limit == 0u64 { 50u64 } else { limit }
+    let out: Vec<IndexedPost> = []
+    let total = idx.post_order.len()
+    let rev_i = total
+    while rev_i > 0u64 && out.len() < cap {
+        rev_i -= 1u64
+        let uri = idx.post_order[rev_i]
+        if idx.posts.get_view_str(uri) is .Some(p) {
+            let authored = p.author_did == viewer_did || followed.contains(p.author_did)
+            if authored && !idx.is_blocked(viewer_did, p.author_did) && !idx.is_muted(viewer_did, p.author_did) {
+                out.push(p.to_owned())
+            }
+        }
+    }
+    out
+}
+
+/// Returns reverse-chronological posts authored (or reposted) by `actor_did`.
+pub fn AppViewIndex.get_author_feed(
+    idx: AppViewIndex,
+    actor_did: str,
+    viewer_did: Option<str>,
+    limit: u64,
+) -> Vec<IndexedPost> {
+    if viewer_did is .Some(v) {
+        if idx.is_blocked(v, actor_did) { return [] }
+    }
+    let cap = if limit == 0u64 { 50u64 } else { limit }
+    let reposted_uris = Set.new<str>()
+    let rep_vals = idx.reposts.values_view()
+    for ri in 0u64..rep_vals.len {
+        if rep_vals[ri].actor_did == actor_did {
+            let _ = reposted_uris.insert(rep_vals[ri].subject.clone())
+        }
+    }
+    let out: Vec<IndexedPost> = []
+    let rev_i = idx.post_order.len()
+    while rev_i > 0u64 && out.len() < cap {
+        rev_i -= 1u64
+        let uri = idx.post_order[rev_i]
+        if idx.posts.get_view_str(uri) is .Some(p) {
+            if p.author_did == actor_did || reposted_uris.contains(uri) {
+                out.push(p.to_owned())
+            }
+        }
+    }
+    out
+}
+
+/// Resolves a post thread including its ancestor parent chain and direct replies.
+pub fn AppViewIndex.get_post_thread(idx: AppViewIndex, post_uri: str) -> Option<PostThreadView> {
+    let target = match idx.posts.get_cloned_str(post_uri) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    // Walk parent chain up to 64 hops (cycle-safe)
+    let parents: Vec<IndexedPost> = []
+    let seen_parents = Set.new<str>()
+    let _ = seen_parents.insert(target.uri.clone())
+    let cur_parent = target.reply_parent_uri.clone()
+    let hops: u64 = 0u64
+    while hops < 64u64 {
+        let next_uri = match cur_parent {
+            .Some(u) => u,
+            .None => break,
+        }
+        if seen_parents.contains(next_uri) { break }
+        let _ = seen_parents.insert(next_uri.clone())
+        match idx.posts.get_cloned_str(next_uri) {
+            .Some(pp) => {
+                cur_parent = pp.reply_parent_uri.clone()
+                parents.push(pp)
+            },
+            .None => break,
+        }
+        hops += 1u64
+    }
+    parents.reverse()
+
+    let replies: Vec<IndexedPost> = []
+    for i in 0u64..idx.post_order.len() {
+        let uri = idx.post_order[i]
+        if idx.posts.get_view_str(uri) is .Some(p) {
+            if p.reply_parent_uri == .Some(post_uri.clone()) {
+                replies.push(p.to_owned())
+            }
+        }
+    }
+    .Some(PostThreadView { post: target, parents: parents, replies: replies })
+}
+
+pub fn AppViewIndex.get_post(idx: AppViewIndex, post_uri: str) -> Option<IndexedPost> {
+    idx.posts.get_cloned_str(post_uri)
+}
+
+pub fn AppViewIndex.all_posts(idx: AppViewIndex) -> Vec<IndexedPost> {
+    let out: Vec<IndexedPost> = []
+    let rev_i = idx.post_order.len()
+    while rev_i > 0u64 {
+        rev_i -= 1u64
+        if idx.posts.get_cloned_str(idx.post_order[rev_i]) is .Some(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+pub fn AppViewIndex.get_post_likes(idx: AppViewIndex, post_uri: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let vals = idx.likes.values_view()
+    for i in 0u64..vals.len {
+        if vals[i].subject == post_uri && !out.contains(vals[i].actor_did) {
+            out.push(vals[i].actor_did.clone())
+        }
+    }
+    out
+}
+
+pub fn AppViewIndex.get_post_reposts(idx: AppViewIndex, post_uri: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let vals = idx.reposts.values_view()
+    for i in 0u64..vals.len {
+        if vals[i].subject == post_uri && !out.contains(vals[i].actor_did) {
+            out.push(vals[i].actor_did.clone())
+        }
+    }
+    out
+}
+
+pub fn AppViewIndex.list_notifications(idx: AppViewIndex, recipient_did: str, limit: u64) -> Vec<AppNotification> {
+    let cap = if limit == 0u64 { 50u64 } else { limit }
+    let out: Vec<AppNotification> = []
+    let rev_i = idx.notifications.len()
+    while rev_i > 0u64 && out.len() < cap {
+        rev_i -= 1u64
+        let n = idx.notifications[rev_i]
+        if n.recipient_did == recipient_did {
+            out.push(n.clone())
+        }
+    }
+    out
+}
+
+pub fn AppViewIndex.mark_notifications_read(mut idx: AppViewIndex, recipient_did: str, seen_at_ms: i64) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..idx.notifications.len() {
+        if idx.notifications[i].recipient_did == recipient_did
+            && idx.notifications[i].created_at_ms <= seen_at_ms
+            && !idx.notifications[i].is_read
+        {
+            idx.notifications[i].is_read = true
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn AppViewIndex.add_bookmark(mut idx: AppViewIndex, viewer_did: str, post_uri: str, now_ms: i64) {
+    for i in 0u64..idx.bookmarks.len() {
+        if idx.bookmarks[i].viewer_did == viewer_did && idx.bookmarks[i].post_uri == post_uri {
+            idx.bookmarks[i].saved_at_ms = now_ms
+            return
+        }
+    }
+    idx.bookmarks.push(BookmarkEntry {
+        viewer_did: viewer_did.clone(),
+        post_uri: post_uri.clone(),
+        saved_at_ms: now_ms,
+    })
+}
+
+pub fn AppViewIndex.remove_bookmark(mut idx: AppViewIndex, viewer_did: str, post_uri: str) -> bool {
+    let before = idx.bookmarks.len()
+    idx.bookmarks.retain { b => !(b.viewer_did == viewer_did && b.post_uri == post_uri) }
+    idx.bookmarks.len() < before
+}
+
+pub fn AppViewIndex.list_bookmarks(idx: AppViewIndex, viewer_did: str) -> Vec<BookmarkEntry> {
+    let out: Vec<BookmarkEntry> = []
+    let rev_i = idx.bookmarks.len()
+    while rev_i > 0u64 {
+        rev_i -= 1u64
+        if idx.bookmarks[rev_i].viewer_did == viewer_did {
+            out.push(idx.bookmarks[rev_i].clone())
+        }
+    }
+    out
+}
+
+pub fn AppViewIndex.save_draft(
+    mut idx: AppViewIndex,
+    author_did: str,
+    draft_id: str,
+    text: str,
+    reply_parent_uri: Option<str>,
+    now_ms: i64,
+) -> PostDraft {
+    let key = "$author_did/$draft_id"
+    let draft = PostDraft {
+        draft_id: draft_id.clone(),
+        author_did: author_did.clone(),
+        text: text.clone(),
+        reply_parent_uri: reply_parent_uri.clone(),
+        updated_at_ms: now_ms,
+    }
+    idx.drafts.insert(key, draft.clone())
+    draft
+}
+
+pub fn AppViewIndex.delete_draft(mut idx: AppViewIndex, author_did: str, draft_id: str) -> bool {
+    let key = "$author_did/$draft_id"
+    idx.drafts.remove(key).is_some()
+}
+
+pub fn AppViewIndex.list_drafts(idx: AppViewIndex, author_did: str) -> Vec<PostDraft> {
+    let out: Vec<PostDraft> = []
+    let vals = idx.drafts.values_view()
+    for i in 0u64..vals.len {
+        if vals[i].author_did == author_did {
+            out.push(vals[i].clone())
+        }
+    }
+    out
+}
+
+pub fn AppViewIndex.list_bot_declarations(idx: AppViewIndex) -> Vec<BotDeclaration> {
+    idx.bot_declarations.values()
+}
+
+pub fn AppViewIndex.get_bot_declaration_by_did(idx: AppViewIndex, did: str) -> Option<BotDeclaration> {
+    let vals = idx.bot_declarations.values_view()
+    for i in 0u64..vals.len {
+        if vals[i].did == did {
+            return .Some(vals[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn AppViewIndex.list_creation_items(
+    idx: AppViewIndex,
+    author_did: Option<str>,
+    tag: Option<str>,
+) -> Vec<CreationItem> {
+    let out: Vec<CreationItem> = []
+    let tag_lower: Option<str> = match tag {
+        .Some(t) => .Some(fabushi_core.ascii_lower(t)),
+        .None => .None,
+    }
+    let vals = idx.creations.values_view()
+    for i in 0u64..vals.len {
+        let item = vals[i]
+        if author_did is .Some(adid) {
+            if item.author_did != adid { continue }
+        }
+        if tag_lower is .Some(tl) {
+            let has_tag = for ti in 0u64..item.tags.len() {
+                if fabushi_core.ascii_lower(item.tags[ti]) == tl {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !has_tag { continue }
+        }
+        out.push(item.clone())
+    }
+    out
+}
+
+pub fn AppViewIndex.get_creation_item(idx: AppViewIndex, uri: str) -> Option<CreationItem> {
+    idx.creations.get_cloned_str(uri)
+}
+
+// ============================================================================
+// 4. FeedGenEngine (`bsky_feedgen`)
+// ============================================================================
+
+@derive(std.Eq, std.Show, std.Json)
+pub enum FeedAlgorithm {
+    Chronological,
+    EngagementRanked,
+    TagFiltered { tag: str },
+    CreationsOnly,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FeedDescriptor {
+    pub uri: AtUri,
+    pub display_name: str,
+    pub description: str,
+    pub algorithm: FeedAlgorithm,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct DescribeFeedGeneratorOutput {
+    pub did: str,
+    pub feeds: Vec<str>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SkeletonFeedPost {
+    pub post_uri: str,
+    pub feed_context: Option<str>,
+    pub score: i64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FeedSkeletonOutput {
+    pub feed: Vec<SkeletonFeedPost>,
+    pub cursor: Option<str>,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum FeedInteractionKind {
+    Seen,
+    RequestLess,
+    RequestMore,
+    ClickthroughItem,
+    ClickthroughAuthor,
+    InteractionLike,
+    InteractionRepost,
+    InteractionReply,
+    InteractionQuote,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FeedInteraction {
+    pub item_uri: str,
+    pub event: FeedInteractionKind,
+    pub feed_context: Option<str>,
+    pub viewer_did: str,
+    pub created_at_ms: i64,
+}
+
+/// Custom Bluesky/ATProto Feed Generator skeleton engine with interaction feedback scoring.
+pub struct FeedGenEngine {
+    pub service_did: Did,
+    priv feeds: Map<str, FeedDescriptor>,
+    priv interactions: Vec<FeedInteraction>,
+}
+
+pub fn FeedGenEngine.new(service_did: str) -> FeedGenEngine fails { fabushi_core.FabushiError } {
+    let did = Did.parse(service_did)?
+    FeedGenEngine {
+        service_did: did,
+        feeds: Map.new<str, FeedDescriptor>(),
+        interactions: [],
+    }
+}
+
+pub fn FeedGenEngine.register_feed(mut fg: FeedGenEngine, desc: FeedDescriptor) {
+    let uri_str = desc.uri.to_string()
+    fg.feeds.insert(uri_str, desc.clone())
+}
+
+pub fn FeedGenEngine.describe_feed_generator(fg: FeedGenEngine) -> DescribeFeedGeneratorOutput {
+    let uris = fg.feeds.keys()
+    DescribeFeedGeneratorOutput {
+        did: fg.service_did.raw.clone(),
+        feeds: uris,
+    }
+}
+
+pub fn FeedGenEngine.record_interaction(mut fg: FeedGenEngine, interaction: FeedInteraction) {
+    fg.interactions.push(interaction.clone())
+}
+
+pub fn FeedGenEngine.interactions_for_item(fg: FeedGenEngine, item_uri: str) -> Vec<FeedInteraction> {
+    let out: Vec<FeedInteraction> = []
+    for i in 0u64..fg.interactions.len() {
+        if fg.interactions[i].item_uri == item_uri {
+            out.push(fg.interactions[i].clone())
+        }
+    }
+    out
+}
+
+priv fn interaction_score_for(fg: FeedGenEngine, item_uri: str) -> i64 {
+    let score: i64 = 0i64
+    for i in 0u64..fg.interactions.len() {
+        if fg.interactions[i].item_uri == item_uri {
+            let delta: i64 = match fg.interactions[i].event {
+                .RequestMore => 10i64,
+                .RequestLess => -10i64,
+                .ClickthroughItem => 2i64,
+                .ClickthroughAuthor => 3i64,
+                .InteractionLike => 4i64,
+                .InteractionRepost => 6i64,
+                .InteractionReply => 5i64,
+                .InteractionQuote => 6i64,
+                .Seen => 0i64,
+            }
+            score += delta
+        }
+    }
+    score
+}
+
+priv fn post_has_tag(p: IndexedPost, tag_lower: str) -> bool {
+    for fi in 0u64..p.facets.len() {
+        let f = p.facets[fi]
+        for k in 0u64..f.features.len() {
+            if f.features[k] is .Tag { tag } {
+                if fabushi_core.ascii_lower(tag) == tag_lower {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Computes a ranked feed skeleton (`app.bsky.feed.getFeedSkeleton`) over `appview`.
+pub fn FeedGenEngine.get_feed_skeleton(
+    fg: FeedGenEngine,
+    appview: AppViewIndex,
+    feed_uri: str,
+    viewer_did: Option<str>,
+    limit: u64,
+    cursor: Option<str>,
+) -> FeedSkeletonOutput fails { fabushi_core.FabushiError } {
+    let desc = match fg.feeds.get_cloned_str(feed_uri) {
+        .Some(d) => d,
+        .None => fail fabushi_core.FabushiError.NotFound { resource: "feed:$feed_uri" },
+    }
+    let effective_limit = if limit == 0u64 { 30u64 } else if limit > 100u64 { 100u64 } else { limit }
+    let start_offset: u64 = match cursor {
+        .None => 0u64,
+        .Some(c) => {
+            let parsed_cur: Option<u64> = try std.num.parse_u64(c)
+            match parsed_cur {
+                .Some(v) => v,
+                .None => fail fabushi_core.FabushiError.Validation { message: "Invalid feed skeleton cursor: $c" },
+            }
+        },
+    }
+
+    let candidates: Vec<SkeletonFeedPost> = []
+    match desc.algorithm {
+        .CreationsOnly => {
+            let items = appview.list_creation_items(.None, .None)
+            for i in 0u64..items.len() {
+                let it = items[i]
+                let blocked = match viewer_did {
+                    .Some(v) => appview.is_blocked(v, it.author_did) || appview.is_muted(v, it.author_did),
+                    .None => false,
+                }
+                if blocked { continue }
+                let score = it.indexed_at_ms + interaction_score_for(fg, it.uri) * 1000i64
+                candidates.push(SkeletonFeedPost {
+                    post_uri: it.uri.clone(),
+                    feed_context: .Some("creations"),
+                    score: score,
+                })
+            }
+            candidates.sort_by { a, b =>
+                if a.score > b.score { .Less }
+                else if a.score < b.score { .Greater }
+                else { std.text.cmp(a.post_uri, b.post_uri) }
+            }
+        },
+        .Chronological => {
+            let posts = appview.all_posts()
+            for i in 0u64..posts.len() {
+                let p = posts[i]
+                let blocked = match viewer_did {
+                    .Some(v) => appview.is_blocked(v, p.author_did) || appview.is_muted(v, p.author_did),
+                    .None => false,
+                }
+                if blocked { continue }
+                candidates.push(SkeletonFeedPost {
+                    post_uri: p.uri.clone(),
+                    feed_context: .Some("chronological"),
+                    score: p.created_at_ms,
+                })
+            }
+            candidates.sort_by { a, b =>
+                if a.score > b.score { .Less }
+                else if a.score < b.score { .Greater }
+                else { std.text.cmp(a.post_uri, b.post_uri) }
+            }
+        },
+        .EngagementRanked => {
+            let posts = appview.all_posts()
+            for i in 0u64..posts.len() {
+                let p = posts[i]
+                let blocked = match viewer_did {
+                    .Some(v) => appview.is_blocked(v, p.author_did) || appview.is_muted(v, p.author_did),
+                    .None => false,
+                }
+                if blocked { continue }
+                let eng: i64 = (p.like_count * 3u64 + p.repost_count * 5u64 + p.reply_count * 4u64).to_i64()
+                let boost = interaction_score_for(fg, p.uri)
+                candidates.push(SkeletonFeedPost {
+                    post_uri: p.uri.clone(),
+                    feed_context: .Some("engagement"),
+                    score: eng + boost,
+                })
+            }
+            candidates.sort_by { a, b =>
+                if a.score > b.score { .Less }
+                else if a.score < b.score { .Greater }
+                else { std.text.cmp(a.post_uri, b.post_uri) }
+            }
+        },
+        .TagFiltered { tag } => {
+            let tag_lower = fabushi_core.ascii_lower(tag)
+            let posts = appview.all_posts()
+            for i in 0u64..posts.len() {
+                let p = posts[i]
+                let blocked = match viewer_did {
+                    .Some(v) => appview.is_blocked(v, p.author_did) || appview.is_muted(v, p.author_did),
+                    .None => false,
+                }
+                if blocked || !post_has_tag(p, tag_lower) { continue }
+                candidates.push(SkeletonFeedPost {
+                    post_uri: p.uri.clone(),
+                    feed_context: .Some("tag:$tag_lower"),
+                    score: p.created_at_ms,
+                })
+            }
+            candidates.sort_by { a, b =>
+                if a.score > b.score { .Less }
+                else if a.score < b.score { .Greater }
+                else { std.text.cmp(a.post_uri, b.post_uri) }
+            }
+        },
+    }
+
+    let page: Vec<SkeletonFeedPost> = []
+    let end_idx = if start_offset < candidates.len() {
+        let end_cand = match (try std.u64.checked_add(start_offset, effective_limit)) {
+            .Ok(e) => e,
+            .Err(_) => candidates.len(),
+        }
+        if end_cand < candidates.len() { end_cand } else { candidates.len() }
+    } else {
+        candidates.len()
+    }
+    if start_offset < end_idx {
+        for i in start_offset..end_idx {
+            page.push(candidates[i].clone())
+        }
+    }
+    let next_cursor: Option<str> = if end_idx < candidates.len() {
+        .Some("$end_idx")
+    } else {
+        .None
+    }
+    FeedSkeletonOutput { feed: page, cursor: next_cursor }
+}
+
+// ============================================================================
+// 5. OzoneLabeler (`bsky_ozone` — `com.atproto.label` & `tools.ozone.moderation`)
+// ============================================================================
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SignedLabel {
+    pub ver: u64 = 1u64,
+    pub src: str,
+    pub uri: str,
+    pub cid: Option<str>,
+    pub val: str,
+    pub neg: bool = false,
+    pub cts_ms: i64,
+    pub exp_ms: Option<i64>,
+    pub sig_hex: str,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum ModerationReportReason {
+    Spam,
+    Violation,
+    Misleading,
+    Sexual,
+    Rude,
+    Other,
+    Appeal,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModerationReport {
+    pub id: u64,
+    pub reporter_did: str,
+    pub subject_uri: str,
+    pub subject_cid: Option<str>,
+    pub reason_type: ModerationReportReason,
+    pub reason: str,
+    pub created_at_ms: i64,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum ModerationActionKind {
+    Takedown,
+    ReverseTakedown,
+    Acknowledge,
+    Escalate,
+    Label,
+    Comment,
+    Tag,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ModerationEvent {
+    pub id: u64,
+    pub action: ModerationActionKind,
+    pub subject_uri: str,
+    pub subject_cid: Option<str>,
+    pub created_by_did: str,
+    pub comment: str,
+    pub create_label_vals: Vec<str>,
+    pub negate_label_vals: Vec<str>,
+    pub created_at_ms: i64,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show, std.Json)
+pub enum ReviewState {
+    Open,
+    Escalated,
+    Closed,
+    None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SubjectStatus {
+    pub subject_uri: str,
+    pub review_state: ReviewState,
+    pub takendown: bool,
+    pub appealed: bool,
+    pub active_labels: Vec<str>,
+    pub report_count: u64,
+    pub last_reviewed_at_ms: Option<i64>,
+    pub updated_at_ms: i64,
+}
+
+priv fn push_len_prefixed_str(mut buf: std.bytes.Bytes, s: str) {
+    let bs = std.bytes.of_str(s)
+    buf.push_u64_be(bs.len())
+    buf.push_bytes(bs.view_of())
+}
+
+/// Produces the canonical unsigned binary signing payload for a `SignedLabel`.
+pub fn canonical_label_bytes(label: SignedLabel) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("com.atproto.label.v1\0")
+    buf.push_u64_be(label.ver)
+    push_len_prefixed_str(mut buf, label.src)
+    push_len_prefixed_str(mut buf, label.uri)
+    match label.cid {
+        .Some(c) => {
+            buf.push_byte(1u8)
+            push_len_prefixed_str(mut buf, c)
+        },
+        .None => buf.push_byte(0u8),
+    }
+    push_len_prefixed_str(mut buf, label.val)
+    buf.push_byte(if label.neg { 1u8 } else { 0u8 })
+    buf.push_u64_be(label.cts_ms.to_u64())
+    match label.exp_ms {
+        .Some(exp) => {
+            buf.push_byte(1u8)
+            buf.push_u64_be(exp.to_u64())
+        },
+        .None => buf.push_byte(0u8),
+    }
+    buf.into_vec()
+}
+
+/// Cryptographically verifies an Ed25519 `SignedLabel` against `pubkey`.
+pub fn verify_signed_label(label: SignedLabel, pubkey: [u8; 32]) -> bool {
+    if label.sig_hex.len() != 128u64 { return false }
+    let sig_bytes = match (try std.enc.hex_decode_vec(label.sig_hex)) {
+        .Ok(bs) => bs,
+        .Err(_) => return false,
+    }
+    if sig_bytes.len() != 64u64 { return false }
+    let payload = canonical_label_bytes(label)
+    std.crypto.ed25519_verify_bytes(pubkey, payload.view_of(), sig_bytes.view_of()) == .Valid
+}
+
+/// Cryptographically verifies an Ed25519 `SignedLabel` against a 64-char hex public key.
+pub fn verify_signed_label_hex(label: SignedLabel, pubkey_hex: str) -> bool {
+    if pubkey_hex.len() != 64u64 { return false }
+    let pk_vec = match (try std.enc.hex_decode_vec(pubkey_hex)) {
+        .Ok(bs) => bs,
+        .Err(_) => return false,
+    }
+    if pk_vec.len() != 32u64 { return false }
+    let pk: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { pk[i] = pk_vec[i] }
+    verify_signed_label(label, pk)
+}
+
+/// Self-hosted Ozone moderation & cryptographic Ed25519 labeler service.
+pub struct OzoneLabeler {
+    pub labeler_did: Did,
+    priv signing_seed: [u8; 32],
+    priv pubkey: [u8; 32],
+    priv labels: Vec<SignedLabel>,
+    priv reports: Vec<ModerationReport>,
+    priv mod_events: Vec<ModerationEvent>,
+    priv statuses: Vec<SubjectStatus>,
+    priv subject_to_idx: Map<str, u64>,
+    priv next_report_id: u64,
+    priv next_event_id: u64,
+}
+
+pub fn OzoneLabeler.new(labeler_did: str, signing_seed: [u8; 32]) -> OzoneLabeler fails { fabushi_core.FabushiError } {
+    let did = Did.parse(labeler_did)?
+    let pubkey = std.crypto.ed25519_public(signing_seed)
+    OzoneLabeler {
+        labeler_did: did,
+        signing_seed: signing_seed,
+        pubkey: pubkey,
+        labels: [],
+        reports: [],
+        mod_events: [],
+        statuses: [],
+        subject_to_idx: Map.new<str, u64>(),
+        next_report_id: 1u64,
+        next_event_id: 1u64,
+    }
+}
+
+pub fn OzoneLabeler.public_key(o: OzoneLabeler) -> [u8; 32] {
+    o.pubkey
+}
+
+pub fn OzoneLabeler.public_key_hex(o: OzoneLabeler) -> str {
+    std.enc.hex_32(o.pubkey)
+}
+
+priv fn ensure_subject_status_idx(mut o: OzoneLabeler, subject_uri: str, now_ms: i64) -> u64 {
+    match o.subject_to_idx.get_cloned_str(subject_uri) {
+        .Some(idx) => idx,
+        .None => {
+            let idx = o.statuses.len()
+            o.statuses.push(SubjectStatus {
+                subject_uri: subject_uri.clone(),
+                review_state: .None,
+                takendown: false,
+                appealed: false,
+                active_labels: [],
+                report_count: 0u64,
+                last_reviewed_at_ms: .None,
+                updated_at_ms: now_ms,
+            })
+            o.subject_to_idx.insert(subject_uri.clone(), idx)
+            idx
+        },
+    }
+}
+
+/// Emits and Ed25519-signs a `com.atproto.label` record, updating subject label status.
+pub fn OzoneLabeler.emit_label(
+    mut o: OzoneLabeler,
+    uri: str,
+    cid: Option<str>,
+    val: str,
+    neg: bool,
+    cts_ms: i64,
+    exp_ms: Option<i64>,
+) -> SignedLabel fails { fabushi_core.FabushiError } {
+    if uri.is_empty() || val.is_empty() {
+        fail fabushi_core.FabushiError.Validation { message: "Label uri and val must be non-empty" }
+    }
+    let unsigned = SignedLabel {
+        ver: 1u64,
+        src: o.labeler_did.raw.clone(),
+        uri: uri.clone(),
+        cid: cid.clone(),
+        val: val.clone(),
+        neg: neg,
+        cts_ms: cts_ms,
+        exp_ms: exp_ms,
+        sig_hex: "",
+    }
+    let payload = canonical_label_bytes(unsigned)
+    let sig_arr = std.crypto.ed25519_sign_bytes(o.signing_seed, payload.view_of())
+    let sig_vec = Vec.with_capacity<u8>(64u64)
+    for i in 0u64..64u64 { sig_vec.push(sig_arr[i]) }
+    let sig_hex = std.enc.hex_str(sig_vec.view_of())
+    let signed = SignedLabel {
+        ver: unsigned.ver,
+        src: unsigned.src,
+        uri: unsigned.uri,
+        cid: unsigned.cid,
+        val: unsigned.val,
+        neg: unsigned.neg,
+        cts_ms: unsigned.cts_ms,
+        exp_ms: unsigned.exp_ms,
+        sig_hex: sig_hex,
+    }
+    o.labels.push(signed.clone())
+
+    let sidx = ensure_subject_status_idx(mut o, uri, cts_ms)
+    o.statuses[sidx].updated_at_ms = cts_ms
+    if neg {
+        o.statuses[sidx].active_labels.retain { l => l != val }
+    } else if !o.statuses[sidx].active_labels.contains(val) {
+        o.statuses[sidx].active_labels.push(val.clone())
+    }
+    signed
+}
+
+pub fn OzoneLabeler.verify_label(o: OzoneLabeler, label: SignedLabel) -> bool {
+    if label.src != o.labeler_did.raw { return false }
+    verify_signed_label(label, o.pubkey)
+}
+
+/// Files a `com.atproto.moderation.createReport` report and opens/updates subject review status.
+pub fn OzoneLabeler.create_report(
+    mut o: OzoneLabeler,
+    reporter_did: str,
+    subject_uri: str,
+    subject_cid: Option<str>,
+    reason_type: ModerationReportReason,
+    reason: str,
+    now_ms: i64,
+) -> ModerationReport {
+    let rid = o.next_report_id
+    o.next_report_id += 1u64
+    let rep = ModerationReport {
+        id: rid,
+        reporter_did: reporter_did.clone(),
+        subject_uri: subject_uri.clone(),
+        subject_cid: subject_cid.clone(),
+        reason_type: reason_type,
+        reason: reason.clone(),
+        created_at_ms: now_ms,
+    }
+    o.reports.push(rep.clone())
+
+    let sidx = ensure_subject_status_idx(mut o, subject_uri, now_ms)
+    o.statuses[sidx].report_count += 1u64
+    o.statuses[sidx].updated_at_ms = now_ms
+    if reason_type == .Appeal {
+        o.statuses[sidx].appealed = true
+        o.statuses[sidx].review_state = .Escalated
+    } else if o.statuses[sidx].review_state == .None || o.statuses[sidx].review_state == .Closed {
+        o.statuses[sidx].review_state = .Open
+    }
+    rep
+}
+
+/// Emits a `tools.ozone.moderation.emitEvent` action, signing any created or negated labels
+/// and updating the subject's `SubjectStatus`.
+pub fn OzoneLabeler.emit_moderation_event(
+    mut o: OzoneLabeler,
+    action: ModerationActionKind,
+    subject_uri: str,
+    subject_cid: Option<str>,
+    moderator_did: str,
+    comment: str,
+    create_label_vals: Vec<str>,
+    negate_label_vals: Vec<str>,
+    now_ms: i64,
+) -> (ModerationEvent, Vec<SignedLabel>) fails { fabushi_core.FabushiError } {
+    if subject_uri.is_empty() || moderator_did.is_empty() {
+        fail fabushi_core.FabushiError.Validation { message: "Moderation event requires subject_uri and moderator_did" }
+    }
+    let eid = o.next_event_id
+    o.next_event_id += 1u64
+    let ev = ModerationEvent {
+        id: eid,
+        action: action,
+        subject_uri: subject_uri.clone(),
+        subject_cid: subject_cid.clone(),
+        created_by_did: moderator_did.clone(),
+        comment: comment.clone(),
+        create_label_vals: create_label_vals.clone(),
+        negate_label_vals: negate_label_vals.clone(),
+        created_at_ms: now_ms,
+    }
+    o.mod_events.push(ev.clone())
+
+    let sidx = ensure_subject_status_idx(mut o, subject_uri, now_ms)
+    o.statuses[sidx].last_reviewed_at_ms = .Some(now_ms)
+    o.statuses[sidx].updated_at_ms = now_ms
+    match action {
+        .Takedown => {
+            o.statuses[sidx].takendown = true
+            o.statuses[sidx].review_state = .Closed
+        },
+        .ReverseTakedown => {
+            o.statuses[sidx].takendown = false
+            o.statuses[sidx].appealed = false
+            o.statuses[sidx].review_state = .Closed
+        },
+        .Acknowledge => {
+            o.statuses[sidx].review_state = .Closed
+        },
+        .Escalate => {
+            o.statuses[sidx].review_state = .Escalated
+        },
+        .Label | .Comment | .Tag => {},
+    }
+
+    let emitted_labels: Vec<SignedLabel> = []
+    for i in 0u64..create_label_vals.len() {
+        let lbl = o.emit_label(subject_uri, subject_cid, create_label_vals[i], false, now_ms, .None)?
+        emitted_labels.push(lbl)
+    }
+    for i in 0u64..negate_label_vals.len() {
+        let lbl = o.emit_label(subject_uri, subject_cid, negate_label_vals[i], true, now_ms, .None)?
+        emitted_labels.push(lbl)
+    }
+    (ev, emitted_labels)
+}
+
+/// Cryptographically approves a `app.fabushi.creation.item` by emitting a signed
+/// `creation-approved` label and recording the Ozone moderation audit event.
+pub fn OzoneLabeler.approve_creation(
+    mut o: OzoneLabeler,
+    creation_uri: str,
+    creation_cid: str,
+    moderator_did: str,
+    comment: str,
+    now_ms: i64,
+) -> (SignedLabel, ModerationEvent) fails { fabushi_core.FabushiError } {
+    let (ev, labels) = o.emit_moderation_event(
+        .Label,
+        creation_uri,
+        .Some(creation_cid.clone()),
+        moderator_did,
+        comment,
+        [LABEL_CREATION_APPROVED],
+        [],
+        now_ms,
+    )?
+    (labels[0u64].clone(), ev)
+}
+
+/// Returns `true` iff `creation_uri` has a cryptographically verified, active, non-expired,
+/// non-negated `creation-approved` label from this Ozone labeler.
+pub fn OzoneLabeler.is_creation_approved(o: OzoneLabeler, creation_uri: str, now_ms: i64) -> bool {
+    let approved = false
+    for i in 0u64..o.labels.len() {
+        let lbl = o.labels[i]
+        if lbl.uri != creation_uri || lbl.val != LABEL_CREATION_APPROVED { continue }
+        if !o.verify_label(lbl) { continue }
+        if lbl.exp_ms is .Some(exp) {
+            if now_ms >= exp { continue }
+        }
+        approved = !lbl.neg
+    }
+    approved
+}
+
+pub fn OzoneLabeler.query_labels(o: OzoneLabeler, uri_prefix: Option<str>, now_ms: i64) -> Vec<SignedLabel> {
+    let out: Vec<SignedLabel> = []
+    for i in 0u64..o.labels.len() {
+        let lbl = o.labels[i]
+        if lbl.exp_ms is .Some(exp) {
+            if now_ms >= exp { continue }
+        }
+        let matches = match uri_prefix {
+            .None => true,
+            .Some(pref) => lbl.uri.starts_with(pref),
+        }
+        if matches {
+            out.push(lbl.clone())
+        }
+    }
+    out
+}
+
+pub fn OzoneLabeler.get_subject_status(o: OzoneLabeler, subject_uri: str) -> Option<SubjectStatus> {
+    match o.subject_to_idx.get_view_str(subject_uri) {
+        .Some(idx) => .Some(o.statuses[idx].clone()),
+        .None => .None,
+    }
+}
+
+pub fn OzoneLabeler.list_moderation_events(o: OzoneLabeler, subject_uri: Option<str>) -> Vec<ModerationEvent> {
+    let out: Vec<ModerationEvent> = []
+    for i in 0u64..o.mod_events.len() {
+        let ev = o.mod_events[i]
+        let keep = match subject_uri {
+            .None => true,
+            .Some(su) => ev.subject_uri == su,
+        }
+        if keep { out.push(ev.clone()) }
+    }
+    out
+}
+
+pub fn OzoneLabeler.list_reports(o: OzoneLabeler, subject_uri: Option<str>) -> Vec<ModerationReport> {
+    let out: Vec<ModerationReport> = []
+    for i in 0u64..o.reports.len() {
+        let rep = o.reports[i]
+        let keep = match subject_uri {
+            .None => true,
+            .Some(su) => rep.subject_uri == su,
+        }
+        if keep { out.push(rep.clone()) }
+    }
+    out
+}

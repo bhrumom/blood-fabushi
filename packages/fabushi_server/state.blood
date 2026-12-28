@@ -1,0 +1,318 @@
+/// Unified server state combining `FabushiDb` (bsqlite WAL), `FastDialogIndex`,
+/// `CreditLedger`, `CommunityEngine`, `PdsRepoState`, `RelayJetstream`, `AppViewIndex`,
+/// WebRTC calls/SFU rooms, CAS media store, rate limiting, and Prometheus metrics.
+namespace fabushi_server
+
+@derive(Eq, Show, std.Json)
+pub struct ServerStartConfig {
+    pub host: str = "0.0.0.0"
+    pub port: u16 = 8080u16
+    pub db_path: str = "./data/fabushi.db"
+    pub turn_secret: str = "fabushi-dev-turn-secret-change-me"
+    pub stripe_webhook_secret: str = "whsec_fabushi_dev"
+    pub public_origin: str = "https://connect.ombhrum.com"
+    pub in_memory_db: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ServerStatusDto {
+    pub ok: bool
+    pub brand: str
+    pub version: str
+    pub protocol_version: u32
+    pub public_origin: str
+    pub zero_telegram_dc_pure: bool
+    pub zero_unsafe: bool
+    pub current_pts: i64
+    pub auth_methods: Vec<str>
+    pub capabilities: Vec<str>
+    pub providers_count: u64
+    pub worlds_count: u64
+    pub link_sub_drivers: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RegisterRequest {
+    pub username: str
+    pub display_name: str = ""
+    pub password: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LoginRequest {
+    pub username: str
+    pub password: str
+    pub device_name: str = "Fabushi Client"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AuthTokenResponse {
+    pub ok: bool
+    pub user_id: i64
+    pub username: str
+    pub display_name: str
+    pub token: str
+    pub generation: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CreateChatRequest {
+    pub title: str
+    pub kind: str = "group"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ChatRecordDto {
+    pub id: i64
+    pub title: str
+    pub kind: str
+    pub pinned: bool
+    pub archived: bool
+    pub muted: bool
+    pub boost_count: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SendMessageRequest {
+    pub text: str
+    pub reply_to_id: i64 = 0i64
+    pub ttl_seconds: i64 = 0i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MessageRecordDto {
+    pub id: i64
+    pub chat_id: i64
+    pub sender_id: i64
+    pub pts: i64
+    pub text: str
+    pub reply_to_id: i64
+    pub edited_at_ms: i64
+    pub created_at_ms: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BotCreateRequest {
+    pub username: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BotSendMessageRequest {
+    pub chat_id: i64 = 1i64
+    pub text: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BotWebhookRequest {
+    pub url: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InferenceChatRequest {
+    pub model: str = "fabushi-fast"
+    pub prompt: str = ""
+    pub estimated_credits: u64 = 10u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InferenceChatResponse {
+    pub id: str
+    pub model: str
+    pub content: str
+    pub provider: str
+    pub credits_charged: u64
+    pub pii_masked: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UpgradePlanRequest {
+    pub tier: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CreateApiKeyRequest {
+    pub label: str = "default"
+    pub scopes: str = "chat:read,chat:write,inference:run"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AtprotoCreateAccountReq {
+    pub handle: str
+    pub email: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AtprotoCreateRecordReq {
+    pub repo: str
+    pub collection: str = "app.bsky.feed.post"
+    pub text: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CommunityPostReq {
+    pub author_id: str = "u_demo"
+    pub community_slug: str = "fabushi-general"
+    pub title: str
+    pub body: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ModerationReportReq {
+    pub target_kind: str
+    pub target_id: str
+    pub reason: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CreationReq {
+    pub kind: str = "miniapp"
+    pub title: str
+    pub summary: str
+    pub price_cents: i64 = 0i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaUploadResult {
+    pub ok: bool
+    pub sha256: str
+    pub size_bytes: u64
+    pub content_type: str
+}
+
+pub struct ServerState {
+    pub cfg: ServerStartConfig
+    pub db: FabushiDb
+    pub dialog_index: fabushi_opencode.FastDialogIndex
+    pub credit_ledger: fabushi_subscription.CreditLedger
+    pub community: fabushi_community.CommunityEngine
+    pub atproto_pds: fabushi_atproto.PdsRepoState
+    pub atproto_relay: fabushi_atproto.RelayJetstream
+    pub atproto_appview: fabushi_atproto.AppViewIndex
+    pub media_blobs: std.Map<str, Vec<u8>>
+    pub media_types: std.Map<str, str>
+    pub calls: Vec<fabushi_webrtc.CallSession>
+    pub sfu_rooms: Vec<fabushi_webrtc.SfuRoom>
+    pub talk: fabushi_webrtc.TalkCoordinator
+    pub total_requests: u64 = 0u64
+    pub ws_upgrades: u64 = 0u64
+    pub bot_calls: u64 = 0u64
+    pub inference_calls: u64 = 0u64
+    pub started_at_ms: u64 = 0u64
+    pub limiter: ratelimit.AtomicLimiter
+}
+
+pub fn ServerState.new(cfg: ServerStartConfig) -> ServerState needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db: FabushiDb = if cfg.in_memory_db {
+        FabushiDb.open_memory()?
+    } else {
+        FabushiDb.open_file(cfg.db_path.clone())?
+    }
+    let now_ms: u64 = (std.sys.Clock.wall().ns / 1_000_000i64).to_u64()
+    let ledger: fabushi_subscription.CreditLedger = fabushi_subscription.CreditLedger.new(50_000_000u64)
+
+    let comm: fabushi_community.CommunityEngine = fabushi_community.CommunityEngine.new()
+    let _ = try comm.register_actor("u_demo", "fabushi", "Fabushi Founder", .Human, true, now_ms.to_i64())
+    let _ = try comm.create_community("u_demo", "fabushi-general", "Fabushi General", "Global Blood-Fabushi Community", "# Welcome to Fabushi", now_ms.to_i64())
+    let _ = try comm.create_post(
+        "fabushi-general",
+        "u_demo",
+        "Welcome to Blood-Fabushi v4.0.0-beta.1",
+        "Pure-Blood monorepo with #blood #fabushi #zero_unsafe!",
+        ["blood", "fabushi"],
+        now_ms.to_i64(),
+    )
+
+    let pds: fabushi_atproto.PdsRepoState = fabushi_atproto.PdsRepoState.new()
+    let _ = try pds.create_account(
+        "did:web:connect.ombhrum.com",
+        "fabushi.connect.ombhrum.com",
+        Option.None,
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        now_ms.to_i64(),
+    )
+
+    let lim_cfg: ratelimit.Config = ratelimit.Config {
+        rate: ratelimit.Rate.per_second(500u64),
+        burst: 1000u64,
+    }
+    let limiter: ratelimit.AtomicLimiter = ratelimit.AtomicLimiter.new(lim_cfg)
+
+    ServerState {
+        cfg: cfg.clone(),
+        db,
+        dialog_index: fabushi_opencode.FastDialogIndex.new(),
+        credit_ledger: move ledger,
+        community: move comm,
+        atproto_pds: move pds,
+        atproto_relay: fabushi_atproto.RelayJetstream.new(),
+        atproto_appview: fabushi_atproto.AppViewIndex.new(),
+        media_blobs: std.Map.new<str, Vec<u8>>(),
+        media_types: std.Map.new<str, str>(),
+        calls: [],
+        sfu_rooms: [],
+        talk: fabushi_webrtc.TalkCoordinator.new(),
+        started_at_ms: now_ms,
+        limiter: move limiter,
+    }
+}
+
+pub fn ServerState.close(move s: ServerState) needs { std.sys.Fs } {
+    s.db.close()
+}
+
+pub fn ServerState.render_prometheus_metrics(s: ServerState) -> str {
+    let reg: metrics.Registry = metrics.Registry.new()
+    let req_c: metrics.Counter = metrics.Counter.new()
+    req_c.add(s.total_requests)
+    let ws_c: metrics.Counter = metrics.Counter.new()
+    ws_c.add(s.ws_upgrades)
+    let bot_c: metrics.Counter = metrics.Counter.new()
+    bot_c.add(s.bot_calls)
+    let inf_c: metrics.Counter = metrics.Counter.new()
+    inf_c.add(s.inference_calls)
+    let _ = try reg.register_counter("fabushi_http_requests_total", "Total HTTP requests served", req_c)
+    let _ = try reg.register_counter("fabushi_ws_upgrades_total", "Total RFC 6455 WebSocket upgrades", ws_c)
+    let _ = try reg.register_counter("fabushi_bot_api_calls_total", "Total Self-Hosted Bot API calls", bot_c)
+    let _ = try reg.register_counter("fabushi_inference_calls_total", "Total Metered AI Inference calls", inf_c)
+    let buf: std.text.Builder = std.text.Builder.new()
+    reg.export_prometheus_into(mut buf)
+    let out: str = buf.finish()
+    reg.close()
+    req_c.close()
+    ws_c.close()
+    bot_c.close()
+    inf_c.close()
+    out
+}
+
+pub fn ServerState.resolve_user_from_bearer(mut s: ServerState, bearer: Option<str>) -> i64 needs { std.sys.Fs } {
+    let .Some(tok) = bearer else { return 0i64 }
+    let tok_bytes: Vec<u8> = std.bytes.of_str(tok)
+    let digest: [u8; 32] = std.crypto.sha256(tok_bytes.view_of())
+    let h: str = std.enc.hex_32(digest)
+    let rs_opt: Option<bsqlite.RowSet> = try s.db.db.query_params(
+        "SELECT user_id FROM sessions WHERE token_hash = ? AND revoked = 0",
+        [bsqlite.OwnedVal.text(h)],
+    )
+    match rs_opt {
+        .Some(rs) => if rs.len() > 0u64 { row_i64(rs, 0u64, 0u64) } else { 0i64 }
+        .None => 0i64
+    }
+}
+
+pub fn json_escape(raw: str) -> str {
+    let out: str = ""
+    let bytes: Vec<u8> = std.bytes.of_str(raw)
+    for b in bytes {
+        if b == 34u8 { out.push("\\\"") }
+        else if b == 92u8 { out.push("\\\\") }
+        else if b == 10u8 { out.push("\\n") }
+        else if b == 13u8 { out.push("\\r") }
+        else if b == 9u8 { out.push("\\t") }
+        else {
+            let one: Vec<u8> = [b]
+            out.push(std.text.from_utf8_slice(one.view_of()) ?? "")
+        }
+    }
+    out
+}
