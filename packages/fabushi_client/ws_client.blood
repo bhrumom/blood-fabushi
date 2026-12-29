@@ -1,0 +1,83 @@
+/// Real RFC 6455 WebSocket Client over Blood `pkg/http` (`http.WsConn`).
+namespace fabushi_client
+
+/// Converts an `http://` or `https://` server origin + path into `ws://` or `wss://`.
+pub fn http_to_ws_url(server_url: str, path: str) -> str {
+    let base = trim_end_slash(server_url.trim())
+    let ws_base = if base.starts_with("https://") {
+        "wss://${base[8u64..base.len()]}"
+    } else if base.starts_with("http://") {
+        "ws://${base[7u64..base.len()]}"
+    } else if base.starts_with("wss://") || base.starts_with("ws://") {
+        base
+    } else {
+        "wss://$base"
+    }
+    if path.starts_with("/") { "$ws_base$path" } else { "$ws_base/$path" }
+}
+
+/// Live RFC 6455 WebSocket client session wrapping `http.WsConn` + `WsReconnectState`.
+pub struct FabushiWsClient {
+    pub conn: http.WsConn,
+    pub state: WsReconnectState,
+    pub url: str,
+}
+
+/// Connects to `<server_url>/api/v1/ws` with optional Bearer token and client policy settings.
+pub fn FabushiWsClient.connect(
+    cfg: ClientConfig,
+    ws_path: str,
+    bearer_token: Option<str>,
+) -> FabushiWsClient
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { fabushi_core.FabushiError }
+{
+    let ws_url = http_to_ws_url(cfg.server_url, ws_path)
+    let hdrs: Vec<(str, str)> = []
+    if bearer_token is .Some(tok) && !tok.is_empty() {
+        hdrs.push(("Authorization", "Bearer $tok"))
+    }
+    let dial_cfg = http.WsDialConfig {
+        allow_insecure: cfg.allow_insecure_http,
+        allow_private_ips: cfg.allow_private_ips,
+        connect_timeout_ms: 8_000u64,
+    }
+    let conn = match try http.WsConn.connect(ws_url, hdrs.view_of(), .None, dial_cfg) {
+        .Ok(c) => c,
+        .Err(e) => fail fabushi_core.FabushiError.Network { message: "WebSocket connect failed ($ws_url): $e" },
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let st = WsReconnectState.new()
+    st.status = .Connected { since_ms: now_ms }
+    FabushiWsClient { conn: move conn, state: st, url: ws_url }
+}
+
+/// Sends a JSON text frame (e.g. ping, subscribe, typing, send_message).
+pub fn FabushiWsClient.send_json(mut ws: FabushiWsClient, json_payload: str, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { fabushi_core.FabushiError }
+{
+    let deadline = std.sys.Clock.now() + (timeout_ms * 1_000_000u64)
+    if (try ws.conn.send_text(json_payload, deadline)) is .Err(e) {
+        fail fabushi_core.FabushiError.Network { message: "WebSocket send_text failed: $e" }
+    }
+}
+
+/// Polls for the next WebSocket event up to `wait_ms` milliseconds.
+pub fn FabushiWsClient.poll_next(mut ws: FabushiWsClient, wait_ms: u64) -> Option<http.WsEvent>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { fabushi_core.FabushiError }
+{
+    let deadline = std.sys.Clock.now() + (wait_ms * 1_000_000u64)
+    match try ws.conn.next_event(deadline) {
+        .Ok(ev) => ev,
+        .Err(e) => fail fabushi_core.FabushiError.Network { message: "WebSocket poll failed: $e" },
+    }
+}
+
+/// Cleanly closes the WebSocket connection.
+pub fn FabushiWsClient.close(move ws: FabushiWsClient)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    ws.conn.close(http.WsClose.Status { code: 1000u16, reason: "client_shutdown" }, 2_000u64)
+}

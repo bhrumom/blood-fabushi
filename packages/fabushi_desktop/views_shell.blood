@@ -1,0 +1,633 @@
+/// OpenBot 3-Zone Inset-Card Native GPU Shell for `fabushi_desktop`:
+/// - Outer monochrome frame (`#181819` dark / `#F3F3F5` light)
+/// - Zone 1 (`52px` NAV_RAIL_WIDTH): monochrome `AppleAppSidebar` `PageRail` with crisp GPU vector
+///   icons, live mini UsageRings, Theme toggle, Settings, and User Avatar
+///   (also supports Simple Mode 4 >=48px accessible tabs when toggled)
+/// - Top `40px` OpenBot Chrome Strip: `←/→` history, Sidebar toggle, Conversation Header,
+///   `Cmd+K` launcher, Inspector toggle, and `#007CF7` Sign-In / Account pill
+/// - Zone 2 (`288px` CHAT_SIDEBAR_DEFAULT_WIDTH, auto-collapses <720px): real `v.field` Search,
+///   `+` New Chat, filter pills, and `62px` colored-avatar rows with plum unread badges
+/// - Zone 3 (`14px`-rounded `#1E1E1F` inset workspace card): Primary panel + optional `320px`
+///   ContextInspector drawer + `GlobalAudioPlayerBar` + Toast + Modal overlay
+/// - Zero-allocation warm-frame skeleton `draw_shell_skeleton`
+namespace fabushi_desktop
+
+pub struct DesktopPalette {
+    pub bg: ui.Color,
+    pub surface: ui.Color,
+    pub elevated: ui.Color,
+    pub border: ui.Color,
+    pub text: ui.Color,
+    pub muted: ui.Color,
+    pub accent: ui.Color,
+    pub bubble_out: ui.Color,
+    pub bubble_in: ui.Color,
+    pub danger: ui.Color,
+    pub success: ui.Color,
+    pub warning: ui.Color,
+    pub plum_bg: ui.Color,
+    pub plum_fg: ui.Color,
+    pub kit_theme: ui.tokens.Theme,
+}
+
+pub fn rgba_to_ui(c: fabushi_ui_specs.RgbaColor) -> ui.Color {
+    ui.Color.srgb(c.r, c.g, c.b, c.a.to_f32() / 255.0f32)
+}
+
+pub fn palette_from_state(s: DesktopState) -> DesktopPalette {
+    let preset = s.active_theme()
+    let t = preset.tokens
+    let swatches = fabushi_ui_specs.all_accent_swatches()
+    let accent_rgba = if s.accent_swatch_idx > 0u64 && s.accent_swatch_idx < swatches.len() {
+        swatches[s.accent_swatch_idx].color
+    } else {
+        t.accent
+    }
+    DesktopPalette {
+        bg: rgba_to_ui(t.bg),
+        surface: rgba_to_ui(t.surface),
+        elevated: rgba_to_ui(t.surface_elevated),
+        border: rgba_to_ui(t.border),
+        text: rgba_to_ui(t.text),
+        muted: rgba_to_ui(t.text_muted),
+        accent: rgba_to_ui(accent_rgba),
+        bubble_out: rgba_to_ui(t.bubble_out),
+        bubble_in: rgba_to_ui(t.bubble_in),
+        danger: rgba_to_ui(t.danger),
+        success: rgba_to_ui(t.success),
+        warning: rgba_to_ui(t.warning),
+        plum_bg: rgba_to_ui(fabushi_ui_specs.RgbaColor.from_hex_u32(fabushi_ui_specs.OPENBOT_UNREAD_PLUM_BG_HEX)),
+        plum_fg: rgba_to_ui(fabushi_ui_specs.RgbaColor.from_hex_u32(fabushi_ui_specs.OPENBOT_UNREAD_PLUM_FG_HEX)),
+        kit_theme: if preset.is_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light },
+    }
+}
+
+pub fn avatar_color_for(idx: u64) -> ui.Color {
+    let sw = fabushi_ui_specs.all_accent_swatches()
+    if sw.len() > 0u64 {
+        rgba_to_ui(sw[idx % sw.len()].color)
+    } else {
+        rgba_to_ui(fabushi_ui_specs.RgbaColor.from_hex_u32(0x007CF7u32))
+    }
+}
+
+pub fn draw_txt(mut v: ui.View<DesktopMsg>, key: str, txt: str, sz: f32, fg: ui.Color) {
+    let st = v.style(ui.Style { font: ui.Font.sized(sz, 0u8), color: .Some(fg) })
+    v.text(key, txt, st)
+}
+
+pub fn draw_hsp(mut v: ui.View<DesktopMsg>, key: str) {
+    v.spacer(key, .Fill, .Fixed { pt: 1.0f32 })
+}
+
+pub fn draw_vsp(mut v: ui.View<DesktopMsg>, key: str) {
+    v.spacer(key, .Fixed { pt: 1.0f32 }, .Fill)
+}
+
+pub fn draw_click_row(
+    mut v: ui.View<DesktopMsg>,
+    key: str,
+    b: ui.Box,
+    move msg: DesktopMsg,
+    body: (mut ui.View<DesktopMsg>) -> (),
+) {
+    v.row(key, b) { mut v =>
+        v.on_click(move msg)
+        body(mut v)
+    }
+}
+
+pub fn draw_click_col(
+    mut v: ui.View<DesktopMsg>,
+    key: str,
+    b: ui.Box,
+    move msg: DesktopMsg,
+    body: (mut ui.View<DesktopMsg>) -> (),
+) {
+    v.col(key, b) { mut v =>
+        v.on_click(move msg)
+        body(mut v)
+    }
+}
+
+pub fn draw_icon_btn(
+    mut v: ui.View<DesktopMsg>,
+    key: str,
+    icon: VectorIconKind,
+    size: f32,
+    active: bool,
+    pal: DesktopPalette,
+    move msg: DesktopMsg,
+) {
+    let bg = if active { pal.elevated } else { ui.Color.clear() }
+    let fg = if active { pal.accent } else { pal.muted }
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(pal.elevated),
+        radius: size * 0.5f32,
+        border_w: if active { 1.0f32 } else { 0.0f32 },
+        border: if active { .Some(pal.border) } else { .None },
+    })
+    draw_click_row(mut v, key, ui.Box {
+        w: .Fixed { pt: size },
+        h: .Fixed { pt: size },
+        align: .Center,
+        justify: .Center,
+        style: st,
+    }, move msg) { mut v =>
+        v.canvas_static("ic", ui.Size { w: 18.0f32, h: 18.0f32 }, |mut c: ui.canvas.Ctx| {
+            paint_vector_icon(icon, fg, mut c)
+        })
+    }
+}
+
+pub fn draw_pill_btn(
+    mut v: ui.View<DesktopMsg>,
+    key: str,
+    label: str,
+    primary: bool,
+    pal: DesktopPalette,
+    move msg: DesktopMsg,
+) {
+    let bg = if primary { pal.accent } else { pal.elevated }
+    let fg = if primary { ui.Color.srgb(255u8, 255u8, 255u8, 1.0f32) } else { pal.text }
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(if primary { ui.Color.mix_srgb(pal.accent, ui.Color.srgb(255u8, 255u8, 255u8, 1.0f32), 0.14f32) } else { pal.border }),
+        radius: 10.0f32,
+        squircle: true,
+        border_w: if primary { 0.0f32 } else { 1.0f32 },
+        border: if primary { .None } else { .Some(pal.border) },
+    })
+    draw_click_row(mut v, key, ui.Box {
+        w: .Hug,
+        h: .Fixed { pt: 30.0f32 },
+        pad: ui.Insets.xy(12.0f32, 4.0f32),
+        align: .Center,
+        justify: .Center,
+        style: st,
+    }, move msg) { mut v =>
+        draw_txt(mut v, "lbl", label, 12.0f32, fg)
+    }
+}
+
+pub fn draw_input_field(
+    mut v: ui.View<DesktopMsg>,
+    key: str,
+    placeholder: str,
+    value: str,
+    height_pt: f32,
+    pal: DesktopPalette,
+    send: (move str) -> DesktopMsg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.elevated),
+        color: .Some(pal.text),
+        caret_ink: .Some(pal.accent),
+        radius: 10.0f32,
+        border_w: 1.0f32,
+        border: .Some(pal.border),
+        pad: ui.Insets.xy(10.0f32, 4.0f32),
+    })
+    v.field(key, placeholder, value, ui.FieldSpec {
+        w: .Fill,
+        h: .Fixed { pt: height_pt },
+        font: .Some(ui.Font.sized(13.0f32, 0u8)),
+        style: st,
+    }, send)
+}
+
+// --- Zone 1: 52px OpenBot Monochrome PageRail ---
+
+priv fn draw_page_rail(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let rail_st = v.style(ui.Style { bg: .Some(pal.bg) })
+    v.col("page_rail", ui.Box {
+        w: .Fixed { pt: fabushi_ui_specs.NAV_RAIL_WIDTH },
+        h: .Fill,
+        pad: ui.Insets.xy(6.0f32, 8.0f32),
+        gap: 6.0f32,
+        align: .Center,
+        style: rail_st,
+    }) { mut v =>
+        let logo_st = v.style(ui.Style { bg: .Some(pal.accent.with_alpha(0.16f32)), radius: 12.0f32, squircle: true })
+        draw_click_row(mut v, "brand_mark", ui.Box {
+            w: .Fixed { pt: 36.0f32 },
+            h: .Fixed { pt: 36.0f32 },
+            align: .Center,
+            justify: .Center,
+            style: logo_st,
+        }, .OpenModal(.AboutFabushi)) { mut v =>
+            v.canvas_static("lotus", ui.Size { w: 20.0f32, h: 20.0f32 }, |mut c: ui.canvas.Ctx| {
+                paint_vector_icon(.Dharma, pal.accent, mut c)
+            })
+        }
+
+        if s.ux_mode is .Simple {
+            let tabs = fabushi_ui_specs.simple_primary_tabs()
+            for i in 0u64..tabs.len() {
+                if tabs.get_view(i) is .Some(spec) {
+                    let is_act = s.simple_tab == spec.tab
+                    let panel_for = ActiveWorkspacePanel.from_simple_tab(spec.tab)
+                    let t_st = v.style(ui.Style {
+                        bg: .Some(if is_act { pal.accent.with_alpha(0.18f32) } else { ui.Color.clear() }),
+                        hover_bg: .Some(pal.elevated),
+                        radius: 12.0f32,
+                    })
+                    draw_click_row(mut v, "simple_tab_${spec.id}", ui.Box {
+                        w: .Fixed { pt: 40.0f32 },
+                        h: .Fixed { pt: fabushi_ui_specs.MIN_KID_FRIENDLY_TARGET_PX },
+                        align: .Center,
+                        justify: .Center,
+                        style: t_st,
+                    }, .SelectSimpleTab(spec.tab)) { mut v =>
+                        v.canvas_static("ic", ui.Size { w: 20.0f32, h: 20.0f32 }, |mut c: ui.canvas.Ctx| {
+                            paint_vector_icon(icon_for_panel(panel_for), if is_act { pal.accent } else { pal.muted }, mut c)
+                        })
+                    }
+                }
+            }
+        } else {
+            let panels = all_workspace_panels()
+            v.scroll("pro_rail_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0f32, align: .Center }) { mut v =>
+                for i in 0u64..panels.len() {
+                    if panels.get_cloned(i) is .Some(panel) {
+                        if panel == .Settings { continue }
+                        let active = s.active_panel == panel
+                        draw_icon_btn(mut v, "pro_panel_${panel.id()}", icon_for_panel(panel), 36.0f32, active, pal, .SelectPanel(panel))
+                    }
+                }
+            }
+        }
+
+        draw_vsp(mut v, "rail_sp")
+
+        draw_click_row(mut v, "rail_usage_rings", ui.Box {
+            w: .Fixed { pt: 36.0f32 },
+            h: .Fixed { pt: 36.0f32 },
+            align: .Center,
+            justify: .Center,
+        }, .OpenModal(.BillingUsage)) { mut v =>
+            v.canvas_static("rings", ui.Size { w: 28.0f32, h: 28.0f32 }, |mut c: ui.canvas.Ctx| {
+                paint_usage_rings_ex(s.usage_5h_pct, s.usage_weekly_pct, false, pal, mut c)
+            })
+        }
+
+        draw_icon_btn(mut v, "rail_theme", .SunMoon, 34.0f32, false, pal, .CycleTheme)
+        draw_icon_btn(mut v, "pro_panel_settings", .Settings, 36.0f32, s.active_panel == .Settings, pal, .SelectPanel(.Settings))
+
+        let ux_st = v.style(ui.Style { bg: .Some(pal.elevated), radius: 8.0f32, border_w: 1.0f32, border: .Some(pal.border) })
+        draw_click_row(mut v, "rail_ux_toggle", ui.Box {
+            w: .Fixed { pt: 36.0f32 },
+            h: .Fixed { pt: 22.0f32 },
+            align: .Center,
+            justify: .Center,
+            style: ux_st,
+        }, .ToggleUxMode) { mut v =>
+            draw_txt(mut v, "ux_lbl", if s.ux_mode is .Simple { "简" } else { "Pro" }, 10.0f32, pal.muted)
+        }
+
+        let av_bg = if s.authenticated { pal.success } else { pal.accent }
+        let av_st = v.style(ui.Style { bg: .Some(av_bg), radius: 14.0f32 })
+        draw_click_row(mut v, "rail_account", ui.Box {
+            w: .Fixed { pt: 28.0f32 },
+            h: .Fixed { pt: 28.0f32 },
+            align: .Center,
+            justify: .Center,
+            style: av_st,
+        }, .OpenModal(.AuthWizard)) { mut v =>
+            let ch = if s.authenticated && s.current_display_name.len() > 0u64 {
+                s.current_display_name[0u64..s.current_display_name.floor_char_boundary(1u64)].clone()
+            } else { "我" }
+            draw_txt(mut v, "av", ch, 11.0f32, ui.Color.srgb(255u8, 255u8, 255u8, 1.0f32))
+        }
+    }
+}
+
+// --- Top 40px OpenBot Chrome Strip ---
+
+priv fn draw_top_chrome(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let chrome_st = v.style(ui.Style { bg: .Some(pal.bg) })
+    v.row("top_chrome", ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: 40.0f32 },
+        pad: ui.Insets.xy(10.0f32, 4.0f32),
+        gap: 6.0f32,
+        align: .Center,
+        style: chrome_st,
+    }) { mut v =>
+        draw_icon_btn(mut v, "nav_back", .Back, 28.0f32, false, pal, .NavBack)
+        draw_icon_btn(mut v, "nav_fwd", .Forward, 28.0f32, false, pal, .NavForward)
+        draw_icon_btn(mut v, "nav_sidebar", .Sidebar, 28.0f32, !s.sidebar_collapsed_manual, pal, .ToggleSidebarCollapsed)
+
+        let title_str = if s.active_panel == .Chats && s.selected_dialog < s.dialogs.len() {
+            s.dialogs[s.selected_dialog].title.clone()
+        } else {
+            s.active_panel.label(s.locale_zh)
+        }
+        draw_txt(mut v, "chrome_title", title_str, 14.0f32, pal.text)
+
+        if s.active_panel == .Chats {
+            let tidx = s.active_thread_index()
+            let sub = if tidx < s.threads.len() { s.threads[tidx].subtitle.clone() } else { "" }
+            if !sub.is_empty() {
+                draw_txt(mut v, "chrome_sub", "· $sub", 11.5f32, pal.muted)
+            }
+        }
+
+        draw_hsp(mut v, "chrome_sp")
+
+        if s.active_panel == .Chats {
+            draw_icon_btn(mut v, "btn_inchat_search", .Search, 28.0f32, s.in_chat_search_open, pal, .ToggleInChatSearch)
+            draw_icon_btn(mut v, "btn_call", .Calls, 28.0f32, s.call_active, pal, .OpenModal(.CallOverlay))
+            draw_icon_btn(mut v, "btn_talk", .Mic, 28.0f32, s.talk_listening, pal, .OpenModal(.TalkOrb))
+        }
+        draw_icon_btn(mut v, "btn_dharma_modal", .Dharma, 28.0f32, false, pal, .OpenModal(.MiniAppHost))
+        draw_pill_btn(mut v, "btn_cmdk", "⌘K", false, pal, .OpenModal(.CommandPalette))
+        draw_icon_btn(mut v, "btn_inspector", .Inspector, 28.0f32, s.inspector_open, pal, .ToggleInspector)
+
+        let auth_lbl = if s.authenticated {
+            "● ${s.current_display_name}"
+        } else if s.locale_zh { "登录" } else { "Sign In" }
+        draw_pill_btn(mut v, "btn_auth_pill", auth_lbl, !s.authenticated, pal, .OpenModal(.AuthWizard))
+    }
+}
+
+// --- Zone 2: 288px Chat Sidebar with Live Search, Filter Pills & 62px Avatar Rows ---
+
+priv fn draw_chat_sidebar(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let sb_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border_w: 1.0f32,
+        border: .Some(pal.border),
+    })
+    v.col("chat_sidebar", ui.Box {
+        w: .Fixed { pt: fabushi_ui_specs.CHAT_SIDEBAR_DEFAULT_WIDTH },
+        h: .Fill,
+        pad: ui.Insets.all(10.0f32),
+        gap: 8.0f32,
+        style: sb_st,
+    }) { mut v =>
+        v.row("sb_search_row", ui.Box { w: .Fill, gap: 6.0f32, align: .Center }) { mut v =>
+            draw_input_field(
+                mut v,
+                "sidebar_search_field",
+                if s.locale_zh { "搜索会话或联系人..." } else { "Search chats..." },
+                s.sidebar_search.clone(),
+                32.0f32,
+                pal,
+                { move q => DesktopMsg.SetSidebarSearch(q) },
+            )
+            draw_icon_btn(mut v, "sb_new_chat", .Plus, 32.0f32, false, pal, .OpenModal(.CreateChat))
+        }
+
+        v.row("sb_filters", ui.Box { w: .Fill, gap: 4.0f32 }) { mut v =>
+            let labels: Vec<str> = if s.locale_zh { ["全部", "未读", "AI", "频道"] } else { ["All", "Unread", "AI", "Channels"] }
+            for fi in 0u64..labels.len() {
+                let active = s.sidebar_filter_tab == fi.to_u8()
+                let fp_st = v.style(ui.Style {
+                    bg: .Some(if active { pal.accent.with_alpha(0.20f32) } else { pal.elevated }),
+                    radius: 8.0f32,
+                })
+                draw_click_row(mut v, "sf_$fi", ui.Box {
+                    w: .Hug,
+                    h: .Fixed { pt: 24.0f32 },
+                    pad: ui.Insets.xy(9.0f32, 2.0f32),
+                    align: .Center,
+                    justify: .Center,
+                    style: fp_st,
+                }, .SetSidebarFilter(fi.to_u8())) { mut v =>
+                    draw_txt(mut v, "l", labels[fi], 11.0f32, if active { pal.accent } else { pal.muted })
+                }
+            }
+        }
+
+        let q_lo = fabushi_core.ascii_lower(s.sidebar_search.trim())
+        v.scroll("sb_dialogs_scroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0f32 }) { mut v =>
+            for i in 0u64..s.dialogs.len() {
+                let d = s.dialogs[i]
+                let kind = if i < s.threads.len() { s.threads[i].kind.clone() } else { "group" }
+                if s.sidebar_filter_tab == 1u8 && d.unread_count == 0u32 { continue }
+                if s.sidebar_filter_tab == 2u8 && kind != "bot_dm" { continue }
+                if s.sidebar_filter_tab == 3u8 && kind != "channel" { continue }
+                if !q_lo.is_empty() && !fabushi_core.ascii_lower(d.title).contains(q_lo) && !fabushi_core.ascii_lower(d.preview).contains(q_lo) {
+                    continue
+                }
+                let is_sel = s.selected_dialog == i
+                let row_st = v.style(ui.Style {
+                    bg: .Some(if is_sel { pal.elevated } else { ui.Color.clear() }),
+                    hover_bg: .Some(pal.elevated.with_alpha(0.7f32)),
+                    radius: 12.0f32,
+                })
+                let initials = if i < s.threads.len() { s.threads[i].avatar_initials.clone() } else { "FB" }
+                let av_col = avatar_color_for(if i < s.threads.len() { s.threads[i].avatar_color_idx } else { i })
+                draw_click_row(mut v, "dlg_$i", ui.Box {
+                    w: .Fill,
+                    h: .Fixed { pt: fabushi_ui_specs.ROW_HEIGHT },
+                    pad: ui.Insets.xy(8.0f32, 6.0f32),
+                    gap: 10.0f32,
+                    align: .Center,
+                    style: row_st,
+                }, .SelectDialog(i)) { mut v =>
+                    let av_st = v.style(ui.Style { bg: .Some(av_col), radius: 21.0f32 })
+                    v.col("av", ui.Box { w: .Fixed { pt: 42.0f32 }, h: .Fixed { pt: 42.0f32 }, align: .Center, justify: .Center, style: av_st }) { mut v =>
+                        draw_txt(mut v, "in", initials, 13.0f32, ui.Color.srgb(255u8, 255u8, 255u8, 1.0f32))
+                    }
+                    v.col("meta", ui.Box { w: .Fill, gap: 3.0f32 }) { mut v =>
+                        v.row("top", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                            let pin_mark = if d.pinned { "📌 " } else { "" }
+                            draw_txt(mut v, "t", "${pin_mark}${d.title}", 13.0f32, pal.text)
+                            draw_hsp(mut v, "sp")
+                            if d.unread_count > 0u32 {
+                                let badge_st = v.style(ui.Style { bg: .Some(pal.plum_bg), radius: 9.0f32 })
+                                v.col("ub", ui.Box { w: .Hug, pad: ui.Insets.xy(6.0f32, 1.0f32), style: badge_st }) { mut v =>
+                                    draw_txt(mut v, "un", "${d.unread_count}", 10.0f32, pal.plum_fg)
+                                }
+                            }
+                        }
+                        let pv = if d.preview.len() > 36u64 {
+                            "${d.preview[0u64..d.preview.floor_char_boundary(36u64)]}..."
+                        } else { d.preview.clone() }
+                        draw_txt(mut v, "pv", pv, 11.5f32, pal.muted)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- Unified 320px Right Context Inspector Drawer ---
+
+priv fn draw_context_inspector(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let dr_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        border_w: 1.0f32,
+        border: .Some(pal.border),
+    })
+    v.col("context_inspector", ui.Box {
+        w: .Fixed { pt: fabushi_ui_specs.CONTEXT_INSPECTOR_DRAWER_WIDTH },
+        h: .Fill,
+        pad: ui.Insets.all(12.0f32),
+        gap: 10.0f32,
+        style: dr_st,
+    }) { mut v =>
+        v.row("ins_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+            draw_txt(mut v, "it", if s.locale_zh { "会话与上下文检查器" } else { "Context Inspector" }, 13.5f32, pal.text)
+            draw_hsp(mut v, "sp")
+            draw_icon_btn(mut v, "ins_close", .Close, 26.0f32, false, pal, .ToggleInspector)
+        }
+        v.row("ins_tabs", ui.Box { w: .Fill, gap: 4.0f32 }) { mut v =>
+            let tabs: Vec<str> = if s.locale_zh { ["详情", "AI 上下文", "快捷操作"] } else { ["Info", "AI Context", "Actions"] }
+            for ti in 0u64..tabs.len() {
+                draw_pill_btn(mut v, "it_$ti", tabs[ti], s.side_panel_tab == ti.to_u8(), pal, .SelectSidePanelTab(ti.to_u8()))
+            }
+        }
+        let card_st = v.style(ui.Style { bg: .Some(pal.elevated), radius: 12.0f32, border_w: 1.0f32, border: .Some(pal.border) })
+        if s.side_panel_tab == 0u8 {
+            v.col("info_card", ui.Box { w: .Fill, pad: ui.Insets.all(12.0f32), gap: 6.0f32, style: card_st }) { mut v =>
+                let title = if s.selected_dialog < s.dialogs.len() { s.dialogs[s.selected_dialog].title.clone() } else { "Fabushi" }
+                draw_txt(mut v, "t", title, 14.0f32, pal.text)
+                draw_txt(mut v, "s", "服务器：${s.server_origin}", 11.5f32, pal.muted)
+                draw_txt(mut v, "m", "消息数：${s.active_messages_count()} · E2EE Double Ratchet Ready", 11.5f32, pal.muted)
+                v.row("acts", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+                    draw_pill_btn(mut v, "ins_pin", if s.locale_zh { "置顶/取消" } else { "Pin" }, false, pal, .TogglePinActiveDialog)
+                    draw_pill_btn(mut v, "ins_poll", if s.locale_zh { "发起投票" } else { "New Poll" }, false, pal, .OpenModal(.NewPoll))
+                }
+            }
+        } else if s.side_panel_tab == 1u8 {
+            v.col("ai_card", ui.Box { w: .Fill, pad: ui.Insets.all(12.0f32), gap: 6.0f32, style: card_st }) { mut v =>
+                let presets = fabushi_harness.builtin_provider_presets()
+                let pname = if s.provider_idx < presets.len() { presets[s.provider_idx].display_name.clone() } else { "OpenAI" }
+                draw_txt(mut v, "p", "当前模型厂商：$pname (${s.provider_model})", 12.5f32, pal.text)
+                draw_txt(mut v, "k", "密钥状态：${if s.provider_api_key.is_empty() { "未配置" } else { "已配置 ✓" }}", 11.5f32, pal.muted)
+                draw_txt(mut v, "mem", "三层持久记忆：${s.memory_engine.facts.len()} 条 · 技能：${s.loaded_skills.len()} 个", 11.5f32, pal.muted)
+                draw_pill_btn(mut v, "ins_cfg_ai", if s.locale_zh { "配置 AI 厂商" } else { "Configure AI" }, true, pal, .SelectPanel(.Agents))
+            }
+        } else {
+            v.col("act_card", ui.Box { w: .Fill, pad: ui.Insets.all(12.0f32), gap: 6.0f32, style: card_st }) { mut v =>
+                draw_pill_btn(mut v, "qa_sync", if s.locale_zh { "同步服务器消息" } else { "Sync Server" }, true, pal, .TriggerServerSync)
+                draw_pill_btn(mut v, "qa_3d", if s.locale_zh { "打开 3D 世界" } else { "Open 3D Worlds" }, false, pal, .SelectPanel(.Scenes))
+                draw_pill_btn(mut v, "qa_dharma", if s.locale_zh { "全球法布施共修" } else { "Global Dharma" }, false, pal, .OpenModal(.MiniAppHost))
+                draw_pill_btn(mut v, "qa_cua", if s.locale_zh { "CUA 3.0 监护窗" } else { "CUA Supervisor" }, false, pal, .OpenModal(.CuaPip))
+            }
+        }
+    }
+}
+
+priv fn draw_audio_bar(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    if !s.audio_playing { return }
+    let bar_st = v.style(ui.Style { bg: .Some(pal.elevated), border_w: 1.0f32, border: .Some(pal.border) })
+    v.row("global_audio_bar", ui.Box {
+        w: .Fill,
+        h: .Fixed { pt: 36.0f32 },
+        pad: ui.Insets.xy(14.0f32, 4.0f32),
+        gap: 10.0f32,
+        align: .Center,
+        style: bar_st,
+    }) { mut v =>
+        draw_icon_btn(mut v, "audio_toggle", .Pause, 26.0f32, true, pal, .ToggleAudioBar)
+        draw_txt(mut v, "audio_t", "🪷 正在播放：${s.audio_title}", 12.0f32, pal.text)
+        draw_hsp(mut v, "sp")
+        draw_pill_btn(mut v, "audio_next", if s.locale_zh { "下一部经典" } else { "Next Sutra" }, false, pal, .NextDharmaSutra)
+    }
+}
+
+// --- Master Desktop View Entrypoint ---
+
+pub fn draw_desktop(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let pal = palette_from_state(s)
+    let plan = s.layout_plan()
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg) })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.on_key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, .OpenModal(.CommandPalette))
+        v.on_key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { ctrl: true }, .OpenModal(.CommandPalette))
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, .CloseModal)
+
+        v.row("shell_zones", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if plan.nav_rail_width > 0.0f32 {
+                draw_page_rail(s, pal, mut v)
+            }
+
+            v.col("workspace_outer", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0f32, top: 0.0f32, right: 8.0f32, bottom: 8.0f32 } }) { mut v =>
+                draw_top_chrome(s, pal, mut v)
+
+                let card_st = v.style(ui.Style {
+                    bg: .Some(pal.surface),
+                    radius: fabushi_ui_specs.OPENBOT_INSET_RADIUS_PX,
+                    squircle: true,
+                    border_w: 1.0f32,
+                    border: .Some(pal.border),
+                    clip_children: true,
+                })
+                v.row("inset_workspace", ui.Box { w: .Fill, h: .Fill, style: card_st }) { mut v =>
+                    if !plan.sidebar_collapsed && s.active_panel == .Chats {
+                        draw_chat_sidebar(s, pal, mut v)
+                    }
+
+                    v.col("primary_canvas", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        if s.friendly_error is .Some(err) {
+                            let eb_st = v.style(ui.Style { bg: .Some(pal.danger.with_alpha(0.16f32)), border_w: 1.0f32, border: .Some(pal.danger) })
+                            v.row("friendly_err", ui.Box { w: .Fill, pad: ui.Insets.xy(12.0f32, 6.0f32), gap: 8.0f32, align: .Center, style: eb_st }) { mut v =>
+                                draw_txt(mut v, "em", err.title(s.lang_id()), 12.0f32, pal.text)
+                                draw_hsp(mut v, "sp")
+                                draw_pill_btn(mut v, "ed", if s.locale_zh { "知道了" } else { "Dismiss" }, false, pal, .DismissError)
+                            }
+                        }
+
+                        v.col("panel_body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                            match s.active_panel {
+                                .Chats => draw_chats_panel(s, pal, mut v),
+                                .Settings => draw_settings_panel(s, pal, mut v),
+                                .Scenes => draw_scenes_panel(s, pal, mut v),
+                                .Agents => draw_agents_panel(s, pal, mut v),
+                                .Community => draw_community_panel(s, pal, mut v),
+                                .Calls => draw_calls_panel(s, pal, mut v),
+                                .TaskCenter => draw_task_center_panel(s, pal, mut v),
+                                .McpTools => draw_mcp_tools_panel(s, pal, mut v),
+                                .Browser => draw_browser_panel(s, pal, mut v),
+                                .WorkspaceIde => draw_workspace_ide_panel(s, pal, mut v),
+                                .RemoteComputers => draw_remote_panel(s, pal, mut v),
+                                .OpenBot => draw_openbot_panel(s, pal, mut v),
+                                .ContentHub => draw_content_hub_panel(s, pal, mut v),
+                            }
+                        }
+
+                        draw_audio_bar(s, pal, mut v)
+
+                        if !s.toast_message.is_empty() {
+                            let tst = v.style(ui.Style { bg: .Some(pal.elevated), border_w: 1.0f32, border: .Some(pal.accent) })
+                            v.row("toast_bar", ui.Box { w: .Fill, pad: ui.Insets.xy(12.0f32, 6.0f32), align: .Center, style: tst }) { mut v =>
+                                draw_txt(mut v, "tm", s.toast_message.clone(), 12.0f32, pal.text)
+                                draw_hsp(mut v, "sp")
+                                draw_icon_btn(mut v, "toast_x", .Close, 22.0f32, false, pal, .DismissToast)
+                            }
+                        }
+                    }
+
+                    if plan.inspector_width > 0.0f32 {
+                        draw_context_inspector(s, pal, mut v)
+                    }
+                }
+            }
+        }
+
+        if s.active_modal.is_open() {
+            draw_modal_overlay(s, pal, mut v)
+        }
+    }
+}
+
+/// Zero-allocation warm-frame shell skeleton verified by `desktop_tests.blood` and `--headless-probe`.
+pub fn draw_shell_skeleton(s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    let bg = ui.Color.srgb(24u8, 24u8, 25u8, 1.0f32)
+    let surface = ui.Color.srgb(30u8, 30u8, 31u8, 1.0f32)
+    let st_bg = v.style(ui.Style { bg: .Some(bg) })
+    let st_sf = v.style(ui.Style { bg: .Some(surface), radius: 14.0f32 })
+    v.row("sk_root", ui.Box { w: .Fill, h: .Fill, style: st_bg }) { mut v =>
+        v.col("sk_rail", ui.Box { w: .Fixed { pt: fabushi_ui_specs.NAV_RAIL_WIDTH }, h: .Fill }) { _ => }
+        if s.window_w >= fabushi_ui_specs.SHELL_NARROW_BREAKPOINT_PX {
+            v.col("sk_sidebar", ui.Box { w: .Fixed { pt: fabushi_ui_specs.CHAT_SIDEBAR_DEFAULT_WIDTH }, h: .Fill, style: st_sf }) { _ => }
+        }
+        v.col("sk_canvas", ui.Box { w: .Fill, h: .Fill, style: st_sf }) { _ => }
+    }
+}

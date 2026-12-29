@@ -1,0 +1,190 @@
+/// Durable local SQLite WAL cache (`bsqlite`) & session persistence for Fabushi clients.
+/// Persists cached chats, messages, drafts, outbox entries, and active session credentials.
+namespace fabushi_client
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct PersistedSession {
+    pub server_url: str = fabushi_core.DEFAULT_SERVER_URL,
+    pub user_id: i64 = 0i64,
+    pub username: str = "",
+    pub display_name: str = "",
+    pub token: str = "",
+    pub last_pts: i64 = 0i64,
+}
+
+/// Loads saved session credentials from `<dir>/session.json`.
+pub fn load_session_from(dir: str) -> Option<PersistedSession> needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text("$dir/session.json")
+    let .Some(raw) = raw_opt else { return .None }
+    let dec: Option<PersistedSession> = try std.json.decode<PersistedSession>(raw)
+    dec
+}
+
+/// Persists session credentials to `<dir>/session.json`.
+pub fn save_session_to(dir: str, sess: PersistedSession) needs { std.sys.Fs } fails { fabushi_core.FabushiError } {
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) {
+        fail fabushi_core.FabushiError.Database { message: "Failed to create session dir $dir: $e" }
+    }
+    if (try std.sys.write_text("$dir/session.json", std.json.encode(sess))) is .Err(e) {
+        fail fabushi_core.FabushiError.Database { message: "Failed to save session.json: $e" }
+    }
+}
+
+/// Clears saved session credentials from `<dir>/session.json`.
+pub fn clear_session_in(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove("$dir/session.json")
+}
+
+/// Local SQLite 3 WAL cache storing chats, messages, drafts, and optimistic outbox entries.
+pub struct ClientCacheDb {
+    pub db: bsqlite.Database,
+    pub path: str,
+}
+
+pub fn ClientCacheDb.open_file(path: str) -> ClientCacheDb needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let c = ClientCacheDb { db, path: path.clone() }
+    match try {
+        let _ = c.db.exec("PRAGMA journal_mode = WAL")?
+        c.migrate()?
+    } {
+        .Ok(_) => c,
+        .Err(e) => {
+            c.close()
+            fail e
+        },
+    }
+}
+
+pub fn ClientCacheDb.open_memory() -> ClientCacheDb needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let c = ClientCacheDb { db, path: ":memory:" }
+    match try c.migrate() {
+        .Ok(_) => c,
+        .Err(e) => {
+            c.close()
+            fail e
+        },
+    }
+}
+
+priv fn ClientCacheDb.migrate(mut c: ClientCacheDb) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    c.db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let _ = c.db.exec("CREATE TABLE IF NOT EXISTS cached_chats (id INTEGER PRIMARY KEY, title TEXT NOT NULL, kind TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, muted INTEGER NOT NULL DEFAULT 0, boost_count INTEGER NOT NULL DEFAULT 0)")?
+    let _ = c.db.exec("CREATE TABLE IF NOT EXISTS cached_messages (id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, sender_id INTEGER NOT NULL, pts INTEGER NOT NULL, text TEXT NOT NULL, reply_to_id INTEGER NOT NULL DEFAULT 0, edited_at_ms INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL)")?
+    let _ = c.db.exec("CREATE TABLE IF NOT EXISTS cached_drafts (chat_id INTEGER PRIMARY KEY, draft_text TEXT NOT NULL, updated_at_ms INTEGER NOT NULL)")?
+}
+
+pub fn ClientCacheDb.upsert_chat(mut c: ClientCacheDb, chat: ApiChatItem) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    c.db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let _ = c.db.exec_params(
+        "INSERT OR REPLACE INTO cached_chats (id, title, kind, pinned, archived, muted, boost_count) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.Int(chat.id),
+            bsqlite.OwnedVal.text(chat.title.clone()),
+            bsqlite.OwnedVal.text(chat.kind.clone()),
+            bsqlite.OwnedVal.Int(if chat.pinned { 1i64 } else { 0i64 }),
+            bsqlite.OwnedVal.Int(if chat.archived { 1i64 } else { 0i64 }),
+            bsqlite.OwnedVal.Int(if chat.muted { 1i64 } else { 0i64 }),
+            bsqlite.OwnedVal.Int(chat.boost_count),
+        ],
+    )?
+}
+
+pub fn ClientCacheDb.load_chats(mut c: ClientCacheDb) -> Vec<ApiChatItem> needs { std.sys.Fs } {
+    let out: Vec<ApiChatItem> = []
+    let rs_opt: Option<bsqlite.RowSet> = try c.db.query("SELECT id, title, kind, pinned, archived, muted, boost_count FROM cached_chats ORDER BY pinned DESC, id ASC")
+    let .Some(rs) = rs_opt else { return out }
+    for i in 0u64..rs.len() {
+        out.push(ApiChatItem {
+            id: cell_i64(rs, i, 0u64),
+            title: cell_str(rs, i, 1u64),
+            kind: cell_str(rs, i, 2u64),
+            pinned: cell_i64(rs, i, 3u64) != 0i64,
+            archived: cell_i64(rs, i, 4u64) != 0i64,
+            muted: cell_i64(rs, i, 5u64) != 0i64,
+            boost_count: cell_i64(rs, i, 6u64),
+        })
+    }
+    out
+}
+
+pub fn ClientCacheDb.upsert_message(mut c: ClientCacheDb, msg: ApiMessageItem) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    c.db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let _ = c.db.exec_params(
+        "INSERT OR REPLACE INTO cached_messages (id, chat_id, sender_id, pts, text, reply_to_id, edited_at_ms, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.Int(msg.id),
+            bsqlite.OwnedVal.Int(msg.chat_id),
+            bsqlite.OwnedVal.Int(msg.sender_id),
+            bsqlite.OwnedVal.Int(msg.pts),
+            bsqlite.OwnedVal.text(msg.text.clone()),
+            bsqlite.OwnedVal.Int(msg.reply_to_id),
+            bsqlite.OwnedVal.Int(msg.edited_at_ms),
+            bsqlite.OwnedVal.Int(msg.created_at_ms),
+        ],
+    )?
+}
+
+pub fn ClientCacheDb.load_messages(mut c: ClientCacheDb, chat_id: i64) -> Vec<ApiMessageItem> needs { std.sys.Fs } {
+    let out: Vec<ApiMessageItem> = []
+    let rs_opt: Option<bsqlite.RowSet> = try c.db.query_params(
+        "SELECT id, chat_id, sender_id, pts, text, reply_to_id, edited_at_ms, created_at_ms FROM cached_messages WHERE chat_id = ? ORDER BY id ASC LIMIT 200",
+        [bsqlite.OwnedVal.Int(chat_id)],
+    )
+    let .Some(rs) = rs_opt else { return out }
+    for i in 0u64..rs.len() {
+        out.push(ApiMessageItem {
+            id: cell_i64(rs, i, 0u64),
+            chat_id: cell_i64(rs, i, 1u64),
+            sender_id: cell_i64(rs, i, 2u64),
+            pts: cell_i64(rs, i, 3u64),
+            text: cell_str(rs, i, 4u64),
+            reply_to_id: cell_i64(rs, i, 5u64),
+            edited_at_ms: cell_i64(rs, i, 6u64),
+            created_at_ms: cell_i64(rs, i, 7u64),
+        })
+    }
+    out
+}
+
+pub fn ClientCacheDb.save_draft(mut c: ClientCacheDb, chat_id: i64, draft_text: str) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    c.db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let _ = c.db.exec_params(
+        "INSERT OR REPLACE INTO cached_drafts (chat_id, draft_text, updated_at_ms) VALUES (?, ?, ?)",
+        [bsqlite.OwnedVal.Int(chat_id), bsqlite.OwnedVal.text(draft_text), bsqlite.OwnedVal.Int(now_ms)],
+    )?
+}
+
+pub fn ClientCacheDb.load_draft(mut c: ClientCacheDb, chat_id: i64) -> str needs { std.sys.Fs } {
+    let rs_opt: Option<bsqlite.RowSet> = try c.db.query_params(
+        "SELECT draft_text FROM cached_drafts WHERE chat_id = ?",
+        [bsqlite.OwnedVal.Int(chat_id)],
+    )
+    match rs_opt {
+        .Some(rs) => if rs.len() > 0u64 { cell_str(rs, 0u64, 0u64) } else { "" },
+        .None => "",
+    }
+}
+
+pub fn ClientCacheDb.close(move c: ClientCacheDb) needs { std.sys.Fs } {
+    c.db.close()
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rs.cell(row, col) {
+        .Some(.Int(v)) => v,
+        _ => 0i64,
+    }
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rs.cell(row, col) {
+        .Some(.Text(bytes)) => std.text.from_utf8_slice(bytes.view_of()) ?? "",
+        .Some(.Int(v)) => "$v",
+        _ => "",
+    }
+}

@@ -362,10 +362,67 @@ pub fn RemoteDaemonState.exec_cua(
     }
 }
 
+priv fn detect_runtime_os() -> str {
+    if std.os.macos() { "macos" }
+    else if std.os.windows() { "windows" }
+    else { "linux" }
+}
+
+priv fn resolve_workspace_path(root: str, rel: str) -> str {
+    let base: str = if (root.ends_with("/") || root.ends_with("\\")) && root.len() > 1u64 {
+        root[0u64..(root.len() - 1u64)].clone()
+    } else {
+        root.clone()
+    }
+    "${base}/${rel}"
+}
+
+priv fn ensure_parent_dirs(full_path: str) needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(full_path)
+    let last_slash: Option<u64> = .None
+    for i in 0u64..bytes.len() {
+        if bytes[i] == 47u8 || bytes[i] == 92u8 { last_slash = .Some(i) }
+    }
+    if last_slash is .Some(pos) && pos > 0u64 {
+        let parent = full_path[0u64..pos].clone()
+        let _ = try std.sys.Fs.make_dir_all(parent)
+    }
+}
+
+priv fn exec_confined_pty_cmd(workspace_root: str, cmd_line: str) -> (bool, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let clean = cmd_line.trim()
+    if clean.is_empty() {
+        return (true, "")
+    }
+    if fabushi_harness.match_builtin_danger_rule(clean) is .Some(rule) {
+        return (false, "Blocked by danger rule: ${rule}")
+    }
+    let _ = try std.sys.Fs.make_dir_all(workspace_root)
+    let cmd = std.sys.shell_command(clean)
+    if !workspace_root.trim().is_empty() {
+        std.sys.in_dir(mut cmd, workspace_root)
+    }
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => {
+            let combined: str = if out.stderr.is_empty() {
+                out.stdout
+            } else if out.stdout.is_empty() {
+                "[stderr] ${out.stderr}"
+            } else {
+                "${out.stdout}\n[stderr] ${out.stderr}"
+            }
+            let bounded = fabushi_harness.bound_tool_output(combined, "remote_pty")
+            (!out.timed_out, bounded.text)
+        },
+        .Err(e) => (false, "PTY exec error: ${e}"),
+    }
+}
+
 pub fn RemoteDaemonState.upload_chunk(
     mut s: RemoteDaemonState,
     req: FileChunkUploadRequest,
-) -> FileChunkUploadResponse {
+) -> FileChunkUploadResponse needs { std.sys.Fs } {
     if !fabushi_policy.validate_confined_relative_path(req.rel_path).is_allowed() {
         return FileChunkUploadResponse {
             ok: false,
@@ -395,9 +452,19 @@ pub fn RemoteDaemonState.upload_chunk(
             sha256_hex: "",
         }
     }
+    let full_path = resolve_workspace_path(s.cfg.workspace_root, req.rel_path)
     let existing: Vec<u8> = match s.staged_files.get_view(req.rel_path) {
-        .Some(v) => v.to_owned()
-        .None => []
+        .Some(v) => v.to_owned(),
+        .None => {
+            if req.offset > 0u64 {
+                match try std.sys.Fs.read(full_path) {
+                    .Ok(disk_bytes) => disk_bytes,
+                    .Err(_) => [],
+                }
+            } else {
+                []
+            }
+        },
     }
     if req.offset != existing.len() {
         return FileChunkUploadResponse {
@@ -424,6 +491,8 @@ pub fn RemoteDaemonState.upload_chunk(
             sha256_hex: hex_digest,
         }
     }
+    ensure_parent_dirs(full_path)
+    let _ = try std.sys.Fs.write(full_path, existing.clone())
     let _ = s.staged_files.insert(req.rel_path.clone(), move existing)
     FileChunkUploadResponse {
         ok: true,
@@ -437,7 +506,7 @@ pub fn RemoteDaemonState.upload_chunk(
 pub fn RemoteDaemonState.inspect_teleport(
     s: RemoteDaemonState,
     req: TeleportInspectRequest,
-) -> TeleportInspectResponse {
+) -> TeleportInspectResponse needs { std.sys.Fs } {
     let rejected: Vec<str> = []
     let overwrites: Vec<str> = []
     let safe_count: u64 = 0u64
@@ -446,7 +515,12 @@ pub fn RemoteDaemonState.inspect_teleport(
             rejected.push(p.clone())
         } else {
             safe_count += 1u64
-            if s.staged_files.contains(p) {
+            let full_path = resolve_workspace_path(s.cfg.workspace_root, p)
+            let on_disk = match try std.sys.Fs.exists(full_path) {
+                .Ok(ex) => ex,
+                .Err(_) => false,
+            }
+            if s.staged_files.contains(p) || on_disk {
                 overwrites.push(p.clone())
             }
         }
@@ -463,14 +537,21 @@ pub fn RemoteDaemonState.inspect_teleport(
 pub fn RemoteDaemonState.import_teleport(
     mut s: RemoteDaemonState,
     req: TeleportImportRequest,
-) -> (bool, str) {
+) -> (bool, str) needs { std.sys.Fs } {
     if !fabushi_policy.validate_confined_relative_path(req.rel_path).is_allowed() {
         return (false, "Path confinement violation")
     }
-    if s.staged_files.contains(req.rel_path) && !req.overwrite_approved {
+    let full_path = resolve_workspace_path(s.cfg.workspace_root, req.rel_path)
+    let on_disk = match try std.sys.Fs.exists(full_path) {
+        .Ok(ex) => ex,
+        .Err(_) => false,
+    }
+    if (s.staged_files.contains(req.rel_path) || on_disk) && !req.overwrite_approved {
         return (false, "Destination already exists; explicit overwrite approval required")
     }
     let bytes: Vec<u8> = std.bytes.of_str(req.content)
+    ensure_parent_dirs(full_path)
+    let _ = try std.sys.Fs.write(full_path, bytes.clone())
     let _ = s.staged_files.insert(req.rel_path.clone(), move bytes)
     (true, "imported")
 }
@@ -484,7 +565,7 @@ pub fn handle_daemon_state_request(
     mut s: RemoteDaemonState,
     mut req: http.Request,
     now_ms: u64,
-) -> http.Response {
+) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     if http.unmatched_response(req) is .Some(ans) {
         return ans
     }
@@ -510,7 +591,7 @@ pub fn handle_daemon_state_request(
         2u32 => http.Response.json(200u16, GuestCapabilitiesDto {
             version: fabushi_core.APP_VERSION,
             mode: s.cfg.mode,
-            os: "linux",
+            os: detect_runtime_os(),
             screen_width: s.cfg.screen_width,
             screen_height: s.cfg.screen_height,
             cua_freefall: true,
@@ -595,9 +676,16 @@ pub fn handle_daemon_state_request(
                 return http.Response.error_json(400u16, "invalid_path", "Unsafe path")
             }
             match s.staged_files.get_view(rel) {
-                .None => http.Response.error_json(404u16, "not_found", "File not found"),
                 .Some(bytes) => http.Response.bytes(200u16, bytes.to_owned())
                     .with_content_type("application/octet-stream"),
+                .None => {
+                    let full_path = resolve_workspace_path(s.cfg.workspace_root, rel)
+                    match try std.sys.Fs.read(full_path) {
+                        .Ok(disk_bytes) => http.Response.bytes(200u16, move disk_bytes)
+                            .with_content_type("application/octet-stream"),
+                        .Err(_) => http.Response.error_json(404u16, "not_found", "File not found"),
+                    }
+                },
             }
         },
         12u32 => {
@@ -641,26 +729,42 @@ pub fn handle_daemon_state_request(
             http.Response.text(200u16, r#"{"rotated":true}"#).with_content_type("application/json")
         },
         15u32 => {
+            if s.kill_switch || s.arbiter is .KillSwitched {
+                return http.Response.error_json(409u16, "kill_switch", "KillSwitch engaged; PTY spawn refused")
+            }
             let body_str: str = std.text.from_utf8_slice(req.body_bytes()) ?? ""
             let parsed: Option<PtySpawnRequest> = try std.json.decode<PtySpawnRequest>(body_str)
             let .Some(sp) = parsed else {
                 return http.Response.error_json(400u16, "invalid_json", "Invalid PtySpawnRequest")
             }
+            let cmd_clean = sp.command.trim()
+            if fabushi_harness.match_builtin_danger_rule(cmd_clean) is .Some(rule) {
+                return http.Response.error_json(403u16, "danger_blocked", "Blocked by danger rule: ${rule}")
+            }
             let id: u64 = s.next_pty_id
             s.next_pty_id += 1u64
+            let init_out: str = "fabushi-pty[${id}] cwd=${s.cfg.workspace_root}\n"
+            let is_shell_name = cmd_clean.is_empty() || cmd_clean == "sh" || cmd_clean == "bash" || cmd_clean == "zsh" || cmd_clean == "/bin/sh" || cmd_clean == "/bin/bash"
+            if !is_shell_name {
+                let (_, ran_out) = exec_confined_pty_cmd(s.cfg.workspace_root, cmd_clean)
+                init_out.push(ran_out)
+            }
             let rec: PtySessionRecord = PtySessionRecord {
                 session_id: id,
                 command: sp.command,
                 cols: sp.cols,
                 rows: sp.rows,
                 running: true,
-                output_buffer: "fabushi-pty[${id}] ready\n",
+                output_buffer: init_out,
             }
             s.pty_sessions.push(rec.clone())
             http.Response.json(201u16, rec)
         },
         16u32 => http.Response.json(200u16, s.pty_sessions.clone()),
         17u32 => {
+            if s.kill_switch || s.arbiter is .KillSwitched {
+                return http.Response.error_json(409u16, "kill_switch", "KillSwitch engaged; PTY execution refused")
+            }
             let id_str: str = req.param(0u64) ?? "0"
             let id: u64 = std.num.parse_u64(id_str) ?? 0u64
             let body_str: str = std.text.from_utf8_slice(req.body_bytes()) ?? ""
@@ -668,9 +772,18 @@ pub fn handle_daemon_state_request(
             let .Some(wr) = parsed else {
                 return http.Response.error_json(400u16, "invalid_json", "Invalid PtyWriteRequest")
             }
+            let cmd_clean = wr.input.trim()
+            if fabushi_harness.match_builtin_danger_rule(cmd_clean) is .Some(rule) {
+                return http.Response.error_json(403u16, "danger_blocked", "Blocked by danger rule: ${rule}")
+            }
             for i in 0u64..s.pty_sessions.len() {
                 if s.pty_sessions[i].session_id == id {
-                    s.pty_sessions[i].output_buffer.push(wr.input)
+                    let (_, ran_out) = exec_confined_pty_cmd(s.cfg.workspace_root, cmd_clean)
+                    s.pty_sessions[i].output_buffer.push("$ ${cmd_clean}\n")
+                    s.pty_sessions[i].output_buffer.push(ran_out)
+                    if !ran_out.ends_with("\n") && !ran_out.is_empty() {
+                        s.pty_sessions[i].output_buffer.push("\n")
+                    }
                     return http.Response.json(200u16, s.pty_sessions[i].clone())
                 }
             }

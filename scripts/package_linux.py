@@ -85,6 +85,9 @@ def build_tarball(bin_dir: Path, repo_root: Path, out_tar: Path, version: str, a
         deploy_src = repo_root / "deploy"
         if deploy_src.is_dir():
             shutil.copytree(deploy_src, stage / "deploy")
+        assets_src = repo_root / "assets"
+        if assets_src.is_dir():
+            shutil.copytree(assets_src, stage / "assets")
 
         if out_tar.exists():
             out_tar.unlink()
@@ -103,9 +106,10 @@ def build_deb(bin_dir: Path, repo_root: Path, out_deb: Path, version: str, deb_a
         icon_png_dir = root / "usr" / "share" / "icons" / "hicolor" / "512x512" / "apps"
         icon_svg_dir = root / "usr" / "share" / "icons" / "hicolor" / "scalable" / "apps"
         doc_dir = root / "usr" / "share" / "doc" / "blood-fabushi"
+        share_fabushi_dir = root / "usr" / "share" / "fabushi"
         systemd_dir = root / "lib" / "systemd" / "system"
 
-        for d in (debian, usr_bin, apps_dir, icon_png_dir, icon_svg_dir, doc_dir, systemd_dir):
+        for d in (debian, usr_bin, apps_dir, icon_png_dir, icon_svg_dir, doc_dir, share_fabushi_dir, systemd_dir):
             d.mkdir(parents=True)
 
         total_bytes = 0
@@ -142,6 +146,13 @@ def build_deb(bin_dir: Path, repo_root: Path, out_deb: Path, version: str, deb_a
             shutil.copytree(deploy_src, doc_dir / "deploy")
             for svc in (deploy_src / "systemd").glob("*.service"):
                 shutil.copy2(svc, systemd_dir / svc.name)
+        assets_src = repo_root / "assets"
+        if assets_src.is_dir():
+            dst_assets = share_fabushi_dir / "assets"
+            shutil.copytree(assets_src, dst_assets)
+            for item in dst_assets.rglob("*"):
+                if item.is_file():
+                    total_bytes += item.stat().st_size
 
         installed_kb = max(1, (total_bytes + 1023) // 1024)
         control = (
@@ -213,6 +224,8 @@ def build_rpm(bin_dir: Path, repo_root: Path, out_rpm: Path, version: str, rpm_a
         for doc in ("README.md", "AGENTS.md", "docker-compose.yml"):
             shutil.copy2(repo_root / doc, src_dir / doc)
         shutil.copytree(repo_root / "deploy", src_dir / "deploy")
+        if (repo_root / "assets").is_dir():
+            shutil.copytree(repo_root / "assets", src_dir / "assets")
 
         spec = (
             "%define _binaries_in_noarch_packages_terminate_build 0\n"
@@ -235,6 +248,7 @@ def build_rpm(bin_dir: Path, repo_root: Path, out_rpm: Path, version: str, rpm_a
             "mkdir -p %{buildroot}/usr/share/icons/hicolor/512x512/apps\n"
             "mkdir -p %{buildroot}/usr/share/icons/hicolor/scalable/apps\n"
             "mkdir -p %{buildroot}/usr/share/doc/blood-fabushi\n"
+            "mkdir -p %{buildroot}/usr/share/fabushi\n"
             "mkdir -p %{buildroot}/usr/lib/systemd/system\n"
             f"install -m 0755 {src_dir}/fabushi-desktop %{{buildroot}}/usr/bin/fabushi-desktop\n"
             f"install -m 0755 {src_dir}/fabushi-cli %{{buildroot}}/usr/bin/fabushi-cli\n"
@@ -251,6 +265,7 @@ def build_rpm(bin_dir: Path, repo_root: Path, out_rpm: Path, version: str, rpm_a
             f"install -m 0644 {src_dir}/AGENTS.md %{{buildroot}}/usr/share/doc/blood-fabushi/AGENTS.md\n"
             f"install -m 0644 {src_dir}/docker-compose.yml %{{buildroot}}/usr/share/doc/blood-fabushi/docker-compose.yml\n"
             f"cp -r {src_dir}/deploy %{{buildroot}}/usr/share/doc/blood-fabushi/deploy\n"
+            f"cp -r {src_dir}/assets %{{buildroot}}/usr/share/fabushi/assets\n"
             f"install -m 0644 {src_dir}/deploy/systemd/fabushi-server.service %{{buildroot}}/usr/lib/systemd/system/fabushi-server.service\n"
             f"install -m 0644 {src_dir}/deploy/systemd/fabushi-miniapp-server.service %{{buildroot}}/usr/lib/systemd/system/fabushi-miniapp-server.service\n"
             "\n"
@@ -267,6 +282,7 @@ def build_rpm(bin_dir: Path, repo_root: Path, out_rpm: Path, version: str, rpm_a
             "/usr/share/icons/hicolor/512x512/apps/fabushi.png\n"
             "/usr/share/icons/hicolor/scalable/apps/fabushi.svg\n"
             "/usr/share/doc/blood-fabushi\n"
+            "/usr/share/fabushi\n"
             "/usr/lib/systemd/system/fabushi-server.service\n"
             "/usr/lib/systemd/system/fabushi-miniapp-server.service\n"
         )
@@ -288,7 +304,7 @@ def build_rpm(bin_dir: Path, repo_root: Path, out_rpm: Path, version: str, rpm_a
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Package Blood-Fabushi Linux installers (.deb, .rpm, .tar.gz).")
-    parser.add_argument("--version", required=True, help="Release version without leading v (e.g. 4.0.0-beta.1)")
+    parser.add_argument("--version", required=True, help="Release version without leading v (e.g. 4.0.0-beta.2)")
     parser.add_argument("--arch", default="x86_64", help="Target arch (default: x86_64)")
     parser.add_argument("--bin-dir", required=True, help="Directory containing compiled Linux binaries")
     parser.add_argument("--out-dir", required=True, help="Output directory for installers")

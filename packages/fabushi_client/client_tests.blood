@@ -1,5 +1,6 @@
 /// Unit tests for fabushi_client: AccountScopeKey, PTS gap buffering & diff replay,
-/// optimistic outbox staging/retry/recovery, WS reconnect jitter, and Stub HTTP transport.
+/// optimistic outbox staging/retry/recovery, WS URL conversion, SSRF enforcement,
+/// typed FabushiApiClient over http.Client.Stub, and bsqlite ClientCacheDb persistence.
 namespace fabushi_client
 
 test "AccountScopeKey isolates accounts across servers and users" {
@@ -7,6 +8,8 @@ test "AccountScopeKey isolates accounts across servers and users" {
     let k2 = account_scope_key("https://connect.ombhrum.com", 43u64)
     let k3 = account_scope_key("https://other.example.com", 42u64)
     assert k1 != k2 && k1 != k3 && k1.ends_with("_u42")
+    assert http_to_ws_url("https://connect.ombhrum.com", "/api/v1/ws") == "wss://connect.ombhrum.com/api/v1/ws"
+    assert http_to_ws_url("http://127.0.0.1:8080/", "/api/v1/ws") == "ws://127.0.0.1:8080/api/v1/ws"
 }
 
 test "ClientSyncCoordinator buffers out-of-order gaps and replays in order after get_difference" {
@@ -21,7 +24,6 @@ test "ClientSyncCoordinator buffers out-of-order gaps and replays in order after
     assert sync.ingest(move u1) is .Contiguous { .. }
     assert sync.pts_of(10i64) == 1u64
 
-    // Receive pts=3 before pts=2 -> gap detected and pts=3 buffered
     let u3 = fabushi_proto.PtsUpdate {
         chat_id: 10i64,
         pts: 3u64,
@@ -32,7 +34,6 @@ test "ClientSyncCoordinator buffers out-of-order gaps and replays in order after
     let res = sync.ingest(move u3)
     assert res is .GapDetected { expected_from_pts: 2u64, received_pts: 3u64, .. }
 
-    // Fetch missing pts=2 -> applies pts=2 AND automatically drains buffered pts=3
     let u2 = fabushi_proto.PtsUpdate {
         chat_id: 10i64,
         pts: 2u64,
@@ -57,10 +58,51 @@ test "LocalStore stages optimistic messages, recovers crashed InFlight outbox, a
     assert store.record_outbox_http_failure("nonce-1", 403u16, "forbidden", 3000i64) == .FailedPermanent
 }
 
-test "HTTP transport executes against http.Client.Stub with zero network" {
+test "Typed FabushiApiClient enforces SSRF policy and executes over http.Client.Stub" {
     provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_get("/api/v1/status", 200u16, r#"{"version":"4.0.0-beta.1","brand":"Fabushi"}"#)
-        let (status, body) = http_get_json(ClientConfig {}, "/api/v1/status", .None)?
-        assert status == 200u16 && body.contains("4.0.0-beta.1")
+        http.ClientStubCtrl.on_get("/api/v1/status", 200u16, r#"{"version":"4.0.0-beta.2","brand":"Fabushi"}"#)
+        http.ClientStubCtrl.on_post("/api/v1/auth/login", 200u16, r#"{"ok":true,"user_id":7,"username":"alice","display_name":"Alice","token":"fb_sess_abc","generation":1}"#)
+        http.ClientStubCtrl.on_get("/api/v1/chats", 200u16, r#"[{"id":1,"title":"General","kind":"group","pinned":true,"archived":false,"muted":false,"boost_count":0}]"#)
+        http.ClientStubCtrl.on_post("/api/v1/chats/1/messages", 201u16, r#"{"id":42,"chat_id":1,"sender_id":7,"pts":5,"text":"Hello SDK","reply_to_id":0,"edited_at_ms":0,"created_at_ms":1000}"#)
+
+        let api = FabushiApiClient.new("https://connect.ombhrum.com", .None)
+        let (st, body) = api.get_status()?
+        assert st == 200u16 && body.contains("Fabushi")
+
+        let sess = api.login("alice", "secret123")?
+        assert sess.ok && sess.user_id == 7i64 && api.bearer_token == .Some("fb_sess_abc")
+
+        let chats = api.list_chats()?
+        assert chats.len() == 1u64 && chats[0u64].title == "General"
+
+        let msg = api.send_message(1i64, "Hello SDK", 0i64)?
+        assert msg.id == 42i64 && msg.pts == 5i64
+
+        // SSRF check: private IP rejected when allow_private_ips is false
+        let bad_cfg = ClientConfig { server_url: "http://169.254.169.254", allow_private_ips: false, allow_insecure_http: false }
+        assert (try http_get_json(bad_cfg, "/latest/meta-data", .None)) is .Err(_)
+    }
+}
+
+test "ClientCacheDb persists chats, messages, drafts, and session JSON cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fabushi_client_db_")?
+        defer { let _ = try tmp.close() }
+        let dir = tmp.path()
+
+        save_session_to(dir, PersistedSession { server_url: "https://connect.ombhrum.com", user_id: 9i64, username: "bob", display_name: "Bob", token: "fb_sess_xyz", last_pts: 12i64 })?
+        let loaded_sess = load_session_from(dir)
+        assert loaded_sess is .Some(s) && s.username == "bob" && s.last_pts == 12i64
+
+        let db = ClientCacheDb.open_memory()?
+        defer db.close()
+        db.upsert_chat(ApiChatItem { id: 10i64, title: "AI Partner", kind: "bot_dm", pinned: true })?
+        db.upsert_message(ApiMessageItem { id: 100i64, chat_id: 10i64, sender_id: 9i64, pts: 3i64, text: "Cached SQLite message", created_at_ms: 5000i64 })?
+        db.save_draft(10i64, "Unsent draft...")?
+
+        assert db.load_chats().len() == 1u64
+        let msgs = db.load_messages(10i64)
+        assert msgs.len() == 1u64 && msgs[0u64].text == "Cached SQLite message"
+        assert db.load_draft(10i64) == "Unsent draft..."
     }
 }

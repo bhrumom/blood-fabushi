@@ -1,6 +1,6 @@
 # Fabushi (`blood-fabushi`) Engineering Constitution (`AGENTS.md`)
 
-> Authoritative engineering invariants for the 100% pure-Blood refactoring of `gpui-fabushi` (`v4.0.0-beta.1`).
+> Authoritative engineering invariants for the 100% pure-Blood refactoring of `gpui-fabushi` (`v4.0.0-beta.2`).
 
 ## 1. Four-Layer Zero-Bloat Architecture
 

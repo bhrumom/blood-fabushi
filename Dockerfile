@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# Multi-stage production Dockerfile for Blood-Fabushi v4.0.0-beta.1
+# Multi-stage production Dockerfile for Blood-Fabushi v4.0.0-beta.2
 # Builds pure-Blood release binaries (`fabushi-server`, `fabushi-miniapp-server`,
 # `fabushi-cli`, `fabushi-remote-daemon`) with zero `unsafe`.
 

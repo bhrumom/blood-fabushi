@@ -1,6 +1,6 @@
 ; Inno Setup 6 installer script for Blood-Fabushi (Windows x86_64)
 #ifndef AppVersion
-  #define AppVersion "4.0.0-beta.1"
+  #define AppVersion "4.0.0-beta.2"
 #endif
 #ifndef AppName
   #define AppName "Fabushi Beta"
@@ -18,7 +18,7 @@
   #define OutDir "out"
 #endif
 #ifndef OutBaseFilename
-  #define OutBaseFilename "Fabushi-4.0.0-beta.1-windows-x86_64-setup"
+  #define OutBaseFilename "Fabushi-4.0.0-beta.2-windows-x86_64-setup"
 #endif
 #ifndef IconPath
   #define IconPath "..\..\assets\icons\AppIcon-Beta.ico"
@@ -60,6 +60,7 @@ Name: "addtopath"; Description: "Add Fabushi CLI & Services (fabushi, fabushi-se
 [Files]
 Source: "{#StageDir}\Fabushi.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\bin\*"; DestDir: "{app}\bin"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "{#StageDir}\assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "{#StageDir}\deploy\*"; DestDir: "{app}\deploy"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\AGENTS.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist

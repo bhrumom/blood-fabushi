@@ -1,29 +1,76 @@
-/// Live HTTP transport helpers over Blood `pkg/http` for `fabushi_client` & `fabushi_cli`.
+/// Live HTTP/HTTPS transport & typed `FabushiApiClient` SDK over Blood `pkg/http`.
+/// Enforces `fabushi_policy.validate_outbound_url` (SSRF + Zero-Telegram-DC purity) on every request.
 namespace fabushi_client
 
-/// Performs a GET request to `<server_url><path>` with optional Bearer token, honoring
-/// `ClientConfig` policy (private IPs / cleartext HTTP only when explicitly enabled).
-pub fn http_get_json(cfg: ClientConfig, path: str, bearer_token: Option<str>) -> (u16, str)
+priv fn trim_end_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    s[0u64..end].clone()
+}
+
+priv fn escape_json_val(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(b) }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn build_checked_url(cfg: ClientConfig, path: str) -> str fails { fabushi_core.FabushiError } {
+    let base = trim_end_slash(cfg.server_url)
+    let url = if path.starts_with("/") { "$base$path" } else { "$base/$path" }
+    let verdict = fabushi_policy.validate_outbound_url(url, cfg.allow_private_ips, cfg.allow_insecure_http)
+    if !verdict.is_allowed() {
+        fail fabushi_core.FabushiError.PermissionDenied { message: "Outbound request blocked by client policy: $url" }
+    }
+    url
+}
+
+/// Generic HTTP JSON request (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`) honoring `ClientConfig` policy.
+pub fn http_request_json(
+    cfg: ClientConfig,
+    method: http.Method,
+    path: str,
+    body_json: Option<str>,
+    bearer_token: Option<str>,
+) -> (u16, str)
     needs { http.Client }
     fails { fabushi_core.FabushiError }
 {
-    let base = trim_end_slash(cfg.server_url)
-    let url = "$base$path"
-    let req = http.ClientRequest.get(url)
+    let url = build_checked_url(cfg, path)?
+    let req = http.ClientRequest.new(method, url)
+        .with_timeout(http.ClientTimeout { connect_ms: 5_000u64, headers_ms: 15_000u64, total_ms: 30_000u64, idle_ms: 15_000u64 })
+    if body_json is .Some(b) {
+        req = req.with_json_body(b)
+    }
     if bearer_token is .Some(tok) {
         if !tok.is_empty() {
-            req = match (try req.with_header("Authorization", "Bearer $tok")) {
+            req = match try req.with_bearer(tok) {
                 .Ok(r) => r,
                 .Err(_) => fail fabushi_core.FabushiError.Validation { message: "Invalid Authorization header characters" },
             }
         }
     }
-    let resp = match (try http.Client.execute(req)) {
+    let resp = match try http.Client.execute(req) {
         .Ok(r) => r,
-        .Err(e) => fail fabushi_core.FabushiError.Network { message: "HTTP GET $path failed: $e" },
+        .Err(e) => fail fabushi_core.FabushiError.Network { message: "HTTP request $path failed: $e" },
     }
     let text = std.bytes.to_str(resp.body.view_of()) ?? ""
     (resp.status, text)
+}
+
+/// Performs a GET request to `<server_url><path>` with optional Bearer token.
+pub fn http_get_json(cfg: ClientConfig, path: str, bearer_token: Option<str>) -> (u16, str)
+    needs { http.Client }
+    fails { fabushi_core.FabushiError }
+{
+    http_request_json(cfg, http.Method.Get, path, .None, bearer_token)?
 }
 
 /// Performs a POST JSON request to `<server_url><path>` with optional Bearer token.
@@ -31,27 +78,318 @@ pub fn http_post_json(cfg: ClientConfig, path: str, body_json: str, bearer_token
     needs { http.Client }
     fails { fabushi_core.FabushiError }
 {
-    let base = trim_end_slash(cfg.server_url)
-    let url = "$base$path"
-    let req = http.ClientRequest.post(url).with_json_body(body_json)
+    http_request_json(cfg, http.Method.Post, path, .Some(body_json.clone()), bearer_token)?
+}
+
+/// Uploads raw bytes (e.g. CAS media blob) via HTTP POST.
+pub fn http_upload_bytes(
+    cfg: ClientConfig,
+    path: str,
+    move data: Vec<u8>,
+    content_type: str,
+    bearer_token: Option<str>,
+) -> (u16, str)
+    needs { http.Client }
+    fails { fabushi_core.FabushiError }
+{
+    let url = build_checked_url(cfg, path)?
+    let req = http.ClientRequest.post(url).with_bytes_body(move data)
+    req = match try req.with_header("Content-Type", content_type) {
+        .Ok(r) => r,
+        .Err(_) => fail fabushi_core.FabushiError.Validation { message: "Invalid Content-Type header" },
+    }
     if bearer_token is .Some(tok) {
         if !tok.is_empty() {
-            req = match (try req.with_header("Authorization", "Bearer $tok")) {
+            req = match try req.with_bearer(tok) {
                 .Ok(r) => r,
-                .Err(_) => fail fabushi_core.FabushiError.Validation { message: "Invalid Authorization header characters" },
+                .Err(_) => fail fabushi_core.FabushiError.Validation { message: "Invalid Authorization header" },
             }
         }
     }
-    let resp = match (try http.Client.execute(req)) {
+    let resp = match try http.Client.execute(req) {
         .Ok(r) => r,
-        .Err(e) => fail fabushi_core.FabushiError.Network { message: "HTTP POST $path failed: $e" },
+        .Err(e) => fail fabushi_core.FabushiError.Network { message: "HTTP upload $path failed: $e" },
     }
-    let text = std.bytes.to_str(resp.body.view_of()) ?? ""
-    (resp.status, text)
+    (resp.status, std.bytes.to_str(resp.body.view_of()) ?? "")
 }
 
-priv fn trim_end_slash(s: str) -> str {
-    let end = s.len()
-    while end > 0u64 && s.byte(end - 1u64) == 47u8 { end -= 1u64 }
-    s[0u64..end].clone()
+/// Downloads raw bytes (with optional RFC 7233 `Range` header for HTTP 206 streaming).
+pub fn http_download_bytes(
+    cfg: ClientConfig,
+    path: str,
+    range_header: Option<str>,
+    bearer_token: Option<str>,
+) -> (u16, Vec<u8>)
+    needs { http.Client }
+    fails { fabushi_core.FabushiError }
+{
+    let url = build_checked_url(cfg, path)?
+    let req = http.ClientRequest.get(url)
+    if range_header is .Some(rh) && !rh.is_empty() {
+        req = match try req.with_header("Range", rh) {
+            .Ok(r) => r,
+            .Err(_) => fail fabushi_core.FabushiError.Validation { message: "Invalid Range header" },
+        }
+    }
+    if bearer_token is .Some(tok) && !tok.is_empty() {
+        req = match try req.with_bearer(tok) {
+            .Ok(r) => r,
+            .Err(_) => fail fabushi_core.FabushiError.Validation { message: "Invalid Authorization header" },
+        }
+    }
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => r,
+        .Err(e) => fail fabushi_core.FabushiError.Network { message: "HTTP download $path failed: $e" },
+    }
+    let out: Vec<u8> = []
+    let sl = resp.body.view_of()
+    for i in 0u64..sl.len() { out.push(sl[i]) }
+    (resp.status, out)
+}
+
+// --- Typed Wire DTOs & High-Level `FabushiApiClient` ---
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ApiAuthSession {
+    pub ok: bool = false,
+    pub user_id: i64 = 0i64,
+    pub username: str = "",
+    pub display_name: str = "",
+    pub token: str = "",
+    pub generation: u64 = 1u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ApiChatItem {
+    pub id: i64 = 0i64,
+    pub title: str = "",
+    pub kind: str = "group",
+    pub pinned: bool = false,
+    pub archived: bool = false,
+    pub muted: bool = false,
+    pub boost_count: i64 = 0i64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ApiMessageItem {
+    pub id: i64 = 0i64,
+    pub chat_id: i64 = 0i64,
+    pub sender_id: i64 = 0i64,
+    pub pts: i64 = 0i64,
+    pub text: str = "",
+    pub reply_to_id: i64 = 0i64,
+    pub edited_at_ms: i64 = 0i64,
+    pub created_at_ms: i64 = 0i64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct ApiMediaUpload {
+    pub ok: bool = false,
+    pub sha256: str = "",
+    pub size_bytes: u64 = 0u64,
+    pub content_type: str = "application/octet-stream",
+}
+
+/// High-level typed SDK client used by `fabushi-desktop`, `fabushi-tui`, and `fabushi-cli`.
+pub struct FabushiApiClient {
+    pub cfg: ClientConfig,
+    pub bearer_token: Option<str> = .None,
+}
+
+pub fn FabushiApiClient.new(server_url: str, bearer_token: Option<str>) -> FabushiApiClient {
+    let allow_local = server_url.starts_with("http://127.0.0.1") || server_url.starts_with("http://localhost")
+    FabushiApiClient {
+        cfg: ClientConfig {
+            server_url: server_url.clone(),
+            allow_private_ips: allow_local,
+            allow_insecure_http: allow_local,
+        },
+        bearer_token: bearer_token.clone(),
+    }
+}
+
+pub fn FabushiApiClient.get_status(c: FabushiApiClient) -> (u16, str) needs { http.Client } fails { fabushi_core.FabushiError } {
+    http_get_json(c.cfg, "/api/v1/status", c.bearer_token)?
+}
+
+pub fn FabushiApiClient.register(mut c: FabushiApiClient, username: str, display_name: str, password: str) -> ApiAuthSession
+    needs { http.Client }
+    fails { fabushi_core.FabushiError }
+{
+    let body = "{\"username\":\"${escape_json_val(username)}\",\"display_name\":\"${escape_json_val(display_name)}\",\"password\":\"${escape_json_val(password)}\"}"
+    let (st, raw) = http_post_json(c.cfg, "/api/v1/auth/register", body, .None)?
+    if st < 200u16 || st >= 300u16 {
+        fail fabushi_core.FabushiError.AuthFailed { message: "Register failed (HTTP $st): $raw" }
+    }
+    let dec: Option<ApiAuthSession> = try std.json.decode<ApiAuthSession>(raw)
+    let .Some(sess) = dec else {
+        fail fabushi_core.FabushiError.Serialization { message: "Malformed register response" }
+    }
+    c.bearer_token = .Some(sess.token.clone())
+    sess
+}
+
+pub fn FabushiApiClient.login(mut c: FabushiApiClient, username: str, password: str) -> ApiAuthSession
+    needs { http.Client }
+    fails { fabushi_core.FabushiError }
+{
+    let body = "{\"username\":\"${escape_json_val(username)}\",\"password\":\"${escape_json_val(password)}\",\"device_name\":\"${escape_json_val(c.cfg.device_name)}\"}"
+    let (st, raw) = http_post_json(c.cfg, "/api/v1/auth/login", body, .None)?
+    if st < 200u16 || st >= 300u16 {
+        fail fabushi_core.FabushiError.AuthFailed { message: "Login failed (HTTP $st): $raw" }
+    }
+    let dec: Option<ApiAuthSession> = try std.json.decode<ApiAuthSession>(raw)
+    let .Some(sess) = dec else {
+        fail fabushi_core.FabushiError.Serialization { message: "Malformed login response" }
+    }
+    c.bearer_token = .Some(sess.token.clone())
+    sess
+}
+
+pub fn FabushiApiClient.logout(mut c: FabushiApiClient) -> (u16, str) needs { http.Client } fails { fabushi_core.FabushiError } {
+    let res = http_post_json(c.cfg, "/api/v1/auth/logout", "{}", c.bearer_token)?
+    c.bearer_token = .None
+    res
+}
+
+pub fn FabushiApiClient.get_me(c: FabushiApiClient) -> (u16, str) needs { http.Client } fails { fabushi_core.FabushiError } {
+    http_get_json(c.cfg, "/api/v1/auth/me", c.bearer_token)?
+}
+
+pub fn FabushiApiClient.list_sessions(c: FabushiApiClient) -> (u16, str) needs { http.Client } fails { fabushi_core.FabushiError } {
+    http_get_json(c.cfg, "/api/v1/auth/sessions", c.bearer_token)?
+}
+
+pub fn FabushiApiClient.list_chats(c: FabushiApiClient) -> Vec<ApiChatItem> needs { http.Client } fails { fabushi_core.FabushiError } {
+    let (st, raw) = http_get_json(c.cfg, "/api/v1/chats", c.bearer_token)?
+    if st < 200u16 || st >= 300u16 {
+        fail fabushi_core.FabushiError.Network { message: "list_chats HTTP $st: $raw" }
+    }
+    let dec: Option<Vec<ApiChatItem>> = try std.json.decode<Vec<ApiChatItem>>(raw)
+    dec ?? []
+}
+
+pub fn FabushiApiClient.create_chat(c: FabushiApiClient, title: str, kind: str) -> ApiChatItem needs { http.Client } fails { fabushi_core.FabushiError } {
+    let body = "{\"title\":\"${escape_json_val(title)}\",\"kind\":\"${escape_json_val(kind)}\"}"
+    let (st, raw) = http_post_json(c.cfg, "/api/v1/chats", body, c.bearer_token)?
+    if st < 200u16 || st >= 300u16 {
+        fail fabushi_core.FabushiError.Network { message: "create_chat HTTP $st: $raw" }
+    }
+    let dec: Option<ApiChatItem> = try std.json.decode<ApiChatItem>(raw)
+    let .Some(chat) = dec else {
+        fail fabushi_core.FabushiError.Serialization { message: "Malformed chat response" }
+    }
+    chat
+}
+
+pub fn FabushiApiClient.list_messages(c: FabushiApiClient, chat_id: i64) -> Vec<ApiMessageItem> needs { http.Client } fails { fabushi_core.FabushiError } {
+    let (st, raw) = http_get_json(c.cfg, "/api/v1/chats/$chat_id/messages", c.bearer_token)?
+    if st < 200u16 || st >= 300u16 {
+        fail fabushi_core.FabushiError.Network { message: "list_messages HTTP $st: $raw" }
+    }
+    let dec: Option<Vec<ApiMessageItem>> = try std.json.decode<Vec<ApiMessageItem>>(raw)
+    dec ?? []
+}
+
+pub fn FabushiApiClient.send_message(c: FabushiApiClient, chat_id: i64, text: str, reply_to_id: i64) -> ApiMessageItem needs { http.Client } fails { fabushi_core.FabushiError } {
+    let body = "{\"text\":\"${escape_json_val(text)}\",\"reply_to_id\":$reply_to_id}"
+    let (st, raw) = http_post_json(c.cfg, "/api/v1/chats/$chat_id/messages", body, c.bearer_token)?
+    if st < 200u16 || st >= 300u16 {
+        fail fabushi_core.FabushiError.Network { message: "send_message HTTP $st: $raw" }
+    }
+    let dec: Option<ApiMessageItem> = try std.json.decode<ApiMessageItem>(raw)
+    let .Some(msg) = dec else {
+        fail fabushi_core.FabushiError.Serialization { message: "Malformed message response" }
+    }
+    msg
+}
+
+pub fn FabushiApiClient.edit_message(c: FabushiApiClient, chat_id: i64, msg_id: i64, new_text: str) -> (u16, str) needs { http.Client } fails { fabushi_core.FabushiError } {
+    let body = "{\"text\":\"${escape_json_val(new_text)}\"}"
+    http_request_json(c.cfg, http.Method.Patch, "/api/v1/chats/$chat_id/messages/$msg_id", .Some(body), c.bearer_token)?
+}
+
+pub fn FabushiApiClient.delete_message(c: FabushiApiClient, chat_id: i64, msg_id: i64) -> (u16, str) needs { http.Client } fails { fabushi_core.FabushiError } {
+    http_request_json(c.cfg, http.Method.Delete, "/api/v1/chats/$chat_id/messages/$msg_id", .None, c.bearer_token)?
+}
+
+pub fn FabushiApiClient.react_message(c: FabushiApiClient, chat_id: i64, msg_id: i64, emoji: str) -> (u16, str) needs { http.Client } fails { fabushi_core.FabushiError } {
+    let body = "{\"emoji\":\"${escape_json_val(emoji)}\"}"
+    http_post_json(c.cfg, "/api/v1/chats/$chat_id/messages/$msg_id/react", body, c.bearer_token)?
+}
+
+pub fn FabushiApiClient.pin_chat(c: FabushiApiClient, chat_id: i64) -> (u16, str) needs { http.Client } fails { fabushi_core.FabushiError } {
+    http_post_json(c.cfg, "/api/v1/chats/$chat_id/pin", "{}", c.bearer_token)?
+}
+
+pub fn FabushiApiClient.archive_chat(c: FabushiApiClient, chat_id: i64) -> (u16, str) needs { http.Client } fails { fabushi_core.FabushiError } {
+    http_post_json(c.cfg, "/api/v1/chats/$chat_id/archive", "{}", c.bearer_token)?
+}
+
+pub fn FabushiApiClient.mute_chat(c: FabushiApiClient, chat_id: i64) -> (u16, str) needs { http.Client } fails { fabushi_core.FabushiError } {
+    http_post_json(c.cfg, "/api/v1/chats/$chat_id/mute", "{}", c.bearer_token)?
+}
+
+pub fn FabushiApiClient.sync_difference(c: FabushiApiClient, from_pts: i64) -> Vec<ApiMessageItem> needs { http.Client } fails { fabushi_core.FabushiError } {
+    let (st, raw) = http_get_json(c.cfg, "/api/v1/sync/difference?pts=$from_pts", c.bearer_token)?
+    if st < 200u16 || st >= 300u16 { return [] }
+    let dec: Option<Vec<ApiMessageItem>> = try std.json.decode<Vec<ApiMessageItem>>(raw)
+    dec ?? []
+}
+
+pub fn FabushiApiClient.search_messages(c: FabushiApiClient, query: str) -> Vec<ApiMessageItem> needs { http.Client } fails { fabushi_core.FabushiError } {
+    let (st, raw) = http_get_json(c.cfg, "/api/v1/search?q=$query", c.bearer_token)?
+    if st < 200u16 || st >= 300u16 { return [] }
+    let dec: Option<Vec<ApiMessageItem>> = try std.json.decode<Vec<ApiMessageItem>>(raw)
+    dec ?? []
+}
+
+pub fn FabushiApiClient.upload_media(c: FabushiApiClient, move data: Vec<u8>, content_type: str) -> ApiMediaUpload needs { http.Client } fails { fabushi_core.FabushiError } {
+    let (st, raw) = http_upload_bytes(c.cfg, "/api/v1/media/upload", move data, content_type, c.bearer_token)?
+    if st < 200u16 || st >= 300u16 {
+        fail fabushi_core.FabushiError.Network { message: "upload_media HTTP $st: $raw" }
+    }
+    let dec: Option<ApiMediaUpload> = try std.json.decode<ApiMediaUpload>(raw)
+    let .Some(up) = dec else {
+        fail fabushi_core.FabushiError.Serialization { message: "Malformed media upload response" }
+    }
+    up
+}
+
+pub fn FabushiApiClient.get_community_feed(c: FabushiApiClient) -> (u16, str) needs { http.Client } fails { fabushi_core.FabushiError } {
+    http_get_json(c.cfg, "/api/v1/community/feed", c.bearer_token)?
+}
+
+pub fn FabushiApiClient.create_community_post(c: FabushiApiClient, slug: str, title: str, body: str) -> (u16, str) needs { http.Client } fails { fabushi_core.FabushiError } {
+    let payload = "{\"community_slug\":\"${escape_json_val(slug)}\",\"title\":\"${escape_json_val(title)}\",\"body\":\"${escape_json_val(body)}\"}"
+    http_post_json(c.cfg, "/api/v1/community/posts", payload, c.bearer_token)?
+}
+
+pub fn FabushiApiClient.get_billing_summary(c: FabushiApiClient) -> (u16, str) needs { http.Client } fails { fabushi_core.FabushiError } {
+    http_get_json(c.cfg, "/api/v1/billing/summary", c.bearer_token)?
+}
+
+pub fn FabushiApiClient.list_billing_plans(c: FabushiApiClient) -> (u16, str) needs { http.Client } fails { fabushi_core.FabushiError } {
+    http_get_json(c.cfg, "/api/v1/billing/plans", c.bearer_token)?
+}
+
+pub fn FabushiApiClient.list_providers(c: FabushiApiClient) -> (u16, str) needs { http.Client } fails { fabushi_core.FabushiError } {
+    http_get_json(c.cfg, "/api/v1/fabushi/providers", c.bearer_token)?
+}
+
+pub fn FabushiApiClient.list_worlds(c: FabushiApiClient) -> (u16, str) needs { http.Client } fails { fabushi_core.FabushiError } {
+    http_get_json(c.cfg, "/api/v1/fabushi/worlds/manifest", c.bearer_token)?
+}
+
+pub fn FabushiApiClient.create_call(c: FabushiApiClient, chat_id: i64, kind: str) -> (u16, str) needs { http.Client } fails { fabushi_core.FabushiError } {
+    let payload = "{\"chat_id\":$chat_id,\"kind\":\"${escape_json_val(kind)}\"}"
+    http_post_json(c.cfg, "/api/v1/calls", payload, c.bearer_token)?
+}
+
+pub fn FabushiApiClient.get_turn_credentials(c: FabushiApiClient) -> (u16, str) needs { http.Client } fails { fabushi_core.FabushiError } {
+    http_get_json(c.cfg, "/api/v1/rtc/turn-credentials", c.bearer_token)?
+}
+
+pub fn FabushiApiClient.atproto_timeline(c: FabushiApiClient) -> (u16, str) needs { http.Client } fails { fabushi_core.FabushiError } {
+    http_get_json(c.cfg, "/xrpc/app.bsky.feed.getTimeline", c.bearer_token)?
 }

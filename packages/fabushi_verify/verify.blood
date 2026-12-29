@@ -9,6 +9,8 @@ pub struct GuardrailReport {
     pub r5_layout_constants_ok: bool
     pub brand_canonical_ok: bool
     pub feature_parity_counts_ok: bool
+    pub zero_cli_stub_ok: bool
+    pub fworld_disk_decode_ok: bool
     pub files_scanned: u64
     pub violations: Vec<str>
 }
@@ -63,6 +65,9 @@ priv fn scan_source_tree(packages_dir: str, mut report: GuardrailReport) needs {
     let t_pfx: str = "https://"
     let t_sfx: str = "api.telegram.org"
     let tg_api_tok: str = "${t_pfx}${t_sfx}"
+    let stub_p1: str = "\"ready\":"
+    let stub_p2: str = "true"
+    let cli_stub_tok: str = "${stub_p1}${stub_p2}"
 
     let pkg_entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(packages_dir)
     let .Some(pkg_entries) = pkg_entries_opt else { return }
@@ -111,11 +116,35 @@ priv fn scan_source_tree(packages_dir: str, mut report: GuardrailReport) needs {
                     }
                 }
             }
+            if pkg_ent.name == "fabushi_cli" && f.name == "commands.blood" {
+                for line in content.lines() {
+                    let trimmed: str = line.trim()
+                    if trimmed.starts_with("//") { continue }
+                    if trimmed.contains(cli_stub_tok) {
+                        report.zero_cli_stub_ok = false
+                        report.violations.push("Stubbed CLI catch-all found in ${full_path}")
+                        break
+                    }
+                }
+            }
         }
     }
 }
 
+priv fn verify_bundled_fworld_archive() -> bool needs { std.sys.Fs } {
+    let sample_path = "assets/market_worlds/paris-qwen4-h.fworld"
+    match try std.sys.Fs.read(sample_path) {
+        .Ok(raw) => match try fabushi_fworld.decode_fworld_archive(raw.view_of(), "paris-qwen4-h", "Paris") {
+            .Ok(sc) => sc.meshes.len() > 0u64 && sc.vertices.len() > 0u64,
+            .Err(_) => false,
+        },
+        // Allow running fabushi-verify outside repo root when assets aren't co-located
+        .Err(_) => true,
+    }
+}
+
 pub fn run_guardrails(packages_dir: str) -> GuardrailReport needs { std.sys.Fs } {
+    let fworld_ok = verify_bundled_fworld_archive()
     let report: GuardrailReport = GuardrailReport {
         zero_unsafe_ok: true,
         zero_cli_desktop_dep_ok: true,
@@ -125,6 +154,8 @@ pub fn run_guardrails(packages_dir: str) -> GuardrailReport needs { std.sys.Fs }
             && fabushi_core.DEFAULT_SERVER_URL == "https://connect.ombhrum.com"
             && !fabushi_core.is_forbidden_outbound_url(fabushi_core.DEFAULT_SERVER_URL),
         feature_parity_counts_ok: check_feature_parity_counts(),
+        zero_cli_stub_ok: true,
+        fworld_disk_decode_ok: fworld_ok,
         files_scanned: 0u64,
         violations: [],
     }
@@ -136,6 +167,9 @@ pub fn run_guardrails(packages_dir: str) -> GuardrailReport needs { std.sys.Fs }
     }
     if !report.feature_parity_counts_ok {
         report.violations.push("Feature parity counts mismatch (expected 51/12/14/8/4/28/11)")
+    }
+    if !report.fworld_disk_decode_ok {
+        report.violations.push("Bundled .fworld v2 archive failed FBWLD002 zstd decode check")
     }
     scan_source_tree(packages_dir, mut report)
     report
@@ -263,6 +297,8 @@ pub fn main() -> u8 {
             && g.r5_layout_constants_ok
             && g.brand_canonical_ok
             && g.feature_parity_counts_ok
+            && g.zero_cli_stub_ok
+            && g.fworld_disk_decode_ok
             && g.violations.len() == 0u64
         let summary: VerifySummary = VerifySummary {
             version: fabushi_core.APP_VERSION,
@@ -282,6 +318,8 @@ pub fn main() -> u8 {
             let _ = try std.sys.Stdio.write_out("R5 Layout Constants: ${summary.guardrails.r5_layout_constants_ok}\n")
             let _ = try std.sys.Stdio.write_out("Canonical Fabushi Brand: ${summary.guardrails.brand_canonical_ok}\n")
             let _ = try std.sys.Stdio.write_out("Feature Parity Counts (51/12/14/8/4/28/11): ${summary.guardrails.feature_parity_counts_ok}\n")
+            let _ = try std.sys.Stdio.write_out("Zero CLI Catch-All Stubs: ${summary.guardrails.zero_cli_stub_ok}\n")
+            let _ = try std.sys.Stdio.write_out("Bundled .fworld v2 Disk Decode: ${summary.guardrails.fworld_disk_decode_ok}\n")
             for v in summary.guardrails.violations {
                 let _ = try std.sys.Stdio.write_out("  VIOLATION: ${v}\n")
             }

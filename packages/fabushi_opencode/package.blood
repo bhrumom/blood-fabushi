@@ -3,7 +3,7 @@
 /// causal adaptive LineReveal smoother, and TurnTpsCalculator (`caps: []`).
 Package {
     name: "fabushi_opencode"
-    version: "4.0.0-beta.1"
+    version: "4.0.0-beta.2"
     src: "."
     caps: []
     deps: [

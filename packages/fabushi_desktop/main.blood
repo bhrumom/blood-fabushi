@@ -3,7 +3,8 @@
 /// - `--version` / `-V`: canonical version string
 /// - `--headless-probe`: headless `ui.Scene.open` + `ui.FakeShell` + `ui.OutlineText` render probe
 ///   printing a JSON verification summary and exiting `0` (safe on headless Linux CI)
-/// - default: native GPU desktop window via `provide { ui.WindowHost } { ui.app.run(...) }`
+/// - default: native GPU desktop window via `provide { http.Client.Host, ui.WindowHost } { ... }`
+///   bootstrapping `~/.fabushi/`, executing live HTTP/LLM/tool I/O, and uploading `.fworld` v2 3D GPU frames.
 namespace fabushi_desktop
 
 @derive(std.Eq, std.Show, std.Json)
@@ -13,8 +14,8 @@ pub struct HeadlessProbeSummary {
     pub version: str,
     pub origin: str,
     pub ux_mode: str,
-    pub simple_nodes: u64,
     pub pro_nodes: u64,
+    pub simple_nodes: u64,
     pub narrow_sidebar_collapsed: bool,
     pub panel_count: u64,
     pub settings_sections: u64,
@@ -28,15 +29,15 @@ pub struct HeadlessProbeSummary {
 /// `ui.FakeShell`, and `ui.OutlineText` without requiring an OS display server.
 pub fn run_headless_probe() -> HeadlessProbeSummary {
     let s = DesktopState.new()
-    let scene = ui.Scene.open<DesktopMsg>(512u64, 1280.0f32, 800.0f32)
+    let scene = ui.Scene.open<DesktopMsg>(4096u64, 1280.0f32, 800.0f32)
     let sh = ui.FakeShell {}
     let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    let simple_nodes = scene.node_count()
+    let pro_nodes = scene.node_count()
 
     let toggle_id = ui.key("root").child("shell_zones").child("page_rail").child("rail_ux_toggle")
     scene.input_with(mut s, .Activate { id: toggle_id }, draw_desktop, update_desktop_scene)
     let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    let pro_nodes = scene.node_count()
+    let simple_nodes = scene.node_count()
 
     let narrow_s = DesktopState.new()
     narrow_s.window_w = 640.0f32
@@ -56,13 +57,13 @@ pub fn run_headless_probe() -> HeadlessProbeSummary {
     let warm_allocs = if alloc_after >= alloc_before { alloc_after - alloc_before } else { 0u64 }
 
     HeadlessProbeSummary {
-        ok: simple_nodes > 0u64 && pro_nodes > 0u64 && narrow_plan.sidebar_collapsed,
+        ok: pro_nodes > 0u64 && simple_nodes > 0u64 && narrow_plan.sidebar_collapsed,
         brand: fabushi_core.BRAND_NAME,
         version: fabushi_core.APP_VERSION,
         origin: fabushi_core.DEFAULT_SERVER_URL,
-        ux_mode: "simple_default",
-        simple_nodes,
+        ux_mode: "openbot_pro_default",
         pro_nodes,
+        simple_nodes,
         narrow_sidebar_collapsed: narrow_plan.sidebar_collapsed,
         panel_count: all_workspace_panels().len(),
         settings_sections: all_settings_sections().len(),
@@ -94,7 +95,7 @@ priv fn desktop_shell(s: DesktopState, mut sh: ui.app.Shell<ui.app.Main, Desktop
             min: .Some(ui.app.Size.new(480.0f32, 520.0f32)),
         },
         theme: s.ui_kit_theme(),
-        capacity: 512u64,
+        capacity: 4096u64,
     }
     sh.window_with(ui.app.MAIN, desktop_window_title(), spec)
     sh.on_change { info =>
@@ -102,22 +103,55 @@ priv fn desktop_shell(s: DesktopState, mut sh: ui.app.Shell<ui.app.Main, Desktop
         let h = if info.h >= 320.0f32 { info.h.to_u32() } else { 320u32 }
         DesktopMsg.ResizeViewport(w, h)
     }
+    if s.world_auto_tour && s.active_panel == .Scenes {
+        sh.every("world_tour", std.time.millis(66i64), DesktopMsg.TickWorldTour)
+    }
 }
 
 priv fn draw_desktop_window(_win: ui.app.Main, s: DesktopState, mut v: ui.View<DesktopMsg>) {
     draw_desktop(s, mut v)
 }
 
-priv fn run_native_desktop() -> u8 needs { ui.WindowHost } {
+priv fn sync_world_gpu_texture(mut r: ui.app.Runner<ui.app.Main, DesktopMsg>, mut state: DesktopState)
+    needs { ui.WindowHost, std.sys.Fs }
+{
+    if state.active_panel != .Scenes || !state.world_frame_dirty { return }
+    let w: u32 = 384u32
+    let h: u32 = 224u32
+    let rgba = render_active_world_rgba(mut state, w, h)
+    let cur_id = state.world_image_id
+    let new_id: Option<ui.ImageId> = cur_id
+    let _ = r.with_window(ui.app.MAIN, |mut win: ui.Window| {
+        new_id = match cur_id {
+            .Some(existing) => .Some(win.replace_image(existing, rgba.view_of(), w.to_u64(), h.to_u64())),
+            .None => .Some(win.upload_image(rgba.view_of(), w.to_u64(), h.to_u64())),
+        }
+    })
+    state.world_image_id = new_id
+    state.world_frame_dirty = false
+    r.invalidate(ui.app.MAIN)
+}
+
+priv fn run_native_desktop() -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, http.Client }
+{
     let r = ui.app.Runner.open<ui.app.Main, DesktopMsg>()
     defer r.close()
     let state = DesktopState.new()
+    bootstrap_desktop_state(mut state)
     desktop_shell(state, mut r.sh)
     r.reconcile_windows()
     if !r.is_open(ui.app.MAIN) {
         return 2u8
     }
     while r.next(mut state, desktop_shell, draw_desktop_window, update_desktop) {
+        if !state.pending_io.is_empty() {
+            process_pending_io(mut state)
+            r.invalidate(ui.app.MAIN)
+        }
+        if state.active_panel == .Scenes && state.world_frame_dirty {
+            sync_world_gpu_texture(mut r, mut state)
+        }
     }
     0u8
 }
@@ -140,7 +174,7 @@ pub fn main() -> u8 {
             }
         }
         if show_help {
-            let usage = "fabushi-desktop ${fabushi_core.APP_VERSION} — Pure-Blood Native GPU Desktop GUI\nUsage: fabushi-desktop [--help] [--version] [--headless-probe] [--headless-render <png> --frames <n>]\n"
+            let usage = "fabushi-desktop ${fabushi_core.APP_VERSION} — Pure-Blood Native GPU Desktop GUI\nUsage: fabushi-desktop [--help] [--version] [--headless-probe]\n"
             return write_stdout_line(usage)
         }
         if show_version {
@@ -156,7 +190,7 @@ pub fn main() -> u8 {
         }
     }
 
-    let exit_code = provide { ui.WindowHost } {
+    let exit_code = provide { http.Client.Host, ui.WindowHost } {
         run_native_desktop()
     }
     if exit_code != 0u8 {

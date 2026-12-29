@@ -2,7 +2,7 @@
 /// and WebSocket framing for Fabushi (`caps: []`).
 Package {
     name: "fabushi_proto"
-    version: "4.0.0-beta.1"
+    version: "4.0.0-beta.2"
     src: "."
     caps: []
     deps: [

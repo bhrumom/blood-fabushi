@@ -1,4 +1,4 @@
-# Blood-Fabushi v4.0.0-beta.1 Production Compose Stack
+# Blood-Fabushi v4.0.0-beta.2 Production Compose Stack
 # Services:
 #   - fabushi-server         : Pure-Blood HTTP/1.1 + SSE + RFC 6455 WS + bsqlite WAL server
 #   - fabushi-miniapp-server : Standalone Flagship 全球法布施 & .fapp MiniApp host

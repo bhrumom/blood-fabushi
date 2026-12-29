@@ -1,19 +1,25 @@
-/// Unit, stub-HTTP, and MCP stdio tests for `fabushi_cli`.
+/// Unit, stub-HTTP, real engine, and MCP stdio tests for `fabushi_cli`.
 namespace fabushi_cli
 
-test "cli covers all 38 command families and executes offline evaluators cleanly" {
+test "cli covers all 38 command families with real engines and zero stub catch-alls" {
     assert all_cli_command_families().len() == 38u64
-    provide { http.Client.Stub(.empty()) } {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
         let opts: CliGlobalOptions = CliGlobalOptions { output: .Json, local_mode: true }
 
         let v: CliOutput = execute_cli(opts.clone(), ["version"])
-        assert v.exit_code == 0u8 && v.stdout.contains("4.0.0-beta.1")
+        assert v.exit_code == 0u8 && v.stdout.contains(fabushi_core.APP_VERSION)
 
         let sc: CliOutput = execute_cli(opts.clone(), ["scenes"])
         assert sc.exit_code == 0u8 && sc.stdout.contains("world-slices-xxl")
 
+        let sc_render: CliOutput = execute_cli(opts.clone(), ["scenes", "render", "paris-qwen4-h"])
+        assert sc_render.exit_code == 0u8 && sc_render.stdout.contains("\"rgba_bytes\":61440")
+
         let app: CliOutput = execute_cli(opts.clone(), ["app"])
         assert app.exit_code == 0u8 && app.stdout.contains("diamond")
+
+        let sutra: CliOutput = execute_cli(opts.clone(), ["app", "sutra", "heart"])
+        assert sutra.exit_code == 0u8 && sutra.stdout.contains("观自在菩萨")
 
         let probe: CliOutput = execute_cli(opts.clone(), ["ui-probe"])
         assert probe.exit_code == 0u8 && probe.stdout.contains("52")
@@ -26,23 +32,45 @@ test "cli covers all 38 command families and executes offline evaluators cleanly
 
         let good_brand: CliOutput = execute_cli(opts.clone(), ["guardrail", "check-brand", "https://connect.ombhrum.com"])
         assert good_brand.exit_code == 0u8
+
+        // Real ATProto, Proactive Gate, Moderation, Device Sync, Approve, Workflow, LTerm
+        let atp = execute_cli(opts.clone(), ["atproto", "validate", "alice.fabushi.app"])
+        assert atp.exit_code == 0u8 && atp.stdout.contains("\"handle_valid\":true") && !atp.stdout.contains("\"ready\":true")
+
+        let pro = execute_cli(opts.clone(), ["proactive"])
+        assert pro.exit_code == 0u8 && pro.stdout.contains("daily_token_cap") && !pro.stdout.contains("\"ready\":true")
+
+        let modr = execute_cli(opts.clone(), ["moderation", "screen", "Hello #fabushi"])
+        assert modr.exit_code == 0u8 && modr.stdout.contains("automod_allowed")
+
+        let dev = execute_cli(opts.clone(), ["device", "sync-code", "req-001"])
+        assert dev.exit_code == 0u8 && dev.stdout.contains("DEVICE_SYNC_CODE_DOMAIN_V1")
+
+        let appr = execute_cli(opts.clone(), ["approve", "shell", "echo ok"])
+        assert appr.exit_code == 0u8 && appr.stdout.contains("value_bound_sha256")
+
+        let lterm_ok = execute_cli(opts.clone(), ["lterm", "echo fabushi_cli_lterm_ok"])
+        assert lterm_ok.exit_code == 0u8 && lterm_ok.stdout.contains("fabushi_cli_lterm_ok")
+
+        let lterm_block = execute_cli(opts.clone(), ["lterm", "rm -rf /"])
+        assert lterm_block.exit_code == 2u8
     }
 }
 
 test "cli HTTP commands work against http.Client.Stub" {
-    provide { http.Client.Stub(.empty()) } {
-        http.ClientStubCtrl.on_get("/api/v1/status", 200u16, r#"{"ok":true,"version":"4.0.0-beta.1"}"#)
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/v1/status", 200u16, r#"{"ok":true,"version":"4.0.0"}"#)
         http.ClientStubCtrl.on_get("/api/v1/chats", 200u16, r#"{"chats":[{"id":1001,"title":"AI"}]}"#)
         let opts: CliGlobalOptions = CliGlobalOptions { server_url: "http://127.0.0.1:8080", token: "tok_test" }
         let st: CliOutput = execute_cli(opts.clone(), ["status"])
-        assert st.exit_code == 0u8 && st.stdout.contains("4.0.0-beta.1")
+        assert st.exit_code == 0u8 && st.stdout.contains("4.0.0")
 
         let ch: CliOutput = execute_cli(opts, ["chat", "list"])
         assert ch.exit_code == 0u8 && ch.stdout.contains("1001")
     }
 }
 
-test "cli MCP stdio server handles initialize and tools/call over Stdio.Capture" {
+test "cli MCP stdio server parses real tool arguments over Stdio.Capture" {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text(
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#
@@ -53,12 +81,22 @@ test "cli MCP stdio server handles initialize and tools/call over Stdio.Capture"
         )
         std.sys.Stdio.Capture.feed_text("\n")
         std.sys.Stdio.Capture.feed_text(
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fabushi.list_worlds"}}"#
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fabushi.check_ssrf","arguments":{"url":"http://169.254.169.254/latest/meta-data"}}}"#
+        )
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fabushi.check_command","arguments":{"command":"rm -rf /"}}}"#
+        )
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fabushi.dharma_sutras","arguments":{"sutra_id":"diamond","zh":true}}}"#
         )
         std.sys.Stdio.Capture.feed_text("\n")
         let rc: u8 = run_mcp_stdio_server()
         assert rc == 0u8
         let out: str = std.sys.Stdio.Capture.stdout_text()?
-        assert out.contains("FBWLD002")
+        assert out.contains("169.254.169.254") && out.contains("false")
+        assert out.contains("rm -rf /")
+        assert out.contains("如是我闻")
     }
 }

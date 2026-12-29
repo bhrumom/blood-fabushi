@@ -3,13 +3,13 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/bhrumom/blood-fabushi/main/scripts/install.sh | sh
 # Optional env:
-#   FABUSHI_VERSION=v4.0.0-beta.1
+#   FABUSHI_VERSION=v4.0.0-beta.2
 #   FABUSHI_INSTALL_DIR=$HOME/.local/bin
 
 set -eu
 
 REPO="bhrumom/blood-fabushi"
-VERSION="${FABUSHI_VERSION:-v4.0.0-beta.1}"
+VERSION="${FABUSHI_VERSION:-v4.0.0-beta.2}"
 VER_NO_V="${VERSION#v}"
 INSTALL_DIR="${FABUSHI_INSTALL_DIR:-$HOME/.local/bin}"
 

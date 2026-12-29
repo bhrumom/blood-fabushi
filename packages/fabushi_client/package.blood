@@ -4,14 +4,16 @@
 /// WebSocket reconnect/heartbeat state machine, LocalStore index, and HTTP client transport.
 Package {
     name: "fabushi_client"
-    version: "4.0.0-beta.1"
+    version: "4.0.0-beta.2"
     src: "."
-    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "fabushi_core", source: .Path { path: "../fabushi_core" } },
+        Dep { name: "fabushi_policy", source: .Path { path: "../fabushi_policy" } },
         Dep { name: "fabushi_proto", source: .Path { path: "../fabushi_proto" } },
         Dep { name: "fabushi_opencode", source: .Path { path: "../fabushi_opencode" } },
         Dep { name: "fabushi_crypto", source: .Path { path: "../fabushi_crypto" }, caps: [.Random] },
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
     ]
 }

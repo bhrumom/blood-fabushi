@@ -149,6 +149,34 @@ pub fn DoubleRatchetState.decrypt(
     }
 }
 
+/// Performs a Diffie-Hellman ratchet step rotating root key and send/recv chains for post-compromise security.
+pub fn DoubleRatchetState.dh_ratchet_step(
+    mut s: DoubleRatchetState,
+    local_ephemeral_secret: [u8; 32],
+    remote_ephemeral_public: [u8; 32],
+    is_initiator: bool,
+) fails { fabushi_core.FabushiError } {
+    let dh = x25519_checked(local_ephemeral_secret, remote_ephemeral_public)?
+    let prk = std.crypto.hkdf_sha256_extract(s.root_key, dh)
+    let new_root: [u8; 32] = [0u8; 32]
+    let r1 = try std.crypto.hkdf_sha256_expand_into(prk, std.bytes.of_str("fabushi-dr-root-v1").view_of(), mut new_root)
+    if r1 is .Err(_) {
+        fail fabushi_core.FabushiError.Internal { message: "DH ratchet root HKDF failed" }
+    }
+    let c1 = std.crypto.hmac_sha256(new_root, std.bytes.of_str("chain-a").view_of())
+    let c2 = std.crypto.hmac_sha256(new_root, std.bytes.of_str("chain-b").view_of())
+    s.root_key = new_root
+    if is_initiator {
+        s.send_chain_key = c1
+        s.recv_chain_key = c2
+    } else {
+        s.send_chain_key = c2
+        s.recv_chain_key = c1
+    }
+    s.send_counter = 0u32
+    s.recv_counter = 0u32
+}
+
 // --- Group Sender Key State ---
 
 @derive(Copy, std.Eq, std.Show)
@@ -176,6 +204,41 @@ pub fn SenderKeyState.encrypt_group(
             ciphertext_b64: std.enc.base64_str(out.view_of(), std.enc.Base64.Standard),
         },
         .Err(_) => fail fabushi_core.FabushiError.Internal { message: "SenderKey encrypt failed" },
+    }
+}
+
+/// Decrypts a group SenderKey ciphertext advancing the chain forward safely.
+pub fn SenderKeyState.decrypt_group(
+    mut sk: SenderKeyState,
+    group_id: i64,
+    ct: RatchetCiphertext,
+) -> Vec<u8> fails { fabushi_core.FabushiError } {
+    if ct.counter < sk.iteration || ct.counter - sk.iteration > 1000u32 {
+        fail fabushi_core.FabushiError.AuthFailed { message: "SenderKey iteration out of window" }
+    }
+    while sk.iteration < ct.counter {
+        let (_, next_chain) = ratchet_step(sk.chain_key)
+        sk.chain_key = next_chain
+        sk.iteration += 1u32
+    }
+    let (msg_key, next_chain) = ratchet_step(sk.chain_key)
+    let sealed = match (try std.enc.base64_decode_vec(std.bytes.of_str(ct.ciphertext_b64).view_of(), std.enc.Base64.Standard)) {
+        .Ok(v) => v,
+        .Err(_) => fail fabushi_core.FabushiError.Validation { message: "Invalid base64 SenderKey ciphertext" },
+    }
+    if sealed.len() < 16u64 {
+        fail fabushi_core.FabushiError.Validation { message: "Truncated SenderKey ciphertext" }
+    }
+    let aad_s = "group:$group_id:${sk.key_id}:${ct.counter}"
+    let out = std.bytes.Bytes.with_capacity(sealed.len() - 16u64)
+    let res = try std.crypto.chacha20_poly1305_open(msg_key, counter_nonce(ct.counter), std.bytes.of_str(aad_s).view_of(), sealed.view_of(), mut out)
+    match res {
+        .Ok(_) => {
+            sk.chain_key = next_chain
+            sk.iteration += 1u32
+            std.bytes.Bytes.into_vec(move out)
+        }
+        .Err(_) => fail fabushi_core.FabushiError.AuthFailed { message: "SenderKey AEAD tag mismatch" },
     }
 }
 

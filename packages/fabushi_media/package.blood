@@ -4,7 +4,7 @@
 /// SHA-256 Content-Addressed Storage (CAS), audio RMS/VAD, and 240px round VideoNote metadata.
 Package {
     name: "fabushi_media"
-    version: "4.0.0-beta.1"
+    version: "4.0.0-beta.2"
     src: "."
     caps: [.Fs]
     deps: [

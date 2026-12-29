@@ -2,7 +2,7 @@
 /// (`<60ms` VAD barge-in, 320-chunk playback cap, generation-fenced reconnect, 333-emoji fingerprint).
 Package {
     name: "fabushi_webrtc"
-    version: "4.0.0-beta.1"
+    version: "4.0.0-beta.2"
     src: "."
     caps: [.Random]
     deps: [

@@ -3,7 +3,7 @@
 /// and MiniApp OAuth/Payments/Entitlements (`caps: []`, zero unsafe).
 Package {
     name: "fabushi_subscription"
-    version: "4.0.0-beta.1"
+    version: "4.0.0-beta.2"
     src: "."
     caps: []
     deps: [

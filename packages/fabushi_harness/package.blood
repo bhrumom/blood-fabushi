@@ -7,14 +7,15 @@
 /// and Site-as-a-Bot Federation (`fabushi.site/v1`).
 Package {
     name: "fabushi_harness"
-    version: "4.0.0-beta.1"
+    version: "4.0.0-beta.2"
     src: "."
-    caps: [.Clock, .Fs, .Random]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "fabushi_core", source: .Path { path: "../fabushi_core" } },
         Dep { name: "fabushi_opencode", source: .Path { path: "../fabushi_opencode" } },
         Dep { name: "fabushi_policy", source: .Path { path: "../fabushi_policy" } },
         Dep { name: "fabushi_crypto", source: .Path { path: "../fabushi_crypto" }, caps: [.Random] },
         Dep { name: "fabushi_subscription", source: .Path { path: "../fabushi_subscription" } },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
     ]
 }

@@ -1,0 +1,411 @@
+/// Live Desktop I/O Bridge:
+/// Connects `DesktopState` to `~/.fabushi/config.json`, `~/.fabushi/session.json`,
+/// `~/.fabushi/skills/`, `~/.fabushi/memory_facts.json`, `fabushi_client.FabushiApiClient`,
+/// `fabushi_harness.invoke_llm_live` (all 51 providers / 4 wire protocols),
+/// confined local tools, workflow DAGs, SSRF-guarded browser fetch, and `.fworld` v2 3D GPU frames.
+namespace fabushi_desktop
+
+/// Bootstraps desktop state from disk on startup (`~/.fabushi/config.json`, `session.json`,
+/// skills DFA scan, durable memory, and current workspace file listing).
+pub fn bootstrap_desktop_state(mut s: DesktopState) needs { std.sys.Fs, std.sys.Env } {
+    let home = fabushi_harness.resolve_fabushi_home()
+    let cfg = fabushi_harness.load_user_config_from(home)
+    let themes = fabushi_ui_specs.all_theme_presets()
+    for ti in 0u64..themes.len() {
+        if fabushi_core.ascii_lower(themes[ti].id) == fabushi_core.ascii_lower(cfg.theme_id) {
+            s.theme_preset_idx = ti
+            break
+        }
+    }
+    s.locale_zh = cfg.locale_zh
+    if !cfg.server_url.trim().is_empty() {
+        s.server_origin = cfg.server_url.clone()
+        s.auth_server_url = cfg.server_url.clone()
+    }
+    // Sync active provider selection & saved credentials
+    let presets = fabushi_harness.builtin_provider_presets()
+    for i in 0u64..presets.len() {
+        if fabushi_core.ascii_lower(presets[i].id) == fabushi_core.ascii_lower(cfg.active_provider_id) {
+            s.provider_idx = i
+            break
+        }
+    }
+    s.user_config = cfg
+    if s.provider_idx < presets.len() {
+        let p = presets[s.provider_idx]
+        if s.user_config.find_provider(p.id) is .Some(saved) {
+            s.provider_api_key = saved.api_key
+            s.provider_base_url = if !saved.base_url.is_empty() { saved.base_url } else { p.base_url.clone() }
+            s.provider_model = if !saved.model.is_empty() { saved.model } else { p.default_model.clone() }
+        }
+    }
+    // Restore saved session if present
+    if fabushi_client.load_session_from(home) is .Some(sess) {
+        if !sess.token.is_empty() {
+            s.authenticated = true
+            s.auth_token = sess.token
+            s.current_username = sess.username
+            s.current_display_name = if !sess.display_name.is_empty() { sess.display_name } else { s.current_username.clone() }
+            if !sess.server_url.is_empty() {
+                s.server_origin = sess.server_url.clone()
+                s.auth_server_url = sess.server_url
+            }
+        }
+    }
+    // Load skills & durable memory from ~/.fabushi
+    s.loaded_skills = fabushi_harness.load_skills_from_disk("$home/skills")
+    s.memory_engine = fabushi_harness.load_memory_from_disk(home)
+    // Load real workspace root files for Workspace IDE panel
+    if (try std.sys.Fs.list(".")) is .Ok(entries) {
+        let files: Vec<str> = []
+        for i in 0u64..entries.len() {
+            if files.len() >= 32u64 { break }
+            let n = entries[i].name.clone()
+            if !n.starts_with(".") { files.push(n) }
+        }
+        if !files.is_empty() {
+            s.ide_files = files
+        }
+    }
+}
+
+priv fn append_reply_to_dialog(mut s: DesktopState, dialog_id: u64, sender: str, text: str, kind_tag: str) {
+    for i in 0u64..s.threads.len() {
+        if s.threads[i].dialog_id == dialog_id {
+            let nid = s.threads[i].messages.len() + 5000u64
+            s.threads[i].messages.push(DesktopMessage {
+                id: nid,
+                sender: sender.clone(),
+                text: text.clone(),
+                ts_label: "刚刚",
+                outgoing: false,
+                kind_tag: kind_tag.clone(),
+            })
+            break
+        }
+    }
+    for i in 0u64..s.dialogs.len() {
+        if s.dialogs[i].id == dialog_id {
+            s.dialogs[i].preview = text.clone()
+            break
+        }
+    }
+}
+
+priv fn resolve_desktop_llm_credentials(s: DesktopState) -> (str, str, str, str) needs { std.sys.Env } {
+    let presets = fabushi_harness.builtin_provider_presets()
+    let pid = if s.provider_idx < presets.len() { presets[s.provider_idx].id.clone() } else { "openai" }
+    let key = s.provider_api_key.trim().clone()
+    let base = s.provider_base_url.trim().clone()
+    let model = s.provider_model.trim().clone()
+    if key.is_empty() {
+        if s.user_config.find_provider(pid) is .Some(saved) {
+            if !saved.api_key.trim().is_empty() { key = saved.api_key.trim().clone() }
+            if base.is_empty() && !saved.base_url.is_empty() { base = saved.base_url }
+            if model.is_empty() && !saved.model.is_empty() { model = saved.model }
+        }
+    }
+    if key.is_empty() {
+        if std.sys.Env.var("FABUSHI_LLM_API_KEY") is .Some(k) && !k.trim().is_empty() { key = k.trim().clone() }
+        else if std.sys.Env.var("OPENAI_API_KEY") is .Some(k) && !k.trim().is_empty() { key = k.trim().clone() }
+        else if std.sys.Env.var("DEEPSEEK_API_KEY") is .Some(k) && !k.trim().is_empty() {
+            key = k.trim().clone()
+            pid = "deepseek"
+        } else if std.sys.Env.var("ANTHROPIC_API_KEY") is .Some(k) && !k.trim().is_empty() {
+            key = k.trim().clone()
+            pid = "anthropic"
+        }
+    }
+    (pid, base, key, model)
+}
+
+priv fn handle_slash_command(mut s: DesktopState, dialog_id: u64, text: str) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock, http.Client }
+{
+    let t = text.trim()
+    if !t.starts_with("/") { return false }
+    if t == "/help" {
+        let help_txt = "可用斜杠命令：\n- `/help` — 查看命令列表\n- `/status` — 查看当前账号、AI 厂商与存储状态\n- `/ls` — 列出当前工作区文件\n- `/read <路径>` — 读取受限工作区文件\n- `/run <命令>` — 在安全护栏下执行终端命令\n- `/sutra` — 随机展示一部全球法布施经典开卷经文\n- `/clear` — 清空当前会话消息"
+        append_reply_to_dialog(mut s, dialog_id, "Fabushi 系统", help_txt, "markdown")
+        return true
+    }
+    if t == "/status" {
+        let (pid, _, key, model) = resolve_desktop_llm_credentials(s)
+        let key_st = if key.is_empty() { "未配置 (请在 AI 伙伴或设置中填入 API Key)" } else { "已配置 ✓" }
+        let msg = "服务器：${s.server_origin}\n登录状态：${if s.authenticated { s.current_display_name } else { "未登录（本地离线模式）" }}\nAI 厂商：$pid ($model) · 密钥：$key_st\n已加载技能：${s.loaded_skills.len()} 个 · 持久记忆：${s.memory_engine.facts.len()} 条"
+        append_reply_to_dialog(mut s, dialog_id, "Fabushi 系统", msg, "status")
+        return true
+    }
+    if t == "/clear" {
+        for i in 0u64..s.threads.len() {
+            if s.threads[i].dialog_id == dialog_id { s.threads[i].messages.clear() }
+        }
+        return true
+    }
+    if t == "/sutra" {
+        let sutras = fabushi_harness.flagship_dharma_sutras()
+        let cur = sutras[s.dharma_sutra_idx % sutras.len()]
+        let opening = fabushi_harness.sutra_opening_text(cur.id, s.locale_zh)
+        append_reply_to_dialog(mut s, dialog_id, "全球法布施 · ${cur.title_zh}", opening, "dharma")
+        return true
+    }
+    if t == "/ls" {
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let r = fabushi_harness.execute_builtin_tool(".", "list_files", ".", "", mut s.memory_engine, now_ms)
+        let out = if r.ok { "```\n${r.output}\n```" } else { "执行失败：${r.blocked_reason}" }
+        append_reply_to_dialog(mut s, dialog_id, "工具 · list_files", out, "code")
+        return true
+    }
+    if t.starts_with("/read ") && t.len() > 6u64 {
+        let rel = t[6u64..t.len()].trim().clone()
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let r = fabushi_harness.execute_builtin_tool(".", "read_file", rel, "", mut s.memory_engine, now_ms)
+        let out = if r.ok { "```\n${r.output}\n```" } else { "读取被拒绝：${r.blocked_reason}" }
+        append_reply_to_dialog(mut s, dialog_id, "工具 · read_file", out, "code")
+        return true
+    }
+    if t.starts_with("/run ") && t.len() > 5u64 {
+        let cmd = t[5u64..t.len()].trim().clone()
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let r = fabushi_harness.execute_builtin_tool(".", "shell", cmd, "", mut s.memory_engine, now_ms)
+        let out = if r.ok { "```\n${r.output}\n```" } else { "安全拦截：${r.blocked_reason}" }
+        append_reply_to_dialog(mut s, dialog_id, "工具 · shell", out, "code")
+        return true
+    }
+    false
+}
+
+/// Drains and executes all queued live I/O actions from `s.pending_io`.
+pub fn process_pending_io(mut s: DesktopState)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, http.Client }
+{
+    if s.pending_io.is_empty() { return }
+    let actions = s.pending_io.clone()
+    s.pending_io = []
+    let home = fabushi_harness.resolve_fabushi_home()
+
+    for i in 0u64..actions.len() {
+        match actions[i] {
+            .SaveUserConfig => {
+                s.user_config.server_url = s.server_origin.clone()
+                let _ = try fabushi_harness.save_user_config_to(home, s.user_config)
+            },
+            .AuthLogin => {
+                let api = fabushi_client.FabushiApiClient.new(s.auth_server_url, .None)
+                match try api.login(s.auth_username.trim(), s.auth_password) {
+                    .Ok(sess) => {
+                        s.authenticated = true
+                        s.server_connected = true
+                        s.auth_token = sess.token.clone()
+                        s.current_username = sess.username.clone()
+                        s.current_display_name = if !sess.display_name.is_empty() { sess.display_name.clone() } else { sess.username.clone() }
+                        s.auth_status_msg = "登录成功：${s.current_display_name}"
+                        s.toast_message = "已登录 ${s.current_display_name} (${s.auth_server_url})"
+                        let _ = try fabushi_client.save_session_to(home, fabushi_client.PersistedSession {
+                            server_url: s.auth_server_url.clone(),
+                            user_id: sess.user_id,
+                            username: sess.username,
+                            display_name: sess.display_name,
+                            token: sess.token,
+                        })
+                        s.active_modal = s.modal_stack.pop()
+                        s.pending_io.push(.SyncServerChats)
+                    },
+                    .Err(e) => {
+                        s.auth_status_msg = "登录失败：$e"
+                    },
+                }
+            },
+            .AuthRegister => {
+                let api = fabushi_client.FabushiApiClient.new(s.auth_server_url, .None)
+                let disp = if s.auth_display_name.trim().is_empty() { s.auth_username.trim().clone() } else { s.auth_display_name.trim().clone() }
+                match try api.register(s.auth_username.trim(), disp, s.auth_password) {
+                    .Ok(sess) => {
+                        s.authenticated = true
+                        s.server_connected = true
+                        s.auth_token = sess.token.clone()
+                        s.current_username = sess.username.clone()
+                        s.current_display_name = sess.display_name.clone()
+                        s.auth_status_msg = "注册并登录成功：${s.current_display_name}"
+                        s.toast_message = "欢迎加入 Fabushi，${s.current_display_name}！"
+                        let _ = try fabushi_client.save_session_to(home, fabushi_client.PersistedSession {
+                            server_url: s.auth_server_url.clone(),
+                            user_id: sess.user_id,
+                            username: sess.username,
+                            display_name: sess.display_name,
+                            token: sess.token,
+                        })
+                        s.active_modal = s.modal_stack.pop()
+                    },
+                    .Err(e) => {
+                        s.auth_status_msg = "注册失败：$e"
+                    },
+                }
+            },
+            .AuthLogout => {
+                if !s.auth_token.is_empty() {
+                    let api = fabushi_client.FabushiApiClient.new(s.server_origin, .Some(s.auth_token.clone()))
+                    let _ = try api.logout()
+                }
+                fabushi_client.clear_session_in(home)
+                s.toast_message = if s.locale_zh { "已安全退出登录" } else { "Signed out cleanly" }
+            },
+            .SyncServerChats => {
+                let tok_opt: Option<str> = if s.auth_token.is_empty() { .None } else { .Some(s.auth_token.clone()) }
+                let api = fabushi_client.FabushiApiClient.new(s.server_origin, tok_opt)
+                if (try api.list_chats()) is .Ok(remote_chats) && !remote_chats.is_empty() {
+                    s.server_connected = true
+                    s.toast_message = "已从服务器同步 ${remote_chats.len()} 个会话"
+                }
+            },
+            .SendLiveMessage { dialog_id, text, is_ai } => {
+                // 1. Slash commands execute immediately locally
+                if handle_slash_command(mut s, dialog_id, text) {
+                    continue
+                }
+                // 2. Sync to self-hosted server if authenticated
+                if s.authenticated && !s.auth_token.is_empty() {
+                    let api = fabushi_client.FabushiApiClient.new(s.server_origin, .Some(s.auth_token.clone()))
+                    let _ = try api.send_message(dialog_id.to_i64(), text, 0i64)
+                }
+                // 3. Real Multi-Protocol LLM reply for AI Partner chat
+                if is_ai {
+                    let (pid, base, key, model) = resolve_desktop_llm_credentials(s)
+                    let is_local = pid == "ollama" || pid == "lmstudio" || pid == "vllm" || base.starts_with("http://127.0.0.1") || base.starts_with("http://localhost")
+                    if key.is_empty() && !is_local {
+                        let guide = if s.locale_zh {
+                            "当前尚未配置 **$pid** 的 API Key，因此未发出网络请求。\n请点击左侧「AI 伙伴」或「设置 → AI 厂商」，填入 OpenAI / DeepSeek / Claude / Gemini 密钥，或切换至本地 Ollama 运行时，即可开启真实对话。也可直接输入 `/help` 体验本地工具命令。"
+                        } else {
+                            "No API key configured for **$pid** yet. Open AI Agents or Settings -> AI Providers to enter an API key (or choose local Ollama), or type `/help` for local tool commands."
+                        }
+                        append_reply_to_dialog(mut s, dialog_id, "法布施 AI · 配置提示", guide, "markdown")
+                    } else {
+                        let history: Vec<fabushi_harness.ChatMessage> = []
+                        let tidx = s.active_thread_index()
+                        if tidx < s.threads.len() {
+                            let ms = s.threads[tidx].messages
+                            let start = if ms.len() > 8u64 { ms.len() - 8u64 } else { 0u64 }
+                            for mi in start..ms.len() {
+                                history.push(fabushi_harness.ChatMessage {
+                                    role: if ms[mi].outgoing { "user" } else { "assistant" },
+                                    content: ms[mi].text.clone(),
+                                })
+                            }
+                        }
+                        let req = fabushi_harness.LlmRequest {
+                            provider_id: pid.clone(),
+                            base_url: base,
+                            api_key: key,
+                            model,
+                            system_prompt: "You are Fabushi AI Assistant running on Pure-Blood Fabushi Desktop.",
+                            messages: history,
+                        }
+                        match try fabushi_harness.invoke_llm_live(req) {
+                            .Ok(reply) => {
+                                append_reply_to_dialog(mut s, dialog_id, "法布施 AI (${reply.model})", reply.content, "markdown")
+                            },
+                            .Err(err) => {
+                                append_reply_to_dialog(mut s, dialog_id, "法布施 AI · 连接错误", "上游模型调用失败 ($pid)：$err", "error")
+                            },
+                        }
+                    }
+                }
+            },
+            .TestActiveProvider => {
+                let (pid, base, key, model) = resolve_desktop_llm_credentials(s)
+                match try fabushi_harness.test_provider_connection(pid.clone(), base, key, model) {
+                    .Ok(r) => {
+                        s.provider_test_status = "连接成功 ✓ (${r.model}, ${r.latency_ms}ms): ${r.content}"
+                    },
+                    .Err(e) => {
+                        s.provider_test_status = "连接失败：$e"
+                    },
+                }
+            },
+            .RunMcpTool { tool, arg1, arg2 } => {
+                let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                let r = fabushi_harness.execute_builtin_tool(".", tool, arg1, arg2, mut s.memory_engine, now_ms)
+                s.mcp_tool_output = if r.ok {
+                    "[${r.tool_name} OK]\n${r.output}"
+                } else {
+                    "[${r.tool_name} BLOCKED] ${r.blocked_reason}"
+                }
+            },
+            .RunSampleWorkflow => {
+                let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                let wf = fabushi_harness.WorkflowSpec {
+                    id: "wf_desktop_check",
+                    name: "Zero-Token Workspace Audit",
+                    nodes: [
+                        fabushi_harness.FlowNode { id: "save", kind: .Run, next_ids: ["fmt"], ops: [.KvSet], script_body: "Pure-Blood Desktop DAG Healthy" },
+                        fabushi_harness.FlowNode { id: "fmt", kind: .Run, next_ids: [], ops: [.Transform], script_body: "Workflow Output => {{save}}" },
+                    ],
+                }
+                let rep = fabushi_harness.execute_workflow_dag(wf, ".", mut s.memory_engine, now_ms)
+                s.workflow_log = "Workflow ${rep.workflow_id}: ok=${rep.ok}, steps=${rep.steps_executed}"
+                s.toast_message = s.workflow_log.clone()
+            },
+            .FetchBrowserPage { url } => {
+                let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                let r = fabushi_harness.execute_builtin_tool(".", "http_fetch", url, "", mut s.memory_engine, now_ms)
+                s.browser_preview_body = if r.ok { r.output } else { "SSRF/安全策略拦截：${r.blocked_reason}" }
+            },
+            .ReadWorkspaceFile { rel_path } => {
+                let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                let r = fabushi_harness.execute_builtin_tool(".", "read_file", rel_path, "", mut s.memory_engine, now_ms)
+                s.ide_file_content = if r.ok { r.output } else { "无法读取：${r.blocked_reason}" }
+            },
+            .RunWorkspaceShell { cmd } => {
+                let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                let r = fabushi_harness.execute_builtin_tool(".", "shell", cmd, "", mut s.memory_engine, now_ms)
+                let line = if r.ok { "$ $cmd\n${r.output}" } else { "$ $cmd\n[BLOCKED] ${r.blocked_reason}" }
+                s.ide_terminal_output = line.clone()
+                s.remote_output_log.push(line)
+            },
+            .SaveMemoryFact { .. } => {
+                let _ = try fabushi_harness.save_memory_to_disk(home, s.memory_engine)
+            },
+            .ReloadWorldScene { .. } => {
+                s.world_frame_dirty = true
+            },
+        }
+    }
+}
+
+/// Loads the active `.fworld` v2 archive from `assets/market_worlds/<slug>.fworld` (falling back
+/// to procedural 3D architectural geometry for unbundled scenes) and rasterizes a real 3D Z-buffered RGBA8 frame.
+pub fn render_active_world_rgba(mut s: DesktopState, width: u32, height: u32) -> Vec<u8> needs { std.sys.Fs } {
+    let worlds = fabushi_fworld.builtin_world_catalog()
+    let idx = if worlds.len() > 0u64 { s.active_world_idx % worlds.len() } else { 0u64 }
+    let slug = if idx < worlds.len() { worlds[idx].slug.clone() } else { "paris-qwen4-h" }
+    let title = if idx < worlds.len() { worlds[idx].title.clone() } else { "Paris" }
+
+    let loaded_scene: Option<fabushi_fworld.FWorldScene> = .None
+    let candidates: Vec<str> = [
+        "assets/market_worlds/$slug.fworld",
+        "./assets/market_worlds/$slug.fworld",
+        "../assets/market_worlds/$slug.fworld",
+        "../Resources/assets/market_worlds/$slug.fworld",
+        "/usr/share/fabushi/assets/market_worlds/$slug.fworld",
+    ]
+    for ci in 0u64..candidates.len() {
+        let raw_opt: Option<Vec<u8>> = try std.sys.Fs.read(candidates[ci])
+        if raw_opt is .Some(raw) {
+            if (try fabushi_fworld.decode_fworld_archive(raw.view_of(), slug, title)) is .Ok(sc) {
+                s.world_loaded_summary = "FBWLD002 Disk Archive: ${sc.meshes.len()} meshes, ${sc.instances.len()} instances, ${sc.vertices.len()} verts"
+                loaded_scene = .Some(move sc)
+                break
+            }
+        }
+    }
+    let scene = match move loaded_scene {
+        .Some(sc) => move sc,
+        .None => {
+            let proc_sc = fabushi_fworld.build_procedural_landmark_world(slug, title)
+            s.world_loaded_summary = "Procedural 3D Architecture: ${proc_sc.meshes.len()} meshes, ${proc_sc.vertices.len()} verts"
+            move proc_sc
+        },
+    }
+    let cam = fabushi_fworld.evaluate_scene_camera(scene, s.world_tour_t)
+    fabushi_fworld.rasterize_fworld_scene(scene, width, height, cam, s.world_yaw, s.world_pitch, s.world_zoom, 48_000u64)
+}

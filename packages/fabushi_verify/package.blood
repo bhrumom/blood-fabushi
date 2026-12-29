@@ -4,10 +4,10 @@
 /// and benchmarks 1000x fast-index / Fenwick / BM25F / waveform hot paths.
 Package {
     name: "fabushi_verify"
-    version: "4.0.0-beta.1"
+    version: "4.0.0-beta.2"
     src: "."
     entry: "fabushi_verify.main"
-    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "fabushi_core", source: .Path { path: "../fabushi_core" } },
         Dep { name: "fabushi_opencode", source: .Path { path: "../fabushi_opencode" } },
@@ -16,6 +16,6 @@ Package {
         Dep { name: "fabushi_subscription", source: .Path { path: "../fabushi_subscription" } },
         Dep { name: "fabushi_fworld", source: .Path { path: "../fabushi_fworld" } },
         Dep { name: "fabushi_media", source: .Path { path: "../fabushi_media" }, caps: [.Fs] },
-        Dep { name: "fabushi_harness", source: .Path { path: "../fabushi_harness" }, caps: [.Clock, .Fs, .Random] },
+        Dep { name: "fabushi_harness", source: .Path { path: "../fabushi_harness" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
     ]
 }

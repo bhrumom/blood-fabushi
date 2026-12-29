@@ -1,5 +1,34 @@
 /// Built-in MCP 2025-11-25 stdio server for `fabushi mcp serve-stdio`.
+/// Parses real JSON-RPC `tools/call` arguments and executes real Fabushi engines.
 namespace fabushi_cli
+
+@derive(std.Json)
+priv struct McpSearchArgs {
+    pub query: str = "message search",
+    pub limit: u64 = 8u64,
+}
+
+@derive(std.Json)
+priv struct McpUrlArgs {
+    pub url: str = "https://connect.ombhrum.com",
+    pub allow_private: bool = false,
+}
+
+@derive(std.Json)
+priv struct McpCmdArgs {
+    pub command: str = "ls -la",
+}
+
+@derive(std.Json)
+priv struct McpSutraArgs {
+    pub sutra_id: str = "",
+    pub zh: bool = true,
+}
+
+@derive(std.Json)
+priv struct McpProviderArgs {
+    pub query: str = "",
+}
 
 pub fn build_default_tool_catalog() -> fabushi_harness.FabushiToolCatalog {
     let cat: fabushi_harness.FabushiToolCatalog = fabushi_harness.FabushiToolCatalog.new()
@@ -20,10 +49,26 @@ pub fn build_default_tool_catalog() -> fabushi_harness.FabushiToolCatalog {
         tier: .DirectCore,
     })
     cat.register(fabushi_harness.ToolSpec {
+        name: "read_file",
+        summary: "Read workspace file",
+        description: "Read a confined file inside the active Fabushi workspace",
+        tags: "file read workspace code",
+        schema_json: "{}",
+        tier: .DirectCore,
+    })
+    cat.register(fabushi_harness.ToolSpec {
+        name: "shell",
+        summary: "Run guarded shell command",
+        description: "Execute workspace shell command guarded by 47/18 danger rules",
+        tags: "shell terminal exec command",
+        schema_json: "{}",
+        tier: .DirectCore,
+    })
+    cat.register(fabushi_harness.ToolSpec {
         name: "browser_navigate",
         summary: "Navigate browser",
         description: "Navigate controlled browser respecting SSRF and CDP allowlist",
-        tags: "browser web cdp",
+        tags: "browser web cdp http fetch",
         schema_json: "{}",
         tier: .Deferred,
     })
@@ -31,7 +76,7 @@ pub fn build_default_tool_catalog() -> fabushi_harness.FabushiToolCatalog {
         name: "cua_click",
         summary: "Desktop CUA click",
         description: "Execute gated CUA 3.0 desktop interaction",
-        tags: "cua desktop computer",
+        tags: "cua desktop computer click",
         schema_json: "{}",
         tier: .Deferred,
     })
@@ -41,12 +86,12 @@ pub fn build_default_tool_catalog() -> fabushi_harness.FabushiToolCatalog {
 pub fn build_fabushi_mcp_session() -> mcp.Session fails { mcp.Error } {
     let tools: Vec<mcp.Tool> = [
         mcp.Tool.new("fabushi.status", "Return Fabushi runtime version, canonical brand, and engine parity summary.", mcp.Schema.empty_object()),
-        mcp.Tool.new("fabushi.search_tools", "Search Fabushi 2-tier progressive tool catalog via field-normalized BM25F.", mcp.Schema.empty_object()),
-        mcp.Tool.new("fabushi.list_providers", "List all 51 AI Gateway provider presets and 12 Link-Subscription drivers.", mcp.Schema.empty_object()),
-        mcp.Tool.new("fabushi.check_ssrf", "Validate URL against Fabushi SSRF / IPv4-IPv6 / file:// policy.", mcp.Schema.empty_object()),
-        mcp.Tool.new("fabushi.check_command", "Evaluate shell command against 47 forbidden prefixes and 18 danger rules.", mcp.Schema.empty_object()),
+        mcp.Tool.new("fabushi.search_tools", "Search Fabushi 2-tier progressive tool catalog via field-normalized BM25F. Args: {query, limit}.", mcp.Schema.empty_object()),
+        mcp.Tool.new("fabushi.list_providers", "List all 51 AI Gateway provider presets and 12 Link-Subscription drivers. Optional {query}.", mcp.Schema.empty_object()),
+        mcp.Tool.new("fabushi.check_ssrf", "Validate URL against Fabushi SSRF / IPv4-IPv6 / file:// policy. Args: {url, allow_private}.", mcp.Schema.empty_object()),
+        mcp.Tool.new("fabushi.check_command", "Evaluate shell command against 47 forbidden prefixes and 18 danger rules. Args: {command}.", mcp.Schema.empty_object()),
         mcp.Tool.new("fabushi.list_worlds", "List all 14 flagship 3D .fworld v2 scenes.", mcp.Schema.empty_object()),
-        mcp.Tool.new("fabushi.dharma_sutras", "List the 8 sutras and 4 broadcast presets in Flagship 全球法布施 MiniApp.", mcp.Schema.empty_object()),
+        mcp.Tool.new("fabushi.dharma_sutras", "List the 8 sutras or read opening text when {sutra_id} is given.", mcp.Schema.empty_object()),
         mcp.Tool.new("fabushi.billing_plans", "List all 5 Fabushi subscription tiers and allowance windows.", mcp.Schema.empty_object()),
     ]
     let catalog: mcp.Catalog = mcp.Catalog.new(tools: move tools)?
@@ -58,31 +103,81 @@ pub fn build_fabushi_mcp_session() -> mcp.Session fails { mcp.Error } {
     mcp.Session.new(move config, move catalog)?
 }
 
-pub fn dispatch_mcp_tool(name: str) -> mcp.Tool.Result {
+pub fn dispatch_mcp_tool(name: str, arguments_raw: str = "{}") -> mcp.Tool.Result {
+    let raw_trimmed = if arguments_raw.trim().is_empty() { "{}" } else { arguments_raw.trim().clone() }
     if name == "fabushi.status" {
         mcp.Tool.Result.text(
             "{\"brand\":\"${fabushi_core.BRAND_NAME}\",\"version\":\"${fabushi_core.APP_VERSION}\",\"origin\":\"${fabushi_core.DEFAULT_SERVER_URL}\",\"zero_unsafe\":true}"
         )
     } else if name == "fabushi.search_tools" {
+        let args = match try std.json.decode<McpSearchArgs>(raw_trimmed) {
+            .Ok(a) => a,
+            .Err(_) => McpSearchArgs {},
+        }
         let cat: fabushi_harness.FabushiToolCatalog = build_default_tool_catalog()
-        let hits: Vec<fabushi_harness.ToolSearchHit> = cat.search_bm25f("message search", 5u64)
-        mcp.Tool.Result.text("{\"hits\":${hits.len()},\"core_tools\":${cat.active_tier1_tools(.None).len()}}")
+        let lim = if args.limit == 0u64 { 8u64 } else { args.limit }
+        let hits: Vec<fabushi_harness.ToolSearchHit> = cat.search_bm25f(args.query, lim)
+        let enc = std.json.encode_pretty(hits)
+        mcp.Tool.Result.text(move enc)
     } else if name == "fabushi.list_providers" {
+        let args = match try std.json.decode<McpProviderArgs>(raw_trimmed) {
+            .Ok(a) => a,
+            .Err(_) => McpProviderArgs {},
+        }
         let presets: Vec<fabushi_harness.ProviderPreset> = fabushi_harness.builtin_provider_presets()
         let drivers: Vec<fabushi_harness.IntegrationDriverSpec> = fabushi_harness.builtin_link_subscription_drivers()
-        mcp.Tool.Result.text("{\"providers\":${presets.len()},\"link_sub_drivers\":${drivers.len()}}")
+        let q = fabushi_core.ascii_lower(args.query.trim())
+        if q.is_empty() {
+            mcp.Tool.Result.text("{\"providers\":${presets.len()},\"link_sub_drivers\":${drivers.len()}}")
+        } else {
+            let matched: Vec<fabushi_harness.ProviderPreset> = []
+            for i in 0u64..presets.len() {
+                let p = presets[i]
+                if fabushi_core.ascii_lower(p.id).contains(q) || fabushi_core.ascii_lower(p.display_name).contains(q) {
+                    matched.push(p.clone())
+                }
+            }
+            let enc = std.json.encode_pretty(matched)
+            mcp.Tool.Result.text(move enc)
+        }
     } else if name == "fabushi.check_ssrf" {
-        mcp.Tool.Result.text("{\"policy\":\"fail_closed\",\"blocks_file_scheme\":true,\"blocks_imds\":true,\"blocks_ipv6_ula\":true}")
+        let args = match try std.json.decode<McpUrlArgs>(raw_trimmed) {
+            .Ok(a) => a,
+            .Err(_) => McpUrlArgs {},
+        }
+        let verdict = fabushi_policy.validate_outbound_url(args.url, args.allow_private, false)
+        let allowed = verdict.is_allowed()
+        mcp.Tool.Result.text("{\"url\":\"${args.url}\",\"allowed\":${allowed},\"policy\":\"fail_closed\"}")
     } else if name == "fabushi.check_command" {
-        mcp.Tool.Result.text("{\"forbidden_prefixes\":47,\"danger_rules\":18,\"doom_loop_threshold\":3}")
+        let args = match try std.json.decode<McpCmdArgs>(raw_trimmed) {
+            .Ok(a) => a,
+            .Err(_) => McpCmdArgs {},
+        }
+        let danger = fabushi_harness.match_builtin_danger_rule(args.command)
+        let safe = danger is .None
+        let rule = danger ?? ""
+        mcp.Tool.Result.text("{\"command\":\"${args.command}\",\"safe\":${safe},\"matched_rule\":\"${rule}\",\"forbidden_prefixes\":47,\"danger_rules\":18}")
     } else if name == "fabushi.list_worlds" {
         let worlds: Vec<fabushi_fworld.FWorldCatalogEntry> = fabushi_fworld.builtin_world_catalog()
-        mcp.Tool.Result.text("{\"worlds\":${worlds.len()},\"magic\":\"FBWLD002\"}")
+        let enc = std.json.encode_pretty(worlds)
+        mcp.Tool.Result.text(move enc)
     } else if name == "fabushi.dharma_sutras" {
-        let sutras: Vec<fabushi_harness.DharmaSutraSpec> = fabushi_harness.flagship_dharma_sutras()
-        mcp.Tool.Result.text("{\"app_id\":\"com.fabushi.global-dharma\",\"sutras\":${sutras.len()},\"broadcast_presets\":4}")
+        let args = match try std.json.decode<McpSutraArgs>(raw_trimmed) {
+            .Ok(a) => a,
+            .Err(_) => McpSutraArgs {},
+        }
+        if !args.sutra_id.trim().is_empty() {
+            let txt = fabushi_harness.sutra_opening_text(args.sutra_id.trim(), args.zh)
+            mcp.Tool.Result.text("{\"sutra_id\":\"${args.sutra_id.trim()}\",\"opening_text\":${std.json.encode(txt)}}")
+        } else {
+            let sutras: Vec<fabushi_harness.DharmaSutraSpec> = fabushi_harness.flagship_dharma_sutras()
+            let enc = std.json.encode_pretty(sutras)
+            mcp.Tool.Result.text(move enc)
+        }
     } else if name == "fabushi.billing_plans" {
-        mcp.Tool.Result.text("{\"tiers\":[\"Free\",\"Go\",\"Plus\",\"Pro\",\"Max\"],\"windows\":[\"5h\",\"weekly\",\"monthly\"]}")
+        let plans = fabushi_subscription.catalog_plans()
+        let enc = std.json.encode_pretty(plans)
+        mcp.Tool.Result.text(move enc)
     } else {
         mcp.Tool.Result.error("Unknown Fabushi MCP tool: ${name}")
     }
@@ -100,7 +195,7 @@ pub fn run_mcp_stdio_server() -> u8 needs { std.sys.Stdio } {
             .Some(.None) => { ok = false }
             .Some(.Some(ev)) => {
                 if move ev is .CallTool(call) {
-                    let result: mcp.Tool.Result = dispatch_mcp_tool(call.name)
+                    let result: mcp.Tool.Result = dispatch_mcp_tool(call.name, call.arguments_raw)
                     let _ = session.reply_tool(call.id, move result)
                 }
             }

@@ -89,6 +89,60 @@ pub fn flagship_dharma_sutras() -> Vec<DharmaSutraSpec> {
     ]
 }
 
+/// Returns authentic canonical opening verses for each of the 8 Flagship 全球法布施 sutras.
+pub fn sutra_opening_text(sutra_id: str, zh: bool) -> str {
+    let k = fabushi_core.ascii_lower(sutra_id.trim())
+    if k == "diamond" {
+        if zh {
+            "如是我闻：一时，佛在舍卫国祇树给孤独园，与大比丘众千二百五十人俱。\n尔时，世尊食时，著衣持钵，入舍卫大城乞食。于其城中，次第乞已，还至本处。饭食讫，收衣钵，洗足已，敷座而坐。\n……凡所有相，皆是虚妄。若见诸相非相，即见如来。应无所住而生其心。"
+        } else {
+            "Thus have I heard. Once the Buddha was staying in the Jetavana Grove at Sravasti with 1,250 great bhikshus.\nAll conditioned phenomena are like a dream, an illusion, a bubble, a shadow; like dew or a flash of lightning — thus should you contemplate them."
+        }
+    } else if k == "heart" {
+        if zh {
+            "观自在菩萨，行深般若波罗蜜多时，照见五蕴皆空，度一切苦厄。\n舍利子，色不异空，空不异色，色即是空，空即是色，受想行识，亦复如是。\n揭谛揭谛，波罗揭谛，波罗僧揭谛，菩提萨婆诃。"
+        } else {
+            "Avalokiteshvara Bodhisattva, practicing deep Prajnaparamita, clearly saw that all five aggregates are empty, and transcended all suffering.\nForm is emptiness, emptiness is form. Gate gate paragate parasamgate bodhi svaha."
+        }
+    } else if k == "lotus" {
+        if zh {
+            "如是我闻：一时，佛住王舍城耆阇崛山中，与大比丘众万二千人俱。\n诸佛世尊唯以一大事因缘故出现于世——欲令众生开佛知见，使得清净故。"
+        } else {
+            "Thus have I heard. Once the Buddha dwelt on Vulture Peak near Rajagriha with twelve thousand great bhikshus, revealing the One Buddha Vehicle for all sentient beings."
+        }
+    } else if k == "avatamsaka" {
+        if zh {
+            "若人欲了知，三世一切佛，应观法界性，一切唯心造。\n奇哉奇哉，大地众生皆具有如来智慧德相，但以妄想执著，不能证得。"
+        } else {
+            "If one wishes to know all Buddhas of the three times, contemplate the nature of the Dharmadhatu: everything is created by mind alone."
+        }
+    } else if k == "surangama" {
+        if zh {
+            "如是我闻：一时，佛在室罗筏城祇桓精舍，与大比丘众千二百五十人俱。\n知见立知，即无明本；知见无见，斯即涅槃无漏真净。"
+        } else {
+            "Thus have I heard. At Jetavana Vihara in Sravasti, the Buddha illuminated the sevenfold inquiry into mind and the unmoving radiance of true awareness."
+        }
+    } else if k == "yuanjue" {
+        if zh {
+            "无上法王有大陀罗尼门，名为圆觉，流出一切清净真如、菩提、涅槃及波罗蜜，教授菩萨。\n知幻即离，不作方便；离幻即觉，亦无渐次。"
+        } else {
+            "Knowing illusion, immediately let it go without artifice; letting go of illusion is immediate awakening, without stages."
+        }
+    } else if k == "vimalakirti" {
+        if zh {
+            "若菩萨欲得净土，当净其心；随其心净，则佛土净。\n众生病，是故我病；若一切众生病灭，则我病灭。"
+        } else {
+            "When the Bodhisattva wishes to attain a Pure Land, purify the mind; as the mind is purified, the Buddha-land is pure."
+        }
+    } else {
+        if zh {
+            "如是我闻：一时，佛在忉利天，为母说法。\n地狱不空，誓不成佛；众生度尽，方证菩提。"
+        } else {
+            "Thus have I heard. Once the Buddha taught in Trayastrimsha Heaven for his mother. Until all suffering beings are liberated, Ksitigarbha vows to remain."
+        }
+    }
+}
+
 @derive(std.Eq, std.Show, std.Json)
 pub struct BroadcastPreset {
     pub id: str,

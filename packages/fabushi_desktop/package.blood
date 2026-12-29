@@ -6,7 +6,7 @@
 /// 全球法布施 flagship MiniApp, and zero-allocation warm-frame layout skeleton.
 Package {
     name: "fabushi_desktop"
-    version: "4.0.0-beta.1"
+    version: "4.0.0-beta.2"
     src: "."
     entry: "fabushi_desktop.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
@@ -18,7 +18,14 @@ Package {
         Dep { name: "fabushi_subscription", source: .Path { path: "../fabushi_subscription" } },
         Dep { name: "fabushi_fworld", source: .Path { path: "../fabushi_fworld" } },
         Dep { name: "fabushi_community", source: .Path { path: "../fabushi_community" } },
-        Dep { name: "fabushi_harness", source: .Path { path: "../fabushi_harness" }, caps: [.Clock, .Fs, .Random] },
+        Dep { name: "fabushi_policy", source: .Path { path: "../fabushi_policy" } },
+        Dep { name: "fabushi_crypto", source: .Path { path: "../fabushi_crypto" }, caps: [.Random] },
+        Dep { name: "fabushi_media", source: .Path { path: "../fabushi_media" }, caps: [.Fs] },
+        Dep { name: "fabushi_webrtc", source: .Path { path: "../fabushi_webrtc" }, caps: [.Random] },
+        Dep { name: "fabushi_harness", source: .Path { path: "../fabushi_harness" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "fabushi_client", source: .Path { path: "../fabushi_client" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
         Dep { name: "ui.app", source: .Blood, allow_ffi: true },
         Dep { name: "ui.tokens", source: .Blood },

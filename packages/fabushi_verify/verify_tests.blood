@@ -10,6 +10,8 @@ test "guardrails and benchmarks pass cleanly" {
         assert g.r5_layout_constants_ok
         assert g.brand_canonical_ok
         assert g.feature_parity_counts_ok
+        assert g.zero_cli_stub_ok
+        assert g.fworld_disk_decode_ok
         assert g.violations.len() == 0u64
 
         let bms: Vec<BenchmarkEntry> = run_benchmarks()

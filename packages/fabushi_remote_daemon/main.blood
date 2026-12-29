@@ -45,7 +45,7 @@ priv fn make_store_mutex(cfg: DaemonConfig, now_ms: u64) -> std.sync.Mutex<Remot
     std.sync.Mutex.new<RemoteDaemonState>(RemoteDaemonState.new(cfg, now_ms))
 }
 
-pub layer MemoryDaemonStore(cfg: DaemonConfig, now_ms: u64): DaemonStore {
+pub layer MemoryDaemonStore(cfg: DaemonConfig, now_ms: u64): DaemonStore needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let st: std.sync.Mutex<RemoteDaemonState> = make_store_mutex(cfg, now_ms)
 
     fn handle_request(mut req: http.Request, req_now_ms: u64) -> http.Response {

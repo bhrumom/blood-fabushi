@@ -441,7 +441,7 @@ test "Wire contract DTOs round-trip cleanly through JSON" {
     let profile = UserProfileDto { id: 7u64, username: .Some("alice"), display_name: "Alice", first_name: "Alice", is_verified: true, status: .Recently }
     assert_json_roundtrip(StatusResponse { brand: fabushi_core.BRAND_NAME, version: fabushi_core.APP_VERSION, ok: true, server_time_ms: 10i64, public_base_url: fabushi_core.DEFAULT_SERVER_URL, api_prefix: fabushi_core.CANONICAL_API_PREFIX, federation_enabled: true, atproto_enabled: true })
     assert_json_roundtrip(AuthResponse { session_id: "s1", access_token: "tok", expires_at_ms: 99i64, user: profile })
-    assert_json_roundtrip(SessionDto { session_id: "s1", device_name: "Linux", platform: "desktop", app_version: "4.0.0-beta.1", ip_masked: "198.51.100.x", created_at_ms: 1i64, last_active_ms: 2i64, is_current: true })
+    assert_json_roundtrip(SessionDto { session_id: "s1", device_name: "Linux", platform: "desktop", app_version: "4.0.0-beta.2", ip_masked: "198.51.100.x", created_at_ms: 1i64, last_active_ms: 2i64, is_current: true })
     assert_json_roundtrip(UserPrivacySettingsDto { phone_number: .Nobody, agent_mentions: .Contacts, always_allow_ids: [8u64] })
     assert_json_roundtrip(ContactDto { user_id: 8u64, first_name: "Bob", mutual: true })
     assert_json_roundtrip(UserVaultKeyEnvelopeDto { key_id: "k1", algorithm: "xchacha20poly1305", kdf: "argon2id", salt_b64: "AA==", wrapped_key_b64: "BB==", nonce_b64: "CC==", created_at_ms: 1i64 })

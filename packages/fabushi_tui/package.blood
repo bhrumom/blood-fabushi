@@ -3,7 +3,7 @@
 /// with zero GPU/desktop dependency — ideal for SSH, headless Linux, and keyboard power users.
 Package {
     name: "fabushi_tui"
-    version: "4.0.0-beta.1"
+    version: "4.0.0-beta.2"
     src: "."
     entry: "fabushi_tui.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
@@ -15,7 +15,9 @@ Package {
         Dep { name: "fabushi_ui_specs", source: .Path { path: "../fabushi_ui_specs" } },
         Dep { name: "fabushi_subscription", source: .Path { path: "../fabushi_subscription" } },
         Dep { name: "fabushi_fworld", source: .Path { path: "../fabushi_fworld" } },
-        Dep { name: "fabushi_harness", source: .Path { path: "../fabushi_harness" }, caps: [.Clock, .Fs, .Random] },
+        Dep { name: "fabushi_harness", source: .Path { path: "../fabushi_harness" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "fabushi_client", source: .Path { path: "../fabushi_client" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
         Dep { name: "ui.tokens", source: .Blood },

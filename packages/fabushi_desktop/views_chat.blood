@@ -1,0 +1,278 @@
+/// Rich, Interactive Chat Stage (`views_chat.blood`):
+/// - In-chat search bar (`v.field`)
+/// - Markdown-aware outgoing/incoming pill bubbles (`160..430px` max width, code blocks, quotes)
+/// - Interactive Voice Waveform card, Interactive Poll voting, Interactive Todo toggling
+/// - Clickable reactions (`👍 ❤️ 🔥 🙏`), Reply quote bar, Delete message
+/// - Real `48px` Pill Composer with `+`, Emoji picker, live `v.field` input (`Enter` sends!),
+///   Talk Mode mic button, and `#007CF7` Send arrow button
+namespace fabushi_desktop
+
+priv fn draw_message_bubble(m: DesktopMessage, pal: DesktopPalette, zh: bool, compact: bool, mut v: ui.View<DesktopMsg>) {
+    let bubble_bg = if m.outgoing { pal.bubble_out } else { pal.bubble_in }
+    let bubble_fg = if m.outgoing { ui.Color.srgb(255u8, 255u8, 255u8, 1.0f32) } else { pal.text }
+    let meta_fg = if m.outgoing { ui.Color.srgb(220u8, 234u8, 255u8, 0.85f32) } else { pal.muted }
+    let vpad = if compact { 6.0f32 } else { 10.0f32 }
+
+    v.row("msg_row_${m.id}", ui.Box {
+        w: .Fill,
+        pad: ui.Insets.xy(16.0f32, 3.0f32),
+        justify: if m.outgoing { .End } else { .Start },
+    }) { mut v =>
+        let b_st = v.style(ui.Style {
+            bg: .Some(bubble_bg),
+            radius: 18.0f32,
+            squircle: true,
+            border_w: if m.outgoing { 0.0f32 } else { 1.0f32 },
+            border: if m.outgoing { .None } else { .Some(pal.border) },
+        })
+        v.col("bbl_${m.id}", ui.Box {
+            w: .Hug,
+            max_w: fabushi_ui_specs.MSG_MAX_WIDTH,
+            min_w: fabushi_ui_specs.MSG_MIN_WIDTH,
+            pad: ui.Insets.xy(14.0f32, vpad),
+            gap: 5.0f32,
+            style: b_st,
+        }) { mut v =>
+            v.row("hdr", ui.Box { w: .Fill, gap: 8.0f32, align: .Center }) { mut v =>
+                draw_txt(mut v, "snd", m.sender.clone(), 11.0f32, if m.outgoing { meta_fg } else { pal.accent })
+                draw_hsp(mut v, "sp")
+                draw_txt(mut v, "ts", m.ts_label.clone(), 10.0f32, meta_fg)
+            }
+
+            if !m.reply_preview.is_empty() {
+                let q_st = v.style(ui.Style { bg: .Some(pal.bg.with_alpha(0.35f32)), radius: 8.0f32 })
+                v.col("q", ui.Box { w: .Fill, pad: ui.Insets.xy(8.0f32, 4.0f32), style: q_st }) { mut v =>
+                    draw_txt(mut v, "qt", "↩ ${m.reply_preview}", 11.0f32, meta_fg)
+                }
+            }
+
+            if m.kind_tag == "code" || m.text.contains("```") {
+                let code_st = v.style(ui.Style { bg: .Some(pal.bg), radius: 10.0f32, border_w: 1.0f32, border: .Some(pal.border) })
+                v.col("code_card", ui.Box { w: .Fill, pad: ui.Insets.all(10.0f32), gap: 2.0f32, style: code_st }) { mut v =>
+                    let lines = m.text.lines()
+                    for li in 0u64..lines.len() {
+                        if lines[li].starts_with("```") { continue }
+                        let cst = v.style(ui.Style { font: ui.Font.sized(12.0f32, 1u8), color: .Some(pal.success) })
+                        v.text("cl_$li", lines[li].clone(), cst)
+                    }
+                }
+            } else {
+                let lines = m.text.lines()
+                for li in 0u64..lines.len() {
+                    let ln = lines[li]
+                    let fsz = if ln.starts_with("# ") { 15.0f32 } else { 13.0f32 }
+                    draw_txt(mut v, "ln_$li", ln.clone(), fsz, bubble_fg)
+                }
+            }
+
+            if m.kind_tag == "voice" {
+                let wf_st = v.style(ui.Style { bg: .Some(pal.elevated), radius: 10.0f32 })
+                v.row("wf_row", ui.Box { w: .Fill, pad: ui.Insets.xy(8.0f32, 6.0f32), gap: 8.0f32, align: .Center, style: wf_st }) { mut v =>
+                    draw_icon_btn(mut v, "wf_play", .Play, 26.0f32, true, pal, .ToggleAudioBar)
+                    v.canvas_static("wf_c", ui.Size { w: 170.0f32, h: 24.0f32 }, |mut c: ui.canvas.Ctx| {
+                        paint_voice_waveform(0.42f32, pal.accent, pal.muted, mut c)
+                    })
+                    draw_txt(mut v, "dur", "0:42", 10.5f32, pal.muted)
+                }
+            }
+
+            v.row("act_row", ui.Box { w: .Fill, gap: 6.0f32, align: .Center }) { mut v =>
+                if !m.reaction.is_empty() && m.reaction_count > 0u32 {
+                    let r_st = v.style(ui.Style { bg: .Some(pal.bg.with_alpha(0.35f32)), radius: 10.0f32 })
+                    draw_click_row(mut v, "rx_cur", ui.Box { w: .Hug, pad: ui.Insets.xy(7.0f32, 2.0f32), style: r_st }, .ReactToMessage(m.id, m.reaction.clone())) { mut v =>
+                        draw_txt(mut v, "rt", "${m.reaction} ${m.reaction_count}", 11.0f32, bubble_fg)
+                    }
+                }
+                let act_st = v.style(ui.Style { hover_bg: .Some(pal.bg.with_alpha(0.25f32)), radius: 6.0f32 })
+                draw_click_row(mut v, "rx_up", ui.Box { w: .Hug, pad: ui.Insets.xy(5.0f32, 2.0f32), style: act_st }, .ReactToMessage(m.id, "👍")) { mut v =>
+                    draw_txt(mut v, "u", "👍", 10.5f32, meta_fg)
+                }
+                let rp_prev = if m.text.len() > 28u64 { m.text[0u64..m.text.floor_char_boundary(28u64)].clone() } else { m.text.clone() }
+                draw_click_row(mut v, "rp_btn", ui.Box { w: .Hug, pad: ui.Insets.xy(5.0f32, 2.0f32), style: act_st }, .SetReplyPreview(rp_prev)) { mut v =>
+                    draw_txt(mut v, "r", if zh { "回复" } else { "Reply" }, 10.5f32, meta_fg)
+                }
+                draw_click_row(mut v, "del_btn", ui.Box { w: .Hug, pad: ui.Insets.xy(5.0f32, 2.0f32), style: act_st }, .DeleteMessage(m.id)) { mut v =>
+                    draw_txt(mut v, "d", if zh { "删除" } else { "Del" }, 10.5f32, meta_fg)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_interactive_poll_and_todo(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let card_st = v.style(ui.Style { bg: .Some(pal.elevated), radius: 14.0f32, border_w: 1.0f32, border: .Some(pal.border) })
+    v.row("cards_row", ui.Box { w: .Fill, pad: ui.Insets.xy(16.0f32, 6.0f32), gap: 10.0f32 }) { mut v =>
+        v.col("poll_card", ui.Box { w: .Fill, pad: ui.Insets.all(12.0f32), gap: 6.0f32, style: card_st }) { mut v =>
+            v.row("ph", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                draw_txt(mut v, "pq", "📊 ${s.sample_poll.question}", 12.5f32, pal.text)
+                draw_hsp(mut v, "sp")
+                draw_txt(mut v, "pv", "${s.sample_poll.total_voters} 票", 11.0f32, pal.muted)
+            }
+            for oi in 0u64..s.sample_poll.options.len() {
+                let opt = s.sample_poll.options[oi]
+                let pct: u32 = if s.sample_poll.total_voters > 0u32 { (opt.voter_count * 100u32) / s.sample_poll.total_voters } else { 0u32 }
+                let opt_st = v.style(ui.Style {
+                    bg: .Some(if opt.chosen { pal.accent.with_alpha(0.22f32) } else { pal.surface }),
+                    hover_bg: .Some(pal.accent.with_alpha(0.14f32)),
+                    radius: 8.0f32,
+                    border_w: 1.0f32,
+                    border: .Some(if opt.chosen { pal.accent } else { pal.border }),
+                })
+                draw_click_row(mut v, "po_${opt.id}", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0f32, 6.0f32), align: .Center, style: opt_st }, .VoteSamplePoll(opt.id)) { mut v =>
+                    let mark = if opt.chosen { "● " } else { "○ " }
+                    draw_txt(mut v, "t", "${mark}${opt.text}", 12.0f32, pal.text)
+                    draw_hsp(mut v, "sp")
+                    draw_txt(mut v, "pc", "${pct}%", 11.0f32, if opt.chosen { pal.accent } else { pal.muted })
+                }
+            }
+        }
+
+        v.col("todo_card", ui.Box { w: .Fill, pad: ui.Insets.all(12.0f32), gap: 6.0f32, style: card_st }) { mut v =>
+            draw_txt(mut v, "tt", "✅ ${s.sample_todo.title}", 12.5f32, pal.text)
+            for ti in 0u64..s.sample_todo.items.len() {
+                let it = s.sample_todo.items[ti]
+                let item_st = v.style(ui.Style { hover_bg: .Some(pal.surface), radius: 8.0f32 })
+                draw_click_row(mut v, "td_${it.id}", ui.Box { w: .Fill, pad: ui.Insets.xy(8.0f32, 5.0f32), style: item_st }, .ToggleSampleTodo(it.id)) { mut v =>
+                    let mark = if it.completed { "☑ " } else { "☐ " }
+                    draw_txt(mut v, "l", "${mark}${it.title}", 12.0f32, if it.completed { pal.muted } else { pal.text })
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_chats_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    v.col("chats_panel", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        if s.in_chat_search_open {
+            let sr_st = v.style(ui.Style { bg: .Some(pal.elevated), border_w: 1.0f32, border: .Some(pal.border) })
+            v.row("inchat_search", ui.Box { w: .Fill, pad: ui.Insets.xy(14.0f32, 6.0f32), gap: 8.0f32, align: .Center, style: sr_st }) { mut v =>
+                draw_input_field(mut v, "inchat_q", if s.locale_zh { "搜索本会话历史消息..." } else { "Search messages in chat..." }, s.in_chat_search.clone(), 28.0f32, pal, { move q => DesktopMsg.SetInChatSearch(q) })
+                draw_icon_btn(mut v, "inchat_x", .Close, 26.0f32, false, pal, .ToggleInChatSearch)
+            }
+        }
+
+        let tidx = s.active_thread_index()
+        let q_lo = fabushi_core.ascii_lower(s.in_chat_search.trim())
+        v.scroll("chat_messages_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(0.0f32, 10.0f32), gap: 4.0f32 }) { mut v =>
+            if tidx < s.threads.len() {
+                let msgs = s.threads[tidx].messages
+                for mi in 0u64..msgs.len() {
+                    let m = msgs[mi]
+                    if !q_lo.is_empty() && !fabushi_core.ascii_lower(m.text).contains(q_lo) { continue }
+                    draw_message_bubble(m, pal, s.locale_zh, s.bubble_compact, mut v)
+                }
+            }
+
+            if s.selected_dialog == 0u64 {
+                draw_interactive_poll_and_todo(s, pal, mut v)
+            }
+
+            if s.ux_mode is .Simple || s.active_messages_count() <= 3u64 {
+                let cards = fabushi_ui_specs.default_starter_cards()
+                v.row("starter_cards", ui.Box { w: .Fill, pad: ui.Insets.xy(16.0f32, 6.0f32), gap: 8.0f32 }) { mut v =>
+                    for ci in 0u64..cards.len() {
+                        if cards.get_view(ci) is .Some(card) {
+                            let chip_st = v.style(ui.Style {
+                                bg: .Some(pal.elevated),
+                                hover_bg: .Some(pal.accent.with_alpha(0.16f32)),
+                                radius: 12.0f32,
+                                border_w: 1.0f32,
+                                border: .Some(pal.border),
+                            })
+                            draw_click_row(mut v, "sc_$ci", ui.Box {
+                                w: .Fill,
+                                pad: ui.Insets.xy(10.0f32, 8.0f32),
+                                style: chip_st,
+                            }, .SendStarterCard(ci)) { mut v =>
+                                draw_txt(mut v, "t", card.title(s.lang_id()), 12.0f32, pal.text)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !s.reply_to_preview.is_empty() {
+            let rp_st = v.style(ui.Style { bg: .Some(pal.elevated), border_w: 1.0f32, border: .Some(pal.border) })
+            v.row("reply_bar", ui.Box { w: .Fill, pad: ui.Insets.xy(16.0f32, 5.0f32), gap: 8.0f32, align: .Center, style: rp_st }) { mut v =>
+                draw_txt(mut v, "rl", "↩ 回复：${s.reply_to_preview}", 11.5f32, pal.accent)
+                draw_hsp(mut v, "sp")
+                draw_icon_btn(mut v, "rp_x", .Close, 22.0f32, false, pal, .ClearReplyPreview)
+            }
+        }
+
+        if s.emoji_picker_open {
+            let ep_st = v.style(ui.Style { bg: .Some(pal.elevated), radius: 12.0f32, border_w: 1.0f32, border: .Some(pal.border) })
+            v.row("emoji_popup", ui.Box { w: .Fill, pad: ui.Insets.xy(16.0f32, 6.0f32), gap: 6.0f32, style: ep_st }) { mut v =>
+                let emojis: Vec<str> = ["👍", "❤️", "🔥", "✨", "🙏", "🪷", "🚀", "🎉", "😂", "💡", "✅", "🌍"]
+                for ei in 0u64..emojis.len() {
+                    let em = emojis[ei]
+                    let e_st = v.style(ui.Style { hover_bg: .Some(pal.border), radius: 8.0f32 })
+                    draw_click_row(mut v, "em_$ei", ui.Box { w: .Hug, pad: ui.Insets.xy(7.0f32, 4.0f32), style: e_st }, .AppendComposerEmoji(em.clone())) { mut v =>
+                        draw_txt(mut v, "t", em, 15.0f32, pal.text)
+                    }
+                }
+            }
+        }
+
+        // REAL 48px OpenBot Pill Composer
+        v.row("composer_wrap", ui.Box { w: .Fill, pad: ui.Insets.xy(14.0f32, 10.0f32) }) { mut v =>
+            let pill_st = v.style(ui.Style {
+                bg: .Some(pal.elevated),
+                radius: 24.0f32,
+                border_w: 1.0f32,
+                border: .Some(pal.border),
+            })
+            v.row("composer_pill", ui.Box {
+                w: .Fill,
+                h: .Fixed { pt: fabushi_ui_specs.OPENBOT_COMPOSER_HEIGHT_PX },
+                pad: ui.Insets.xy(10.0f32, 6.0f32),
+                gap: 8.0f32,
+                align: .Center,
+                style: pill_st,
+            }) { mut v =>
+                draw_icon_btn(mut v, "cmp_plus", .Plus, 32.0f32, false, pal, .OpenModal(.NewPoll))
+                let em_st = v.style(ui.Style { hover_bg: .Some(pal.border), radius: 16.0f32 })
+                draw_click_row(mut v, "cmp_emoji", ui.Box { w: .Fixed { pt: 32.0f32 }, h: .Fixed { pt: 32.0f32 }, align: .Center, justify: .Center, style: em_st }, .ToggleEmojiPicker) { mut v =>
+                    draw_txt(mut v, "e", "☺", 16.0f32, pal.muted)
+                }
+
+                let field_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(pal.text), caret_ink: .Some(pal.accent) })
+                v.col("cmp_field_wrap", ui.Box { w: .Fill, h: .Fixed { pt: 34.0f32 }, justify: .Center }) { mut v =>
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SendComposerMessage)
+                    v.field(
+                        "chat_composer_field",
+                        if s.locale_zh { "输入消息、/help 命令，按 Enter 发送..." } else { "Write a message or /help, press Enter to send..." },
+                        s.composer_text.clone(),
+                        ui.FieldSpec {
+                            w: .Fill,
+                            h: .Fixed { pt: 32.0f32 },
+                            font: .Some(ui.Font.sized(13.5f32, 0u8)),
+                            style: field_st,
+                        },
+                        { move txt => DesktopMsg.SetComposerText(txt) },
+                    )
+                }
+
+                draw_icon_btn(mut v, "cmp_mic", .Mic, 32.0f32, s.talk_listening, pal, .OpenModal(.TalkOrb))
+
+                let can_send = !s.composer_text.trim().is_empty()
+                let send_st = v.style(ui.Style {
+                    bg: .Some(if can_send { pal.accent } else { pal.border }),
+                    radius: 17.0f32,
+                })
+                draw_click_row(mut v, "cmp_send", ui.Box {
+                    w: .Fixed { pt: 34.0f32 },
+                    h: .Fixed { pt: 34.0f32 },
+                    align: .Center,
+                    justify: .Center,
+                    style: send_st,
+                }, .SendComposerMessage) { mut v =>
+                    v.canvas_static("send_ic", ui.Size { w: 16.0f32, h: 16.0f32 }, |mut c: ui.canvas.Ctx| {
+                        paint_vector_icon(.Send, ui.Color.srgb(255u8, 255u8, 255u8, 1.0f32), mut c)
+                    })
+                }
+            }
+        }
+    }
+}

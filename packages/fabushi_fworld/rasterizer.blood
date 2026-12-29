@@ -1,0 +1,455 @@
+/// Pure-Blood Z-Buffered 3D Software Rasterizer & Procedural Landmark World Builder
+/// for `.fworld` v2 (`FBWLD002`) scenes (`caps: []`, zero unsafe).
+namespace fabushi_fworld
+
+priv fn material_base_tint(mat_id: u16) -> Vec3 {
+    match mat_id {
+        1u16 => Vec3.new(0.72, 0.74, 0.78), // Iron
+        2u16 => Vec3.new(0.86, 0.76, 0.72), // Cloth
+        3u16 => Vec3.new(0.58, 0.40, 0.24), // Wood
+        4u16 => Vec3.new(1.25, 1.12, 0.85), // Lit / emissive
+        5u16 => Vec3.new(0.28, 0.62, 0.30), // Leaf
+        6u16 => Vec3.new(0.68, 0.86, 0.96), // Glass
+        7u16 => Vec3.new(0.42, 0.56, 0.34), // Terrain
+        8u16 => Vec3.new(0.62, 0.60, 0.56), // Stone
+        10u16 => Vec3.new(0.86, 0.76, 0.54), // Sand
+        11u16 => Vec3.new(0.14, 0.44, 0.68), // Water
+        14u16 => Vec3.new(0.94, 0.92, 0.88), // Marble
+        15u16 => Vec3.new(0.72, 0.36, 0.28), // Brick
+        17u16 => Vec3.new(0.95, 0.97, 1.00), // Snow
+        19u16 => Vec3.new(1.35, 0.42, 0.12), // Lava
+        _ => Vec3.new(0.88, 0.88, 0.88),
+    }
+}
+
+priv fn aces_tonemap(x: f32) -> f32 {
+    let v = std.f32.max(x, 0.0)
+    let num = v * (2.51 * v + 0.03)
+    let den = v * (2.43 * v + 0.59) + 0.14
+    std.f32.clamp(num / den, 0.0, 1.0)
+}
+
+priv fn lin_to_srgb_byte(c: f32) -> u8 {
+    let clamped = std.f32.clamp(c, 0.0, 1.0)
+    // Fast gamma 2.2 approx (`sqrt` blend) for silky software rasterizer throughput
+    let g = std.f32.sqrt(clamped)
+    (std.f32.clamp(g * 255.0, 0.0, 255.0)).to_u8()
+}
+
+priv fn transform_point_3x4(m: [f32; 12], p: Vec3) -> Vec3 {
+    Vec3.new(
+        m[0u64] * p.x + m[1u64] * p.y + m[2u64] * p.z + m[3u64],
+        m[4u64] * p.x + m[5u64] * p.y + m[6u64] * p.z + m[7u64],
+        m[8u64] * p.x + m[9u64] * p.y + m[10u64] * p.z + m[11u64],
+    )
+}
+
+priv fn transform_dir_3x4(m: [f32; 12], n: Vec3) -> Vec3 {
+    Vec3.normalize(Vec3.new(
+        m[0u64] * n.x + m[1u64] * n.y + m[2u64] * n.z,
+        m[4u64] * n.x + m[5u64] * n.y + m[6u64] * n.z,
+        m[8u64] * n.x + m[9u64] * n.y + m[10u64] * n.z,
+    ))
+}
+
+priv fn unpack_rgba_rgb(rgba: u32) -> Vec3 {
+    let r = ((rgba >> 24u32) & 0xFFu32).to_f32() / 255.0
+    let g = ((rgba >> 16u32) & 0xFFu32).to_f32() / 255.0
+    let b = ((rgba >> 8u32) & 0xFFu32).to_f32() / 255.0
+    Vec3.new(r * r, g * g, b * b)
+}
+
+/// Renders a real Z-buffered 3D perspective RGBA8 frame (`w * h * 4` bytes) from any decoded
+/// or procedural `FWorldScene`, supporting orbit yaw/pitch/zoom offsets around the active tour pose.
+pub fn rasterize_fworld_scene(
+    scene: FWorldScene,
+    w: u32,
+    h: u32,
+    cam_base: FWorldCameraKey,
+    orbit_yaw_deg: f32,
+    orbit_pitch_deg: f32,
+    zoom_scale: f32,
+    max_tris_budget: u64,
+) -> Vec<u8> {
+    let wi = std.num.max(w, 1u32).to_u64()
+    let hi = std.num.max(h, 1u32).to_u64()
+    let out = Vec.filled<u8>(wi * hi * 4u64, 255u8)
+    let zbuf = Vec.filled<f32>(wi * hi, 1_000_000.0)
+
+    // Compute orbited camera eye around target
+    let rel = Vec3.sub(cam_base.eye, cam_base.target)
+    let dist = std.f32.max(Vec3.len(rel), 2.0) * std.f32.clamp(zoom_scale, 0.35, 3.0)
+    let base_dir = Vec3.normalize(rel)
+    let yaw_r = orbit_yaw_deg * 0.017453292f32
+    let pitch_r = std.f32.clamp(orbit_pitch_deg, -55.0, 55.0) * 0.017453292f32
+    let cy = std.f32.cos(yaw_r)
+    let sy = std.f32.sin(yaw_r)
+    let rx = base_dir.x * cy - base_dir.z * sy
+    let rz = base_dir.x * sy + base_dir.z * cy
+    let ry = std.f32.clamp(base_dir.y + std.f32.sin(pitch_r) * 0.8, -0.75, 0.92)
+    let eye = Vec3.add(cam_base.target, Vec3.scale(Vec3.normalize(Vec3.new(rx, ry, rz)), dist))
+
+    // Camera basis (RH Y-up, -Z forward)
+    let fwd = Vec3.normalize(Vec3.sub(cam_base.target, eye))
+    let world_up = Vec3.new(0.0, 1.0, 0.0)
+    let right = Vec3.normalize(Vec3.cross(fwd, world_up))
+    let up = Vec3.cross(right, fwd)
+
+    let fov_rad = std.f32.clamp(cam_base.fov_deg, 25.0, 110.0) * 0.017453292f32
+    let focal = 0.5 * hi.to_f32() / std.f32.tan(fov_rad * 0.5)
+    let half_w = wi.to_f32() * 0.5
+    let half_h = hi.to_f32() * 0.5
+
+    let sun_dir = Vec3.normalize(scene.header.sun_dir)
+    let sky_z = scene.header.sky_zenith_rgb
+    let sky_h = scene.header.sky_horizon_rgb
+    let fog_d = std.f32.clamp(scene.header.fog_density, 0.0, 0.05)
+
+    // 1. Sky dome + horizon gradient + sun glow
+    for y in 0u64..hi {
+        let ny = y.to_f32() / hi.to_f32()
+        let t_sky = std.f32.clamp(ny * 1.45, 0.0, 1.0)
+        let sky_r = sky_z.x + (sky_h.x - sky_z.x) * t_sky
+        let sky_g = sky_z.y + (sky_h.y - sky_z.y) * t_sky
+        let sky_b = sky_z.z + (sky_h.z - sky_z.z) * t_sky
+        let ground_fade = if ny > 0.62 { std.f32.clamp((ny - 0.62) * 2.6, 0.0, 1.0) } else { 0.0 }
+        let br = lin_to_srgb_byte(aces_tonemap(sky_r * (1.0 - ground_fade * 0.65)))
+        let bg = lin_to_srgb_byte(aces_tonemap(sky_g * (1.0 - ground_fade * 0.62)))
+        let bb = lin_to_srgb_byte(aces_tonemap(sky_b * (1.0 - ground_fade * 0.55)))
+        let row_off = y * wi * 4u64
+        for x in 0u64..wi {
+            let p = row_off + x * 4u64
+            out[p] = br
+            out[p + 1u64] = bg
+            out[p + 2u64] = bb
+        }
+    }
+
+    // 2. Transform, cull, shade, and Z-buffer rasterize real scene triangles
+    let budget = std.num.max(max_tris_budget, 256u64)
+    let inst_n = scene.instances.len()
+    if inst_n == 0u64 || scene.meshes.is_empty() || scene.vertices.is_empty() || scene.indices.is_empty() {
+        return out
+    }
+    let tri_stride: u64 = if scene.world_tris > budget {
+        std.num.max(scene.world_tris / budget, 1u64)
+    } else {
+        1u64
+    }
+    let drawn_tris: u64 = 0u64
+    let inst_step: u64 = if inst_n > 2048u64 { inst_n / 2048u64 } else { 1u64 }
+
+    let ii: u64 = 0u64
+    while ii < inst_n && drawn_tris < budget {
+        let inst = scene.instances[ii]
+        ii += inst_step
+        let mid = inst.mesh_id.to_u64()
+        if mid >= scene.meshes.len() { continue }
+        let mesh = scene.meshes[mid]
+        let tri_count = (mesh.index_count / 3u32).to_u64()
+        if tri_count == 0u64 { continue }
+
+        // Coarse bounding-sphere near/behind camera cull
+        let center_w = transform_point_3x4(inst.mat_3x4, mesh.bounds_center)
+        let rel_c = Vec3.sub(center_w, eye)
+        let cz = Vec3.dot(rel_c, fwd)
+        let rad = std.f32.max(inst.bounds_radius, mesh.bounds_radius)
+        if cz + rad < 0.25 { continue }
+
+        let mat_id = if inst.material_id < MATERIAL_COUNT { inst.material_id } else { mesh.material_id }
+        let mat_tint = material_base_tint(mat_id)
+        let inst_col = unpack_rgba_rgb(inst.color_rgba)
+        let is_emissive = mat_id == 4u16 || mat_id == 19u16
+        let local_stride = if tri_count > 64u64 { std.num.min(tri_stride, std.num.max(tri_count / 32u64, 1u64)) } else { 1u64 }
+
+        let ti: u64 = 0u64
+        while ti < tri_count && drawn_tris < budget {
+            let idx_base = mesh.first_index.to_u64() + ti * 3u64
+            ti += local_stride
+            if idx_base + 2u64 >= scene.indices.len() { break }
+            let vi0 = mesh.vertex_offset.to_u64() + scene.indices[idx_base].to_u64()
+            let vi1 = mesh.vertex_offset.to_u64() + scene.indices[idx_base + 1u64].to_u64()
+            let vi2 = mesh.vertex_offset.to_u64() + scene.indices[idx_base + 2u64].to_u64()
+            if vi0 >= scene.vertices.len() || vi1 >= scene.vertices.len() || vi2 >= scene.vertices.len() { continue }
+
+            let v0 = scene.vertices[vi0]
+            let v1 = scene.vertices[vi1]
+            let v2 = scene.vertices[vi2]
+            let wp0 = transform_point_3x4(inst.mat_3x4, v0.pos)
+            let wp1 = transform_point_3x4(inst.mat_3x4, v1.pos)
+            let wp2 = transform_point_3x4(inst.mat_3x4, v2.pos)
+
+            let r0 = Vec3.sub(wp0, eye)
+            let r1 = Vec3.sub(wp1, eye)
+            let r2 = Vec3.sub(wp2, eye)
+            let z0 = Vec3.dot(r0, fwd)
+            let z1 = Vec3.dot(r1, fwd)
+            let z2 = Vec3.dot(r2, fwd)
+            if z0 < 0.25 || z1 < 0.25 || z2 < 0.25 { continue }
+
+            let sx0 = half_w + (Vec3.dot(r0, right) / z0) * focal
+            let sy0 = half_h - (Vec3.dot(r0, up) / z0) * focal
+            let sx1 = half_w + (Vec3.dot(r1, right) / z1) * focal
+            let sy1 = half_h - (Vec3.dot(r1, up) / z1) * focal
+            let sx2 = half_w + (Vec3.dot(r2, right) / z2) * focal
+            let sy2 = half_h - (Vec3.dot(r2, up) / z2) * focal
+
+            let area = (sx1 - sx0) * (sy2 - sy0) - (sx2 - sx0) * (sy1 - sy0)
+            if std.f32.abs(area) < 0.15 { continue }
+            let double_sided = (mesh.flags & MESH_FLAG_DOUBLE_SIDED) != 0u16
+            if !double_sided && area > 0.0 { continue }
+
+            let min_xf = std.f32.min(sx0, std.f32.min(sx1, sx2))
+            let max_xf = std.f32.max(sx0, std.f32.max(sx1, sx2))
+            let min_yf = std.f32.min(sy0, std.f32.min(sy1, sy2))
+            let max_yf = std.f32.max(sy0, std.f32.max(sy1, sy2))
+            if max_xf < 0.0 || max_yf < 0.0 || min_xf >= wi.to_f32() || min_yf >= hi.to_f32() { continue }
+
+            let x0 = std.f32.clamp(std.f32.floor(min_xf), 0.0, (wi - 1u64).to_f32()).to_u64()
+            let x1 = std.f32.clamp(std.f32.ceil(max_xf), 0.0, (wi - 1u64).to_f32()).to_u64()
+            let y0 = std.f32.clamp(std.f32.floor(min_yf), 0.0, (hi - 1u64).to_f32()).to_u64()
+            let y1 = std.f32.clamp(std.f32.ceil(max_yf), 0.0, (hi - 1u64).to_f32()).to_u64()
+
+            // Flat/Gouraud face shading with Lambertian sun + hemisphere sky + distance fog
+            let wn = transform_dir_3x4(inst.mat_3x4, Vec3.normalize(Vec3.add(v0.normal, Vec3.add(v1.normal, v2.normal))))
+            let ndotl = std.f32.max(Vec3.dot(wn, sun_dir), 0.0)
+            let hemi = 0.28 + 0.24 * std.f32.clamp(wn.y * 0.5 + 0.5, 0.0, 1.0)
+            let lit = if is_emissive { 1.45 } else { hemi + ndotl * 0.92 }
+            let vc = unpack_rgba_rgb(v0.color_rgba)
+            let base_r = vc.x * inst_col.x * mat_tint.x * lit
+            let base_g = vc.y * inst_col.y * mat_tint.y * lit
+            let base_b = vc.z * inst_col.z * mat_tint.z * lit
+
+            let z_avg = (z0 + z1 + z2) * 0.333333f32
+            let fog_f = std.f32.clamp(1.0 - 1.0 / (1.0 + z_avg * fog_d), 0.0, 0.72)
+            let cr = lin_to_srgb_byte(aces_tonemap(base_r * (1.0 - fog_f) + sky_h.x * fog_f))
+            let cg = lin_to_srgb_byte(aces_tonemap(base_g * (1.0 - fog_f) + sky_h.y * fog_f))
+            let cb = lin_to_srgb_byte(aces_tonemap(base_b * (1.0 - fog_f) + sky_h.z * fog_f))
+
+            let inv_area = 1.0 / area
+            let py = y0
+            while py <= y1 {
+                let pf_y = py.to_f32() + 0.5
+                let px = x0
+                while px <= x1 {
+                    let pf_x = px.to_f32() + 0.5
+                    let w0 = ((sx1 - pf_x) * (sy2 - pf_y) - (sx2 - pf_x) * (sy1 - pf_y)) * inv_area
+                    let w1 = ((sx2 - pf_x) * (sy0 - pf_y) - (sx0 - pf_x) * (sy2 - pf_y)) * inv_area
+                    let w2 = 1.0 - w0 - w1
+                    if w0 >= -0.001 && w1 >= -0.001 && w2 >= -0.001 {
+                        let depth = w0 * z0 + w1 * z1 + w2 * z2
+                        let pix = py * wi + px
+                        if depth < zbuf[pix] {
+                            zbuf[pix] = depth
+                            let off = pix * 4u64
+                            out[off] = cr
+                            out[off + 1u64] = cg
+                            out[off + 2u64] = cb
+                        }
+                    }
+                    px += 1u64
+                }
+                py += 1u64
+            }
+            drawn_tris += 1u64
+        }
+    }
+    out
+}
+
+// --- Rich Procedural 3D Architectural Landmark Worlds (Offline / Unbundled Fallback) ---
+
+priv fn push_box_geometry(
+    mut verts: Vec<FWorldVertex>,
+    mut idxs: Vec<u32>,
+    cx: f32, cy: f32, cz: f32,
+    hx: f32, hy: f32, hz: f32,
+    rgba: u32,
+) {
+    let base = verts.len().to_u32()
+    let corners: [Vec3; 8] = [
+        Vec3.new(cx - hx, cy - hy, cz - hz),
+        Vec3.new(cx + hx, cy - hy, cz - hz),
+        Vec3.new(cx + hx, cy + hy, cz - hz),
+        Vec3.new(cx - hx, cy + hy, cz - hz),
+        Vec3.new(cx - hx, cy - hy, cz + hz),
+        Vec3.new(cx + hx, cy - hy, cz + hz),
+        Vec3.new(cx + hx, cy + hy, cz + hz),
+        Vec3.new(cx - hx, cy + hy, cz + hz),
+    ]
+    let faces: [(u32, u32, u32, u32, Vec3); 6] = [
+        (4u32, 5u32, 6u32, 7u32, Vec3.new(0.0, 0.0, 1.0)),
+        (1u32, 0u32, 3u32, 2u32, Vec3.new(0.0, 0.0, -1.0)),
+        (5u32, 1u32, 2u32, 6u32, Vec3.new(1.0, 0.0, 0.0)),
+        (0u32, 4u32, 7u32, 3u32, Vec3.new(-1.0, 0.0, 0.0)),
+        (7u32, 6u32, 2u32, 3u32, Vec3.new(0.0, 1.0, 0.0)),
+        (0u32, 1u32, 5u32, 4u32, Vec3.new(0.0, -1.0, 0.0)),
+    ]
+    let f_off = base
+    for f in faces {
+        verts.push(FWorldVertex { pos: corners[f.0.to_u64()], normal: f.4, color_rgba: rgba })
+        verts.push(FWorldVertex { pos: corners[f.1.to_u64()], normal: f.4, color_rgba: rgba })
+        verts.push(FWorldVertex { pos: corners[f.2.to_u64()], normal: f.4, color_rgba: rgba })
+        verts.push(FWorldVertex { pos: corners[f.3.to_u64()], normal: f.4, color_rgba: rgba })
+        idxs.push(f_off)
+        idxs.push(f_off + 1u32)
+        idxs.push(f_off + 2u32)
+        idxs.push(f_off)
+        idxs.push(f_off + 2u32)
+        idxs.push(f_off + 3u32)
+        f_off += 4u32
+    }
+}
+
+priv fn push_pyramid_geometry(
+    mut verts: Vec<FWorldVertex>,
+    mut idxs: Vec<u32>,
+    cx: f32, by: f32, cz: f32,
+    half_base: f32, height: f32,
+    rgba: u32,
+) {
+    let apex = Vec3.new(cx, by + height, cz)
+    let p0 = Vec3.new(cx - half_base, by, cz + half_base)
+    let p1 = Vec3.new(cx + half_base, by, cz + half_base)
+    let p2 = Vec3.new(cx + half_base, by, cz - half_base)
+    let p3 = Vec3.new(cx - half_base, by, cz - half_base)
+    let sides: [(Vec3, Vec3, Vec3); 4] = [
+        (p0, p1, apex),
+        (p1, p2, apex),
+        (p2, p3, apex),
+        (p3, p0, apex),
+    ]
+    for s in sides {
+        let base = verts.len().to_u32()
+        let n = Vec3.normalize(Vec3.cross(Vec3.sub(s.1, s.0), Vec3.sub(s.2, s.0)))
+        verts.push(FWorldVertex { pos: s.0, normal: n, color_rgba: rgba })
+        verts.push(FWorldVertex { pos: s.1, normal: n, color_rgba: rgba })
+        verts.push(FWorldVertex { pos: s.2, normal: n, color_rgba: rgba })
+        idxs.push(base)
+        idxs.push(base + 1u32)
+        idxs.push(base + 2u32)
+    }
+}
+
+/// Builds a rich multi-structure procedural 3D `FWorldScene` matching the visual motif of `slug`
+/// when a compiled `.fworld` binary is not yet cached locally.
+pub fn build_procedural_landmark_world(slug: str, title: str) -> FWorldScene {
+    let verts: Vec<FWorldVertex> = []
+    let idxs: Vec<u32> = []
+    let lo = fabushi_core.ascii_lower(slug)
+
+    let sky_z = Vec3.new(0.08, 0.20, 0.48)
+    let sky_h = Vec3.new(0.46, 0.66, 0.88)
+    let sun = Vec3.normalize(Vec3.new(0.55, 0.68, 0.48))
+
+    // Ground plane
+    let ground_col = if lo.contains("giza") {
+        sky_z = Vec3.new(0.18, 0.34, 0.66)
+        sky_h = Vec3.new(0.92, 0.72, 0.46)
+        0xD8B474FFu32
+    } else if lo.contains("snow") {
+        sky_z = Vec3.new(0.12, 0.22, 0.42)
+        sky_h = Vec3.new(0.74, 0.84, 0.96)
+        0xE4EEF8FFu32
+    } else if lo.contains("tokyo") || lo.contains("paris") {
+        sky_z = Vec3.new(0.06, 0.08, 0.20)
+        sky_h = Vec3.new(0.32, 0.24, 0.46)
+        0x283044FFu32
+    } else {
+        0x3C6E52FFu32
+    }
+    push_box_geometry(mut verts, mut idxs, 0.0, -0.5, 0.0, 26.0, 0.5, 26.0, ground_col)
+
+    if lo.contains("giza") {
+        push_pyramid_geometry(mut verts, mut idxs, 0.0, 0.0, 0.0, 7.0, 9.5, 0xE6C27AFFu32)
+        push_pyramid_geometry(mut verts, mut idxs, -11.0, 0.0, -5.0, 4.8, 6.6, 0xD8B26AFFu32)
+        push_pyramid_geometry(mut verts, mut idxs, 10.0, 0.0, -4.0, 3.6, 4.8, 0xCFA660FFu32)
+    } else if lo.contains("taj") {
+        push_box_geometry(mut verts, mut idxs, 0.0, 1.0, 0.0, 8.5, 1.0, 8.5, 0xF2EFEAFFu32)
+        push_box_geometry(mut verts, mut idxs, 0.0, 4.2, 0.0, 4.5, 2.5, 4.5, 0xFAF6F0FFu32)
+        push_pyramid_geometry(mut verts, mut idxs, 0.0, 6.7, 0.0, 3.2, 4.2, 0xFFFDF8FFu32)
+        push_box_geometry(mut verts, mut idxs, -7.2, 4.5, 7.2, 0.6, 4.5, 0.6, 0xEFECE6FFu32)
+        push_box_geometry(mut verts, mut idxs, 7.2, 4.5, 7.2, 0.6, 4.5, 0.6, 0xEFECE6FFu32)
+        push_box_geometry(mut verts, mut idxs, -7.2, 4.5, -7.2, 0.6, 4.5, 0.6, 0xEFECE6FFu32)
+        push_box_geometry(mut verts, mut idxs, 7.2, 4.5, -7.2, 0.6, 4.5, 0.6, 0xEFECE6FFu32)
+    } else if lo.contains("tokyo") || lo.contains("paris") || lo.contains("city") {
+        // City skyline & central tower
+        push_pyramid_geometry(mut verts, mut idxs, 0.0, 0.0, 0.0, 2.8, 12.5, 0xE86A4AFFu32)
+        push_box_geometry(mut verts, mut idxs, -7.5, 3.5, -2.0, 2.2, 3.5, 2.2, 0x4E86C8FFu32)
+        push_box_geometry(mut verts, mut idxs, 7.5, 4.8, -3.0, 2.4, 4.8, 2.0, 0x6A7AE0FFu32)
+        push_box_geometry(mut verts, mut idxs, -5.0, 2.4, 6.5, 1.8, 2.4, 1.8, 0x58B4B8FFu32)
+        push_box_geometry(mut verts, mut idxs, 6.0, 3.2, 6.0, 2.0, 3.2, 2.0, 0xF0B458FFu32)
+        push_box_geometry(mut verts, mut idxs, 0.0, 5.5, -9.0, 3.0, 5.5, 2.2, 0x8066C8FFu32)
+    } else {
+        // World Slices / Sanctuary Pagoda & Floating Islands
+        push_box_geometry(mut verts, mut idxs, 0.0, 0.8, 0.0, 6.5, 0.8, 6.5, 0x628E76FFu32)
+        push_box_geometry(mut verts, mut idxs, 0.0, 3.2, 0.0, 3.8, 1.8, 3.8, 0xD89854FFu32)
+        push_pyramid_geometry(mut verts, mut idxs, 0.0, 5.0, 0.0, 4.6, 3.4, 0xE05648FFu32)
+        push_box_geometry(mut verts, mut idxs, -8.0, 2.2, -4.0, 2.5, 2.2, 2.5, 0x5898D8FFu32)
+        push_pyramid_geometry(mut verts, mut idxs, 8.5, 0.0, -3.5, 3.0, 6.2, 0x8C74E4FFu32)
+        push_box_geometry(mut verts, mut idxs, 0.0, 2.0, 8.5, 3.2, 0.5, 1.4, 0xE8C868FFu32)
+    }
+
+    let v_count = verts.len().to_u32()
+    let i_count = idxs.len().to_u32()
+    let mesh = FWorldMeshDesc {
+        first_index: 0u32,
+        index_count: i_count,
+        vertex_offset: 0u32,
+        vertex_count: v_count,
+        bounds_center: Vec3.new(0.0, 4.0, 0.0),
+        bounds_radius: 28.0,
+        material_id: 0u16,
+        flags: MESH_FLAG_DOUBLE_SIDED,
+        lod_max_dist: 500.0,
+    }
+    let inst = FWorldInstance {
+        mat_3x4: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        bounds_radius: 28.0,
+        mesh_id: 0u32,
+    }
+    let hdr = FWorldHeader {
+        version: FWORLD_VERSION,
+        flags: FWORLD_FLAG_HAS_CLOUDS | FWORLD_FLAG_HAS_WATER,
+        num_nodes: 1u32,
+        mesh_count: 1u32,
+        vertex_count: v_count,
+        index_count: i_count,
+        instance_count: 1u32,
+        camera_key_count: 0u32,
+        rig_track_count: 0u32,
+        light_count: 0u32,
+        tour_duration_secs: 24.0,
+        sun_dir: sun,
+        sky_zenith_rgb: sky_z,
+        sky_horizon_rgb: sky_h,
+        fog_density: 0.008,
+        meta_json_len: 2u32,
+    }
+    FWorldScene {
+        slug: slug.clone(),
+        title: title.clone(),
+        header: hdr,
+        meshes: [mesh],
+        vertices: verts,
+        indices: idxs,
+        instances: [inst],
+        camera_keys: [],
+        lights: [],
+        meta_json: "{}",
+        world_tris: (i_count / 3u32).to_u64(),
+        from_binary_archive: false,
+    }
+}
+
+/// Backward-compatible preview entry delegating to the real Z-buffered 3D rasterizer.
+pub fn rasterize_world_preview(
+    w: u32,
+    h: u32,
+    cam: FWorldCameraKey,
+    sun_elevation: f32,
+) -> Vec<u8> {
+    let scene = build_procedural_landmark_world("world-slices-xxl", "World Slices XXL")
+    scene.header.sun_dir = Vec3.normalize(Vec3.new(0.45, std.f32.clamp(sun_elevation, 0.1, 1.0), 0.65))
+    rasterize_fworld_scene(scene, w, h, cam, 0.0, 0.0, 1.0, 2048u64)
+}

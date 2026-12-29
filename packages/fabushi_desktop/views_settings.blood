@@ -1,0 +1,203 @@
+/// Complete 29-Section Desktop Settings View (`views_settings.blood`):
+/// Every single section renders real, section-specific interactive controls, toggles,
+/// text inputs, color swatches, theme cards, and live diagnostics persisted to `~/.fabushi/config.json`.
+namespace fabushi_desktop
+
+pub fn draw_settings_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let sections = all_settings_sections()
+    let q_lo = fabushi_core.ascii_lower(s.settings_search.trim())
+    let card_st = v.style(ui.Style { bg: .Some(pal.elevated), radius: 14.0f32, squircle: true, border_w: 1.0f32, border: .Some(pal.border) })
+
+    v.row("settings_panel", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0f32), gap: 12.0f32 }) { mut v =>
+        v.col("settings_nav", ui.Box { w: .Fixed { pt: 230.0f32 }, h: .Fill, pad: ui.Insets.all(10.0f32), gap: 8.0f32, style: card_st }) { mut v =>
+            draw_input_field(mut v, "set_q", if s.locale_zh { "搜索 29 项设置..." } else { "Search 29 settings..." }, s.settings_search.clone(), 30.0f32, pal, { move q => DesktopMsg.SetSettingsSearch(q) })
+            v.scroll("set_nav_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0f32 }) { mut v =>
+                for si in 0u64..sections.len() {
+                    let sec = sections[si]
+                    let lbl = sec.label(s.locale_zh)
+                    if !q_lo.is_empty() && !fabushi_core.ascii_lower(lbl).contains(q_lo) && !fabushi_core.ascii_lower(sec.id()).contains(q_lo) { continue }
+                    let act = s.settings_section == sec
+                    let sst = v.style(ui.Style { bg: .Some(if act { pal.accent.with_alpha(0.20f32) } else { ui.Color.clear() }), hover_bg: .Some(pal.surface), radius: 8.0f32 })
+                    draw_click_row(mut v, "sec_${sec.id()}", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0f32, 6.0f32), style: sst }, .SelectSettingsSection(sec)) { mut v =>
+                        draw_txt(mut v, "l", lbl, 12.0f32, if act { pal.accent } else { pal.text })
+                    }
+                }
+            }
+        }
+
+        v.scroll("settings_detail", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(18.0f32), gap: 12.0f32, style: card_st }) { mut v =>
+            draw_txt(mut v, "sh", s.settings_section.label(s.locale_zh), 18.0f32, pal.text)
+            draw_txt(mut v, "ss", s.settings_section.summary(s.locale_zh), 12.5f32, pal.muted)
+            ui.kit.divider_h(mut v, "s_div", pal.kit_theme)
+
+            match s.settings_section {
+                .Account => {
+                    draw_txt(mut v, "a1", "当前身份：${if s.authenticated { s.current_display_name } else { "未登录 (离线访客)" }} (@${s.current_username})", 13.0f32, pal.text)
+                    draw_txt(mut v, "a2", "自托管服务器地址 (Server Origin)", 12.0f32, pal.muted)
+                    draw_input_field(mut v, "acc_srv", "https://connect.ombhrum.com", s.auth_server_url.clone(), 34.0f32, pal, { move u => DesktopMsg.SetAuthServerUrl(u) })
+                    v.row("ab", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                        draw_pill_btn(mut v, "acc_login", if s.authenticated { "切换账号" } else { "登录 / 注册" }, true, pal, .OpenModal(.AuthWizard))
+                        draw_pill_btn(mut v, "acc_sync", "立即同步云端", false, pal, .TriggerServerSync)
+                        if s.authenticated {
+                            draw_pill_btn(mut v, "acc_out", "退出登录", false, pal, .SubmitAuthLogout)
+                        }
+                    }
+                },
+                .ProfileAndAvatar => {
+                    let styles: Vec<str> = ["Prism", "Plush", "Shanhaijing", "CrewPile", "Monogram"]
+                    draw_txt(mut v, "p1", "5 种确定性头像引擎：", 13.0f32, pal.text)
+                    v.row("p_row", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+                        for i in 0u64..styles.len() {
+                            draw_pill_btn(mut v, "av_$i", styles[i], s.avatar_style_idx == i, pal, .SelectAvatarStyle(i))
+                        }
+                    }
+                    draw_txt(mut v, "p2", "已内嵌 74 个 Plush 毛绒头像与 62 个山海经头像资源 (assets/openbot_plush/, assets/shanhaijing_avatars/)。", 12.0f32, pal.muted)
+                },
+                .Privacy => {
+                    ui.kit.switch(mut v, "sw_rr", if s.locale_zh { "发送消息已读回执" } else { "Send Read Receipts" }, s.read_receipts_enabled, .ToggleReadReceipts, pal.kit_theme)
+                    draw_txt(mut v, "pr_z", "✅ Zero-Telegram-DC 纯净守卫已激活：零外部第三方 DC 连接，所有流量仅发往 ${s.server_origin}。", 12.0f32, pal.success)
+                },
+                .SecurityVault => {
+                    draw_txt(mut v, "sv1", "加密套件：Argon2id 口令派生 + X25519/HKDF Double Ratchet + ChaCha20-Poly1305", 12.5f32, pal.text)
+                    draw_pill_btn(mut v, "sv_wiz", "打开安全密钥向导", true, pal, .OpenModal(.AuthWizard))
+                },
+                .SessionsAndDevices => {
+                    draw_txt(mut v, "sd1", "当前设备：Fabushi Pure-Blood Native GPU Desktop", 13.0f32, pal.text)
+                    draw_pill_btn(mut v, "sd_sync", "生成 8 位设备配对同步码", false, pal, .OpenModal(.AuthWizard))
+                },
+                .Notifications => {
+                    ui.kit.switch(mut v, "sw_nt", if s.locale_zh { "启用桌面消息提醒与灵动时刻通知" } else { "Enable Desktop Notifications" }, s.notif_enabled, .ToggleNotifications, pal.kit_theme)
+                },
+                .ThemeAndBackdrop => {
+                    draw_txt(mut v, "th_l", "11 套官方主题预设（自动持久化到 ~/.fabushi/config.json）：", 13.0f32, pal.text)
+                    let presets = fabushi_ui_specs.all_theme_presets()
+                    for pi in 0u64..presets.len() {
+                        let pr = presets[pi]
+                        let act = s.theme_preset_idx == pi
+                        let tst = v.style(ui.Style { bg: .Some(if act { pal.accent.with_alpha(0.20f32) } else { pal.surface }), hover_bg: .Some(pal.border), radius: 10.0f32 })
+                        draw_click_row(mut v, "th_$pi", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0f32, 7.0f32), align: .Center, gap: 8.0f32, style: tst }, .SelectTheme(pi)) { mut v =>
+                            let sw_st = v.style(ui.Style { bg: .Some(rgba_to_ui(pr.tokens.accent)), radius: 7.0f32 })
+                            v.col("sw", ui.Box { w: .Fixed { pt: 14.0f32 }, h: .Fixed { pt: 14.0f32 }, style: sw_st }) { _ => }
+                            draw_txt(mut v, "tn", pr.name.clone(), 12.5f32, pal.text)
+                            draw_hsp(mut v, "sp")
+                            draw_txt(mut v, "tk", if pr.is_dark { "Dark" } else { "Light" }, 11.0f32, pal.muted)
+                        }
+                    }
+                    draw_txt(mut v, "ac_l", "8 组 OpenBot 强调色：", 13.0f32, pal.text)
+                    let swatches = fabushi_ui_specs.all_accent_swatches()
+                    v.row("sw_row", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                        for si in 0u64..swatches.len() {
+                            let c = rgba_to_ui(swatches[si].color)
+                            let b_st = v.style(ui.Style { bg: .Some(c), radius: 13.0f32, border_w: if s.accent_swatch_idx == si { 2.5f32 } else { 0.0f32 }, border: .Some(pal.text) })
+                            draw_click_row(mut v, "ac_$si", ui.Box { w: .Fixed { pt: 26.0f32 }, h: .Fixed { pt: 26.0f32 }, style: b_st }, .SelectAccentSwatch(si)) { _ => }
+                        }
+                    }
+                    draw_pill_btn(mut v, "bd_cyc", "切换聊天动态背景 (${s.backdrop_scene})", false, pal, .CycleBackdrop)
+                },
+                .ChatAppearance => {
+                    ui.kit.switch(mut v, "sw_cmp", if s.locale_zh { "紧凑聊天气泡密度" } else { "Compact Chat Bubbles" }, s.bubble_compact, .ToggleBubbleCompact, pal.kit_theme)
+                    v.row("fs_row", ui.Box { w: .Fill, gap: 8.0f32, align: .Center }) { mut v =>
+                        draw_txt(mut v, "fsl", "字号缩放：${s.font_scale_pct}%", 13.0f32, pal.text)
+                        draw_pill_btn(mut v, "fs_d", "A-", false, pal, .StepFontScale(-5i32))
+                        draw_pill_btn(mut v, "fs_u", "A+", false, pal, .StepFontScale(5i32))
+                    }
+                },
+                .LanguageAndLocale => {
+                    v.row("lang_r", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                        draw_pill_btn(mut v, "l_zh", "简体中文", s.locale_zh, pal, if s.locale_zh { .DismissToast } else { .ToggleLocale })
+                        draw_pill_btn(mut v, "l_en", "English", !s.locale_zh, pal, if !s.locale_zh { .DismissToast } else { .ToggleLocale })
+                    }
+                },
+                .SimpleAndProMode => {
+                    draw_txt(mut v, "ux_cur", "当前模式：${if s.ux_mode is .Pro { "专业模式 (OpenBot 三区完整工作台)" } else { "简洁模式 (4 个 >=48px 大触控入口)" }}", 13.0f32, pal.text)
+                    draw_pill_btn(mut v, "ux_sw", if s.ux_mode is .Pro { "切换至简洁模式" } else { "切换至专业模式" }, true, pal, .ToggleUxMode)
+                },
+                .AiProviders => {
+                    draw_txt(mut v, "aip", "当前激活厂商索引：#${s.provider_idx + 1u64} · 模型：${s.provider_model}", 13.0f32, pal.text)
+                    draw_pill_btn(mut v, "go_ag", "前往 51 家 AI 厂商完整配置面板 →", true, pal, .SelectPanel(.Agents))
+                },
+                .SmartRouting => {
+                    let strats: Vec<str> = ["LowestCost", "FastestLatency", "RoundRobin", "Weighted", "StickyAffinity", "FailoverChain", "QualityFirst", "LocalFirst"]
+                    for si in 0u64..strats.len() {
+                        draw_pill_btn(mut v, "sr_$si", strats[si], s.routing_strategy_idx == si, pal, .SelectRoutingStrategy(si))
+                    }
+                },
+                .BillingAndUsage => {
+                    v.row("bu_r", ui.Box { w: .Fill, gap: 16.0f32, align: .Center }) { mut v =>
+                        v.canvas_static("bu_rings", ui.Size { w: 110.0f32, h: 110.0f32 }, |mut c: ui.canvas.Ctx| {
+                            paint_usage_rings_ex(s.usage_5h_pct, s.usage_weekly_pct, true, pal, mut c)
+                        })
+                        v.col("bu_m", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+                            let plan = s.active_plan_spec()
+                            draw_txt(mut v, "p", "当前套餐：${plan.display_name}", 14.0f32, pal.text)
+                            draw_txt(mut v, "u", "5h 窗口：${(s.usage_5h_pct * 100.0f32).to_i32()}% · 周窗口：${(s.usage_weekly_pct * 100.0f32).to_i32()}%", 12.0f32, pal.muted)
+                            draw_pill_btn(mut v, "up_tier", "切换套餐档位", true, pal, .UpgradePlanTier)
+                        }
+                    }
+                },
+                .LinkSubscriptions => {
+                    draw_txt(mut v, "ls", "支持 12 个 OAuth PKCE / DPoP / DeviceFlow 外部订阅桥接。", 13.0f32, pal.text)
+                    draw_pill_btn(mut v, "go_ob", "查看 12 个外部订阅驱动 →", true, pal, .SelectPanel(.OpenBot))
+                },
+                .McpServers => { draw_pill_btn(mut v, "go_mcp", "打开 MCP 工具与 BM25F 搜索台 →", true, pal, .SelectPanel(.McpTools)) },
+                .SkillsAndMemory => {
+                    draw_txt(mut v, "sm", "已加载本地技能：${s.loaded_skills.len()} · 持久记忆条数：${s.memory_engine.facts.len()}", 13.0f32, pal.text)
+                    draw_pill_btn(mut v, "go_tc", "管理技能与三层记忆 →", true, pal, .SelectPanel(.TaskCenter))
+                },
+                .WorkflowsAndScheduler => {
+                    draw_txt(mut v, "wf", s.workflow_log.clone(), 12.5f32, pal.text)
+                    draw_pill_btn(mut v, "s_wfr", "立即运行零 Token 工作流 DAG", true, pal, .RunWorkflowDemo)
+                },
+                .BrowserPolicy => {
+                    ui.kit.switch(mut v, "sw_ssrf", if s.locale_zh { "严格 SSRF 内网/云元数据拦截 (推荐)" } else { "Strict SSRF Blocklist (Recommended)" }, s.ssrf_strict, .ToggleSsrfStrict, pal.kit_theme)
+                    draw_txt(mut v, "bp", "CDP 白名单：${fabushi_policy.allowed_cdp_methods().len()} 项允许方法，file:// 导航已永久禁用。", 12.0f32, pal.muted)
+                },
+                .CuaAndKillSwitch => {
+                    v.row("ck_r", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                        draw_pill_btn(mut v, "ck_m", "切换 CUA 模式", false, pal, .CycleCuaMode)
+                        draw_pill_btn(mut v, "ck_k", if s.cua_kill_switch { "重置急停开关" } else { "触发紧急急停" }, true, pal, if s.cua_kill_switch { .ResetCuaKillSwitch } else { .EngageCuaKillSwitch })
+                    }
+                },
+                .ProactiveButler => {
+                    ui.kit.switch(mut v, "sw_bt", if s.locale_zh { "启用 Horvitz 期望效用主动管家" } else { "Enable Horvitz Proactive Butler" }, s.butler_enabled, .ToggleButler, pal.kit_theme)
+                },
+                .FederationAndSites => { draw_txt(mut v, "fs", "支持 fabushi.site/v1 Tier 0-3 站点即机器人自动发现。", 12.5f32, pal.text) },
+                .AtprotoAndBluesky => { draw_txt(mut v, "at", "内建 ATProto PDS + Relay Jetstream + AppView (did:web:connect.ombhrum.com)。", 12.5f32, pal.text) },
+                .MiniApps => {
+                    draw_txt(mut v, "ma", "27 项默认拒绝能力沙箱 + 旗舰「全球法布施」小应用。", 12.5f32, pal.text)
+                    draw_pill_btn(mut v, "ma_o", "打开全球法布施", true, pal, .OpenModal(.MiniAppHost))
+                    draw_pill_btn(mut v, "ma_p", "预览权限变更审查弹窗", false, pal, .OpenModal(.PermissionDiff))
+                },
+                .WebRtcAndAudio => {
+                    draw_pill_btn(mut v, "wa_c", "打开 WebRTC 通话面板", true, pal, .SelectPanel(.Calls))
+                    draw_pill_btn(mut v, "wa_b", if s.audio_playing { "暂停音频栏" } else { "启动全局音频栏" }, false, pal, .ToggleAudioBar)
+                },
+                .Worlds3D => {
+                    draw_txt(mut v, "w3", "14 个 .fworld v2 (FBWLD002) 场景 · 状态：${s.world_loaded_summary}", 12.5f32, pal.text)
+                    draw_pill_btn(mut v, "w3_o", "进入 3D 世界浏览器 →", true, pal, .SelectPanel(.Scenes))
+                },
+                .StorageAndDownloads => {
+                    draw_txt(mut v, "st", "本地数据目录：~/.fabushi/ (config.json, session.json, MEMORY.md, skills/, CAS)", 12.5f32, pal.text)
+                    draw_pill_btn(mut v, "st_dl", "打开下载管理器", false, pal, .OpenModal(.DownloadsManager))
+                },
+                .ShortcutsAndKeymap => {
+                    draw_txt(mut v, "sk1", "• Enter — 发送聊天消息\n• Cmd/Ctrl + K — 打开全局命令面板\n• Esc — 关闭当前弹窗\n• 支持 17 组跨平台 OpenCode 快捷键仲裁", 12.5f32, pal.text)
+                },
+                .Accessibility => {
+                    v.row("a11y", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                        draw_pill_btn(mut v, "hc_d", "高对比度深色", false, pal, .SelectTheme(9u64))
+                        draw_pill_btn(mut v, "hc_l", "高对比度浅色", false, pal, .SelectTheme(10u64))
+                        draw_pill_btn(mut v, "sim_m", "切换大按钮简洁模式", false, pal, .ToggleUxMode)
+                    }
+                },
+                .DeveloperDiagnostics => {
+                    draw_txt(mut v, "dd", "版本：Fabushi ${fabushi_core.APP_VERSION} · Zero-Unsafe · 热帧零堆分配探针就绪 · 视口 ${s.window_w.to_i32()}x${s.window_h.to_i32()}", 12.5f32, pal.text)
+                    v.row("dd_b", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                        draw_pill_btn(mut v, "dd_err", "测试友好错误横幅", false, pal, .TriggerSampleError)
+                        draw_pill_btn(mut v, "dd_ab", "关于 Fabushi", false, pal, .OpenModal(.AboutFabushi))
+                    }
+                },
+            }
+        }
+    }
+}

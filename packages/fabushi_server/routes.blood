@@ -1,11 +1,12 @@
 /// Complete HTTP route dispatcher for `fabushi_server`.
-/// Covers Health/Ready/Metrics/Status, Auth/Vault, 73-feature IM Parity, Self-Hosted Bot API,
-/// WebRTC SFU/TURN/Talk, Billing/Webhooks/Metered Inference, Link-Sub Integrations,
-/// Unified Harness API (`/api/v1/fabushi/*` + deprecated legacy rewrite),
-/// Embedded ATProto/Bluesky XRPC, Community/Moderation, Media CAS + HTTP 206 Range, and MiniApps.
+/// Covers Health/Ready/Metrics/Status, Auth/Vault/Sessions/QR/OTP, Full IM Parity,
+/// Self-Hosted Bot API, Disk CAS Media + HTTP 206 Range, WebRTC SFU/TURN/Talk,
+/// Persistent Billing/Webhooks/Real Multi-Protocol Metered AI Inference, Link-Sub Integrations,
+/// Unified Harness API (`/api/v1/fabushi/*` + 4 deprecated legacy rewrites),
+/// Embedded ATProto/Bluesky XRPC, Community/Moderation, and MiniApps.
 namespace fabushi_server
 
-priv fn body_str(req: http.Request) -> str {
+pub fn body_str(req: http.Request) -> str {
     std.text.from_utf8_slice(req.body_bytes()) ?? ""
 }
 
@@ -13,11 +14,11 @@ priv fn path_str(req: http.Request) -> str {
     std.text.from_utf8_slice(req.path()) ?? "/"
 }
 
-priv fn query_str(req: http.Request) -> str {
+pub fn query_str(req: http.Request) -> str {
     std.text.from_utf8_slice(req.query()) ?? ""
 }
 
-priv fn query_get(q: str, key: str) -> Option<str> {
+pub fn query_get(q: str, key: str) -> Option<str> {
     if q.len == 0u64 { return Option.None }
     let prefix: str = "${key}="
     let parts: Vec<str> = q.split("&")
@@ -40,16 +41,16 @@ priv fn split_segments(path: str) -> Vec<str> {
     segs
 }
 
-priv fn parse_i64_or(s: str, fallback: i64) -> i64 {
+pub fn parse_i64_or(s: str, fallback: i64) -> i64 {
     let parsed: Option<i64> = try std.num.parse_i64(s)
     parsed ?? fallback
 }
 
-priv fn now_ms_i64() -> i64 needs { std.sys.Clock } {
+pub fn now_ms_i64() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1_000_000i64
 }
 
-priv fn random_hex(n: u64) -> str needs { std.sys.Random } {
+pub fn random_hex(n: u64) -> str needs { std.sys.Random } {
     match try std.sys.Random.bytes(n) {
         .Ok(b) => std.enc.hex_str(b.view_of())
         .Err(_) => "00000000000000000000000000000000"
@@ -68,12 +69,29 @@ priv fn server_tool_catalog() -> fabushi_harness.FabushiToolCatalog {
     let cat: fabushi_harness.FabushiToolCatalog = fabushi_harness.FabushiToolCatalog.new()
     cat.register(fabushi_harness.ToolSpec { name: "send_message", summary: "Send message", description: "Send IM chat message", tags: "im message chat", schema_json: "{}", tier: .DirectCore })
     cat.register(fabushi_harness.ToolSpec { name: "search_messages", summary: "Search messages", description: "Search message history", tags: "search message", schema_json: "{}", tier: .DirectCore })
+    cat.register(fabushi_harness.ToolSpec { name: "read_file", summary: "Read file", description: "Read confined workspace file", tags: "file workspace", schema_json: "{}", tier: .DirectCore })
+    cat.register(fabushi_harness.ToolSpec { name: "write_file", summary: "Write file", description: "Write confined workspace file", tags: "file workspace", schema_json: "{}", tier: .DirectCore })
+    cat.register(fabushi_harness.ToolSpec { name: "shell", summary: "Run shell", description: "Execute guarded shell command", tags: "shell terminal", schema_json: "{}", tier: .DirectCore })
     cat.register(fabushi_harness.ToolSpec { name: "browser_navigate", summary: "Navigate browser", description: "Navigate browser under SSRF and CDP allowlist", tags: "browser web", schema_json: "{}", tier: .Deferred })
     cat.register(fabushi_harness.ToolSpec { name: "cua_click", summary: "CUA click", description: "Execute gated CUA 3.0 desktop click", tags: "cua desktop", schema_json: "{}", tier: .Deferred })
     cat
 }
 
-pub fn dispatch_http_request(mut s: ServerState, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn rewrite_legacy_prefix(raw_path: str) -> (str, bool) {
+    let prefixes: Vec<str> = ["/api/v1/openbot/", "/api/v1/hermes/", "/api/v1/orca/", "/api/v1/magpie/"]
+    for i in 0u64..prefixes.len() {
+        let p = prefixes[i]
+        if raw_path.starts_with(p) {
+            let suffix = raw_path[p.len()..raw_path.len()].clone()
+            return ("/api/v1/fabushi/$suffix", true)
+        }
+    }
+    (raw_path.clone(), false)
+}
+
+pub fn dispatch_http_request(mut s: ServerState, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, http.Client }
+{
     s.total_requests += 1u64
     let now_ns: u64 = std.sys.Clock.now()
     if !s.limiter.allow(now_ns) {
@@ -83,14 +101,7 @@ pub fn dispatch_http_request(mut s: ServerState, req: http.Request) -> http.Resp
 
     let method: http.Method = req.method()
     let raw_path: str = path_str(req)
-    // Legacy prefix rewrite compatibility (`/api/v1/openbot/*` -> `/api/v1/fabushi/*` with Deprecation header).
-    let is_legacy: bool = raw_path.starts_with("/api/v1/openbot/")
-    let path: str = if is_legacy {
-        let suffix: str = raw_path[16u64..raw_path.len].clone()
-        "/api/v1/fabushi/${suffix}"
-    } else {
-        raw_path
-    }
+    let (path, is_legacy) = rewrite_legacy_prefix(raw_path)
 
     let resp: http.Response = dispatch_normalized(mut s, method, path, req)
     if is_legacy {
@@ -106,10 +117,10 @@ priv fn dispatch_normalized(
     method: http.Method,
     path: str,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, http.Client } {
     if method is .Options {
         return http.Response.no_content()
-            .with_header("Access-Control-Allow-Origin", "*")
+            .with_header("Access-Control-Allow-Origin", s.cfg.public_origin.clone())
             .with_header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
             .with_header("Access-Control-Allow-Headers", "Authorization,Content-Type,Range")
     }
@@ -155,7 +166,7 @@ priv fn dispatch_normalized(
         })
     }
 
-    // --- 2. Auth, Sessions & User Vault ---
+    // --- 2. Core Auth ---
     if path == "/api/v1/auth/register" && method is .Post {
         return handle_auth_register(mut s, body_str(req))
     }
@@ -167,18 +178,28 @@ priv fn dispatch_normalized(
         if uid <= 0i64 {
             return http.Response.error_json(401u16, "unauthorized", "Valid Bearer token required")
         }
-        return http.Response.text(200u16, "{\"user_id\":${uid},\"authenticated\":true}")
+        let rs_opt: Option<bsqlite.RowSet> = try s.db.db.query_params("SELECT username, display_name, plan_tier FROM users WHERE id = ?", [bsqlite.OwnedVal.Int(uid)])
+        let (uname, disp, tier) = match rs_opt {
+            .Some(rs) => if rs.len() > 0u64 { (row_str(rs, 0u64, 0u64), row_str(rs, 0u64, 1u64), row_str(rs, 0u64, 2u64)) } else { ("user", "User", "free") },
+            .None => ("user", "User", "free"),
+        }
+        return http.Response.text(200u16, "{\"user_id\":${uid},\"username\":\"${json_escape(uname)}\",\"display_name\":\"${json_escape(disp)}\",\"plan_tier\":\"${json_escape(tier)}\",\"authenticated\":true}")
             .with_content_type("application/json")
     }
     if path == "/api/v1/auth/device-sync-code" && method is .Get {
-        let secret: [u8; 32] = [7u8; 32]
-        let code: str = fabushi_crypto.derive_device_sync_code(secret, "primary-device-1")
+        let uid = s.resolve_user_from_bearer(req.bearer())
+        let seed_str = "fabushi-sync-user-$uid-${s.cfg.turn_secret}"
+        let secret = std.crypto.sha256(std.bytes.of_str(seed_str).view_of())
+        let code: str = fabushi_crypto.derive_device_sync_code(secret, "primary-device-$uid")
         return http.Response.text(200u16, "{\"sync_code\":\"${code}\",\"domain\":\"DEVICE_SYNC_CODE_DOMAIN_V1\"}")
             .with_content_type("application/json")
     }
     if path == "/api/v1/auth/qr/start" && method is .Post {
         let hex: str = random_hex(16u64)
-        return http.Response.text(200u16, "{\"qr_token\":\"fb_qr_${hex}\",\"expires_in_secs\":120}")
+        let qr_tok = "fb_qr_$hex"
+        let exp = now_ms_i64() + 120_000i64
+        let _ = try s.db.db.exec_params("INSERT OR REPLACE INTO qr_pairings (qr_token, status, user_id, session_token, expires_at_ms) VALUES (?, 'pending', 0, '', ?)", [bsqlite.OwnedVal.text(qr_tok.clone()), bsqlite.OwnedVal.Int(exp)])
+        return http.Response.text(200u16, "{\"qr_token\":\"${qr_tok}\",\"expires_in_secs\":120}")
             .with_content_type("application/json")
     }
     if path == "/api/v1/auth/passkey/challenge" && method is .Post {
@@ -187,11 +208,16 @@ priv fn dispatch_normalized(
             .with_content_type("application/json")
     }
 
-    // --- 3. IM Parity: Chats, Messages, Sync, Search, Media, Polls, Folders, Stories ---
+    let segs: Vec<str> = split_segments(path)
+    if handle_extended_routes(mut s, method, path, segs, req) is .Some(ext_resp) {
+        return ext_resp
+    }
+
+    // --- 3. IM Parity: Chats, Messages, Sync, Search, Disk CAS Media, Polls, Todos ---
     if path == "/api/v1/chats" && method is .Get {
         return handle_list_chats(mut s)
     }
-    if path == "/api/v1/chats" && method is .Post {
+    if (path == "/api/v1/chats" || path == "/api/v1/chats/create") && method is .Post {
         return handle_create_chat(mut s, req)
     }
     if path == "/api/v1/sync/difference" && method is .Get {
@@ -209,7 +235,7 @@ priv fn dispatch_normalized(
     }
     if path.starts_with("/api/v1/media/") && method is .Get {
         let hash: str = path[14u64..path.len].clone()
-        return handle_media_download(s, hash, req.header("Range"))
+        return handle_media_download(mut s, hash, req.header("Range"))
     }
     if path == "/api/v1/utils/link-preview" && method is .Post {
         let target: str = query_get(query_str(req), "url") ?? body_str(req)
@@ -221,7 +247,6 @@ priv fn dispatch_normalized(
             .with_content_type("application/json")
     }
 
-    let segs: Vec<str> = split_segments(path)
     if segs.len() >= 4u64 && segs[0u64] == "api" && segs[1u64] == "v1" && segs[2u64] == "chats" {
         let chat_id: i64 = parse_i64_or(segs[3u64], 1i64)
         if segs.len() == 5u64 && segs[4u64] == "messages" {
@@ -232,36 +257,107 @@ priv fn dispatch_normalized(
             let _ = try s.db.db.exec_params("UPDATE chats SET pinned = 1 WHERE id = ?", [bsqlite.OwnedVal.Int(chat_id)])
             return http.Response.text(200u16, "{\"chat_id\":${chat_id},\"pinned\":true}").with_content_type("application/json")
         }
+        if segs.len() == 5u64 && segs[4u64] == "unpin" && method is .Post {
+            let _ = try s.db.db.exec_params("UPDATE chats SET pinned = 0 WHERE id = ?", [bsqlite.OwnedVal.Int(chat_id)])
+            return http.Response.text(200u16, "{\"chat_id\":${chat_id},\"pinned\":false}").with_content_type("application/json")
+        }
         if segs.len() == 5u64 && segs[4u64] == "archive" && method is .Post {
             let _ = try s.db.db.exec_params("UPDATE chats SET archived = 1 WHERE id = ?", [bsqlite.OwnedVal.Int(chat_id)])
             return http.Response.text(200u16, "{\"chat_id\":${chat_id},\"archived\":true}").with_content_type("application/json")
+        }
+        if segs.len() == 5u64 && segs[4u64] == "unarchive" && method is .Post {
+            let _ = try s.db.db.exec_params("UPDATE chats SET archived = 0 WHERE id = ?", [bsqlite.OwnedVal.Int(chat_id)])
+            return http.Response.text(200u16, "{\"chat_id\":${chat_id},\"archived\":false}").with_content_type("application/json")
+        }
+        if segs.len() == 5u64 && segs[4u64] == "mute" && method is .Post {
+            let _ = try s.db.db.exec_params("UPDATE chats SET muted = 1 WHERE id = ?", [bsqlite.OwnedVal.Int(chat_id)])
+            return http.Response.text(200u16, "{\"chat_id\":${chat_id},\"muted\":true}").with_content_type("application/json")
+        }
+        if segs.len() == 5u64 && segs[4u64] == "unmute" && method is .Post {
+            let _ = try s.db.db.exec_params("UPDATE chats SET muted = 0 WHERE id = ?", [bsqlite.OwnedVal.Int(chat_id)])
+            return http.Response.text(200u16, "{\"chat_id\":${chat_id},\"muted\":false}").with_content_type("application/json")
         }
         if segs.len() == 5u64 && segs[4u64] == "boost" && method is .Post {
             let _ = try s.db.db.exec_params("UPDATE chats SET boost_count = boost_count + 1 WHERE id = ?", [bsqlite.OwnedVal.Int(chat_id)])
             return http.Response.text(200u16, "{\"chat_id\":${chat_id},\"boosted\":true}").with_content_type("application/json")
         }
-        if segs.len() == 5u64 && segs[4u64] == "polls" && method is .Post {
-            let now: i64 = now_ms_i64()
-            let _ = try s.db.db.exec_params(
-                "INSERT INTO polls (chat_id, question, options_json, created_at_ms) VALUES (?, ?, ?, ?)",
-                [bsqlite.OwnedVal.Int(chat_id), bsqlite.OwnedVal.text("Community Poll"), bsqlite.OwnedVal.text("[\"Yes\",\"No\"]"), bsqlite.OwnedVal.Int(now)],
-            )
-            return http.Response.text(201u16, "{\"chat_id\":${chat_id},\"poll_created\":true}").with_content_type("application/json")
+        if segs.len() == 5u64 && segs[4u64] == "draft" {
+            return handle_draft_route(mut s, method, chat_id, req)
+        }
+        if segs.len() == 5u64 && segs[4u64] == "read" && method is .Post {
+            let uid = resolve_user_or_default(mut s, req)
+            let last_id = parse_i64_or(query_get(query_str(req), "max_id") ?? "0", 0i64)
+            let _ = try s.db.db.exec_params("INSERT OR REPLACE INTO read_states (chat_id, user_id, last_read_msg_id, updated_at_ms) VALUES (?, ?, ?, ?)", [bsqlite.OwnedVal.Int(chat_id), bsqlite.OwnedVal.Int(uid), bsqlite.OwnedVal.Int(last_id), bsqlite.OwnedVal.Int(now_ms_i64())])
+            return http.Response.text(200u16, "{\"ok\":true,\"chat_id\":$chat_id,\"last_read_msg_id\":$last_id}").with_content_type("application/json")
+        }
+        if segs.len() == 5u64 && segs[4u64] == "polls" {
+            if method is .Get { return handle_list_polls(mut s, chat_id) }
+            if method is .Post { return handle_create_poll(mut s, chat_id, req) }
+        }
+        if segs.len() == 5u64 && segs[4u64] == "todos" && method is .Post {
+            return handle_create_todo(mut s, chat_id, req)
+        }
+        if segs.len() == 5u64 && segs[4u64] == "topics" && method is .Post {
+            let title = query_get(query_str(req), "title") ?? "General"
+            let _ = try s.db.db.exec_params("INSERT INTO topics (chat_id, title) VALUES (?, ?)", [bsqlite.OwnedVal.Int(chat_id), bsqlite.OwnedVal.text(title.clone())])
+            return http.Response.text(201u16, "{\"ok\":true,\"chat_id\":$chat_id,\"title\":\"${json_escape(title)}\"}").with_content_type("application/json")
+        }
+        if segs.len() == 5u64 && segs[4u64] == "invites" && method is .Post {
+            let uid = resolve_user_or_default(mut s, req)
+            let code = "fb_inv_${random_hex(8u64)}"
+            let _ = try s.db.db.exec_params("INSERT INTO invites (code, chat_id, creator_id) VALUES (?, ?, ?)", [bsqlite.OwnedVal.text(code.clone()), bsqlite.OwnedVal.Int(chat_id), bsqlite.OwnedVal.Int(uid)])
+            return http.Response.text(201u16, "{\"ok\":true,\"code\":\"$code\",\"chat_id\":$chat_id}").with_content_type("application/json")
+        }
+        if segs.len() == 5u64 && segs[4u64] == "scheduled" && method is .Post {
+            let uid = resolve_user_or_default(mut s, req)
+            let send_at = now_ms_i64() + 60_000i64
+            let _ = try s.db.db.exec_params("INSERT INTO scheduled_messages (chat_id, sender_id, text, send_at_ms) VALUES (?, ?, ?, ?)", [bsqlite.OwnedVal.Int(chat_id), bsqlite.OwnedVal.Int(uid), bsqlite.OwnedVal.text(body_str(req)), bsqlite.OwnedVal.Int(send_at)])
+            return http.Response.text(201u16, "{\"ok\":true,\"chat_id\":$chat_id,\"send_at_ms\":$send_at}").with_content_type("application/json")
+        }
+        if segs.len() == 5u64 && segs[4u64] == "admin-log" && method is .Get {
+            let rs_opt: Option<bsqlite.RowSet> = try s.db.db.query_params("SELECT id, actor_id, action, detail, created_at_ms FROM admin_log WHERE chat_id = ? ORDER BY id DESC LIMIT 50", [bsqlite.OwnedVal.Int(chat_id)])
+            let out = "["
+            if rs_opt is .Some(rs) {
+                for i in 0u64..rs.len() {
+                    if i > 0u64 { out.push(",") }
+                    out.push("{\"id\":${row_i64(rs, i, 0u64)},\"actor_id\":${row_i64(rs, i, 1u64)},\"action\":\"${json_escape(row_str(rs, i, 2u64))}\",\"detail\":\"${json_escape(row_str(rs, i, 3u64))}\"}")
+                }
+            }
+            out.push("]")
+            return http.Response.text(200u16, move out).with_content_type("application/json")
         }
         if segs.len() == 6u64 && segs[4u64] == "messages" {
             let mid: i64 = parse_i64_or(segs[5u64], 0i64)
+            if method is .Patch || method is .Put {
+                let parsed: Option<EditMessageRequest> = try std.json.decode<EditMessageRequest>(body_str(req))
+                let .Some(er) = parsed else { return http.Response.error_json(400u16, "invalid_json", "Invalid EditMessageRequest") }
+                let now = now_ms_i64()
+                let _ = try s.db.db.exec_params("UPDATE messages SET text = ?, edited_at_ms = ? WHERE id = ? AND chat_id = ?", [bsqlite.OwnedVal.text(er.text.clone()), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(mid), bsqlite.OwnedVal.Int(chat_id)])
+                s.broadcast_ws_event("{\"type\":\"message_edited\",\"chat_id\":$chat_id,\"message_id\":$mid,\"text\":\"${json_escape(er.text)}\"}")
+                return http.Response.text(200u16, "{\"edited\":true,\"id\":$mid,\"edited_at_ms\":$now}").with_content_type("application/json")
+            }
             if method is .Delete {
                 let _ = try s.db.db.exec_params("UPDATE messages SET deleted = 1 WHERE id = ? AND chat_id = ?", [bsqlite.OwnedVal.Int(mid), bsqlite.OwnedVal.Int(chat_id)])
+                s.broadcast_ws_event("{\"type\":\"message_deleted\",\"chat_id\":$chat_id,\"message_id\":$mid}")
                 return http.Response.text(200u16, "{\"deleted\":true,\"id\":${mid}}").with_content_type("application/json")
             }
         }
         if segs.len() == 7u64 && segs[4u64] == "messages" && segs[6u64] == "react" && method is .Post {
             let mid: i64 = parse_i64_or(segs[5u64], 0i64)
-            let _ = try s.db.db.exec_params(
-                "INSERT OR IGNORE INTO reactions (chat_id, message_id, user_id, emoji) VALUES (?, ?, 1, '👍')",
-                [bsqlite.OwnedVal.Int(chat_id), bsqlite.OwnedVal.Int(mid)],
-            )
-            return http.Response.text(200u16, "{\"reacted\":true,\"message_id\":${mid},\"emoji\":\"👍\"}").with_content_type("application/json")
+            let parsed: Option<ReactMessageRequest> = try std.json.decode<ReactMessageRequest>(body_str(req))
+            let emoji = match parsed { .Some(rr) => if !rr.emoji.is_empty() { rr.emoji } else { "👍" }, .None => "👍" }
+            let uid = resolve_user_or_default(mut s, req)
+            let exists = match try s.db.db.query_params("SELECT COUNT(*) FROM reactions WHERE chat_id = ? AND message_id = ? AND user_id = ? AND emoji = ?", [bsqlite.OwnedVal.Int(chat_id), bsqlite.OwnedVal.Int(mid), bsqlite.OwnedVal.Int(uid), bsqlite.OwnedVal.text(emoji.clone())]) {
+                .Ok(rs) => row_i64(rs, 0u64, 0u64) > 0i64,
+                .Err(_) => false,
+            }
+            if exists {
+                let _ = try s.db.db.exec_params("DELETE FROM reactions WHERE chat_id = ? AND message_id = ? AND user_id = ? AND emoji = ?", [bsqlite.OwnedVal.Int(chat_id), bsqlite.OwnedVal.Int(mid), bsqlite.OwnedVal.Int(uid), bsqlite.OwnedVal.text(emoji.clone())])
+            } else {
+                let _ = try s.db.db.exec_params("INSERT OR IGNORE INTO reactions (chat_id, message_id, user_id, emoji) VALUES (?, ?, ?, ?)", [bsqlite.OwnedVal.Int(chat_id), bsqlite.OwnedVal.Int(mid), bsqlite.OwnedVal.Int(uid), bsqlite.OwnedVal.text(emoji.clone())])
+            }
+            s.broadcast_ws_event("{\"type\":\"reaction_updated\",\"chat_id\":$chat_id,\"message_id\":$mid,\"emoji\":\"${json_escape(emoji)}\",\"added\":${!exists}}")
+            return http.Response.text(200u16, "{\"reacted\":${!exists},\"message_id\":${mid},\"emoji\":\"${json_escape(emoji)}\"}").with_content_type("application/json")
         }
     }
 
@@ -276,9 +372,10 @@ priv fn dispatch_normalized(
     // --- 5. WebRTC, SFU, Ephemeral TURN & Talk Mode ---
     if path == "/api/v1/rtc/turn-credentials" && method is .Get {
         let now_secs: i64 = now_ms_i64() / 1000i64
+        let uid = resolve_user_or_default(mut s, req)
         let creds: fabushi_crypto.TurnCredentials = fabushi_crypto.generate_turn_credentials(
             s.cfg.turn_secret,
-            1u64,
+            uid.to_u64(),
             now_secs,
             3600u64,
             ["stun:connect.ombhrum.com:3478", "turn:connect.ombhrum.com:3478"],
@@ -287,8 +384,10 @@ priv fn dispatch_normalized(
     }
     if path == "/api/v1/calls" && method is .Post {
         let cid_num: u64 = s.calls.len() + 1u64
+        let call_id = "call_${cid_num}"
+        let now = now_ms_i64()
         let c: fabushi_webrtc.CallSession = fabushi_webrtc.CallSession {
-            call_id: "call_${cid_num}",
+            call_id: call_id.clone(),
             chat_id: 1i64,
             caller_id: 1u64,
             callee_id: 2u64,
@@ -297,16 +396,19 @@ priv fn dispatch_normalized(
             local_dtls_fp: "sha256:fabushi-local",
         }
         s.calls.push(move c)
-        return http.Response.text(201u16, "{\"call_id\":\"call_${cid_num}\",\"state\":\"ringing\"}").with_content_type("application/json")
+        let _ = try s.db.db.exec_params("INSERT OR REPLACE INTO calls_log (call_id, chat_id, caller_id, callee_id, kind, state, created_at_ms, updated_at_ms) VALUES (?, 1, 1, 2, 'voice', 'ringing', ?, ?)", [bsqlite.OwnedVal.text(call_id.clone()), bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(now)])
+        s.broadcast_ws_event("{\"type\":\"call_invite\",\"call_id\":\"$call_id\",\"state\":\"ringing\"}")
+        return http.Response.text(201u16, "{\"call_id\":\"${call_id}\",\"state\":\"ringing\"}").with_content_type("application/json")
     }
     if path == "/api/v1/sfu/rooms" && method is .Post {
         let room_id: str = "room_${s.sfu_rooms.len() + 1u64}"
         let room: fabushi_webrtc.SfuRoom = fabushi_webrtc.SfuRoom.new(room_id.clone(), 1i64)
         s.sfu_rooms.push(room)
+        let _ = try s.db.db.exec_params("INSERT OR REPLACE INTO sfu_rooms_db (room_id, chat_id, creator_id, participants_json, created_at_ms) VALUES (?, 1, 1, '[]', ?)", [bsqlite.OwnedVal.text(room_id.clone()), bsqlite.OwnedVal.Int(now_ms_i64())])
         return http.Response.text(201u16, "{\"room_id\":\"${room_id}\",\"sfu\":true}").with_content_type("application/json")
     }
 
-    // --- 6. Subscriptions, Billing, Webhooks, API Keys & Metered AI Inference ---
+    // --- 6. Subscriptions, Billing, Webhooks, API Keys & Real Metered AI Inference ---
     if path == "/api/v1/billing/plans" && method is .Get {
         return http.Response.json(200u16, fabushi_subscription.catalog_plans())
     }
@@ -317,24 +419,41 @@ priv fn dispatch_normalized(
     }
     if path == "/api/v1/billing/keys" && method is .Post {
         let parsed: Option<CreateApiKeyRequest> = try std.json.decode<CreateApiKeyRequest>(body_str(req))
-        let label: str = match parsed { .Some(k) => k.label, .None => "default" }
+        let label = match parsed { .Some(k) => k.label.clone(), .None => "default" }
+        let scopes = match parsed { .Some(k) => k.scopes.clone(), .None => "chat:read,chat:write,inference:run" }
+        let key_id = "kid_${random_hex(8u64)}"
         let key_str: str = "${fabushi_subscription.API_KEY_PREFIX}${random_hex(16u64)}"
-        return http.Response.text(201u16, "{\"key\":\"${key_str}\",\"label\":\"${json_escape(label)}\",\"prefix\":\"fb_sk_\"}")
+        let uid = resolve_user_or_default(mut s, req)
+        let _ = try s.db.db.exec_params(
+            "INSERT INTO api_keys (key_id, user_id, label, prefix, scopes, created_at_ms, revoked) VALUES (?, ?, ?, 'fb_sk_', ?, ?, 0)",
+            [bsqlite.OwnedVal.text(key_id.clone()), bsqlite.OwnedVal.Int(uid), bsqlite.OwnedVal.text(label.clone()), bsqlite.OwnedVal.text(scopes), bsqlite.OwnedVal.Int(now_ms_i64())],
+        )
+        return http.Response.text(201u16, "{\"key_id\":\"${key_id}\",\"key\":\"${key_str}\",\"label\":\"${json_escape(label)}\",\"prefix\":\"fb_sk_\"}")
             .with_content_type("application/json")
     }
     if path == "/api/v1/billing/webhooks/stripe" && method is .Post {
         let sig: str = req.header("Stripe-Signature") ?? ""
+        let raw_body = body_str(req)
         let now_s: i64 = now_ms_i64() / 1000i64
         let ok: bool = fabushi_subscription.verify_stripe_webhook(
             s.cfg.stripe_webhook_secret,
             sig,
-            body_str(req),
+            raw_body,
             now_s,
         )
         if !ok {
             return http.Response.error_json(400u16, "invalid_signature", "Stripe webhook HMAC-SHA256 verification failed")
         }
-        return http.Response.text(200u16, r#"{"received":true}"#).with_content_type("application/json")
+        let ev_hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("$sig:$raw_body").view_of()))
+        let dup = match try s.db.db.query_params("SELECT COUNT(*) FROM webhook_replays WHERE event_id = ?", [bsqlite.OwnedVal.text(ev_hash.clone())]) {
+            .Ok(rs) => row_i64(rs, 0u64, 0u64) > 0i64,
+            .Err(_) => false,
+        }
+        if dup {
+            return http.Response.text(200u16, r#"{"received":true,"replayed":true}"#).with_content_type("application/json")
+        }
+        let _ = try s.db.db.exec_params("INSERT OR IGNORE INTO webhook_replays (event_id, received_at_ms) VALUES (?, ?)", [bsqlite.OwnedVal.text(ev_hash), bsqlite.OwnedVal.Int(now_ms_i64())])
+        return http.Response.text(200u16, r#"{"received":true,"replayed":false}"#).with_content_type("application/json")
     }
     if (path == "/api/v1/inference/chat" || path == "/v1/chat/completions") && method is .Post {
         return handle_metered_inference(mut s, body_str(req))
@@ -401,7 +520,7 @@ priv fn dispatch_normalized(
         return http.Response.json(200u16, posts)
     }
 
-    // --- 10. Community, Moderation & Creations Content Hub ---
+    // --- 10. Persistent Community, Moderation & Creations Content Hub ---
     if path == "/api/v1/community/feed" && method is .Get {
         let feed: Vec<fabushi_community.ScoredPost> = s.community.for_you_feed("u_demo", now_ms_i64(), 20u64)
         return http.Response.json(200u16, feed)
@@ -411,14 +530,12 @@ priv fn dispatch_normalized(
         let .Some(pr) = parsed else {
             return http.Response.error_json(400u16, "invalid_json", "Invalid CommunityPostReq")
         }
-        match try s.community.create_post(
-            pr.community_slug,
-            pr.author_id,
-            pr.title,
-            pr.body,
-            [],
-            now_ms_i64(),
-        ) {
+        let now = now_ms_i64()
+        let _ = try s.db.db.exec_params(
+            "INSERT INTO community_posts (slug, author_id, title, body, votes, created_at_ms) VALUES (?, ?, ?, ?, 1, ?)",
+            [bsqlite.OwnedVal.text(pr.community_slug.clone()), bsqlite.OwnedVal.text(pr.author_id.clone()), bsqlite.OwnedVal.text(pr.title.clone()), bsqlite.OwnedVal.text(pr.body.clone()), bsqlite.OwnedVal.Int(now)],
+        )
+        match try s.community.create_post(pr.community_slug, pr.author_id, pr.title, pr.body, [], now) {
             .Ok(p) => return http.Response.json(201u16, p)
             .Err(_) => return http.Response.error_json(400u16, "post_rejected", "Community post rejected")
         }
@@ -471,7 +588,7 @@ priv fn handle_auth_register(mut s: ServerState, body: str) -> http.Response nee
     let pwd_bytes: Vec<u8> = std.bytes.of_str(r.password)
     let derived: [u8; 32] = match try fabushi_crypto.derive_argon2id_32(pwd_bytes.view_of(), salt, 1024u32, 1u32, 1u32) {
         .Ok(k) => k
-        .Err(_) => std.crypto.sha256(pwd_bytes.view_of())
+        .Err(_) => return http.Response.error_json(500u16, "kdf_error", "Argon2id password hashing failed")
     }
     let hash_hex: str = std.enc.hex_32(derived)
     let disp: str = if r.display_name.len > 0u64 { r.display_name } else { r.username.clone() }
@@ -517,7 +634,7 @@ priv fn handle_auth_login(mut s: ServerState, body: str) -> http.Response needs 
     let pwd_bytes: Vec<u8> = std.bytes.of_str(r.password)
     let derived: [u8; 32] = match try fabushi_crypto.derive_argon2id_32(pwd_bytes.view_of(), salt, 1024u32, 1u32, 1u32) {
         .Ok(k) => k
-        .Err(_) => std.crypto.sha256(pwd_bytes.view_of())
+        .Err(_) => return http.Response.error_json(500u16, "kdf_error", "Argon2id verification failed")
     }
     let cand_hex: str = std.enc.hex_32(derived)
     let cand_b: Vec<u8> = std.bytes.of_str(cand_hex)
@@ -581,6 +698,8 @@ priv fn handle_create_chat(mut s: ServerState, req: http.Request) -> http.Respon
     )
     let rs_opt: Option<bsqlite.RowSet> = try s.db.db.query("SELECT MAX(id) FROM chats")
     let cid: i64 = match rs_opt { .Some(rs) => row_i64(rs, 0u64, 0u64), .None => 1i64 }
+    let _ = try s.db.db.exec_params("INSERT OR IGNORE INTO chat_members (chat_id, user_id, role, joined_at_ms) VALUES (?, ?, 'owner', ?)", [bsqlite.OwnedVal.Int(cid), bsqlite.OwnedVal.Int(owner_id), bsqlite.OwnedVal.Int(now)])
+    let _ = try s.db.db.exec_params("INSERT INTO admin_log (chat_id, actor_id, action, detail, created_at_ms) VALUES (?, ?, 'chat_created', ?, ?)", [bsqlite.OwnedVal.Int(cid), bsqlite.OwnedVal.Int(owner_id), bsqlite.OwnedVal.text(c.title.clone()), bsqlite.OwnedVal.Int(now)])
     http.Response.json(201u16, ChatRecordDto {
         id: cid,
         title: c.title,
@@ -639,6 +758,7 @@ priv fn handle_send_message(mut s: ServerState, chat_id: i64, req: http.Request)
     )
     let rs_opt: Option<bsqlite.RowSet> = try s.db.db.query("SELECT MAX(id) FROM messages")
     let mid: i64 = match rs_opt { .Some(rs) => row_i64(rs, 0u64, 0u64), .None => 1i64 }
+    s.broadcast_ws_event("{\"type\":\"new_message\",\"id\":$mid,\"chat_id\":$chat_id,\"sender_id\":$sender_id,\"pts\":$pts,\"text\":\"${json_escape(m.text)}\"}")
     http.Response.json(201u16, MessageRecordDto {
         id: mid,
         chat_id,
@@ -698,7 +818,7 @@ priv fn handle_search_messages(mut s: ServerState, needle: str) -> http.Response
     http.Response.json(200u16, msgs)
 }
 
-priv fn handle_media_upload(mut s: ServerState, req: http.Request) -> http.Response {
+priv fn handle_media_upload(mut s: ServerState, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let ct: str = req.header("Content-Type") ?? "application/octet-stream"
     let raw: [u8] = req.body_bytes()
     let data: Vec<u8> = []
@@ -715,10 +835,27 @@ priv fn handle_media_upload(mut s: ServerState, req: http.Request) -> http.Respo
     if data.len() == 0u64 {
         for b in raw { data.push(b) }
     }
-    let hash: str = std.enc.hex_32(std.crypto.sha256(data.view_of()))
+    if ct == "application/octet-stream" {
+        let sniffed = fabushi_media.sniff_mime_type(data.view_of())
+        if sniffed != "application/octet-stream" { ct = sniffed }
+    }
     let sz: u64 = data.len()
-    let _ = s.media_blobs.insert(hash.clone(), move data)
-    let _ = s.media_types.insert(hash.clone(), ct.clone())
+    let hash: str = if s.cfg.in_memory_db {
+        let h = std.enc.hex_32(std.crypto.sha256(data.view_of()))
+        let _ = s.media_blobs.insert(h.clone(), move data)
+        let _ = s.media_types.insert(h.clone(), ct.clone())
+        h
+    } else {
+        match try fabushi_media.cas_put_bytes(s.cfg.media_dir, data.view_of()) {
+            .Ok((h, _)) => h,
+            .Err(_) => return http.Response.error_json(500u16, "cas_write_error", "Failed to persist CAS media blob"),
+        }
+    }
+    let uid = resolve_user_or_default(mut s, req)
+    let _ = try s.db.db.exec_params(
+        "INSERT OR REPLACE INTO media_files (sha256, content_type, size_bytes, owner_id, created_at_ms) VALUES (?, ?, ?, ?, ?)",
+        [bsqlite.OwnedVal.text(hash.clone()), bsqlite.OwnedVal.text(ct.clone()), bsqlite.OwnedVal.Int(sz.to_i64()), bsqlite.OwnedVal.Int(uid), bsqlite.OwnedVal.Int(now_ms_i64())],
+    )
     http.Response.json(201u16, MediaUploadResult {
         ok: true,
         sha256: hash,
@@ -727,12 +864,23 @@ priv fn handle_media_upload(mut s: ServerState, req: http.Request) -> http.Respo
     })
 }
 
-priv fn handle_media_download(s: ServerState, hash: str, range_hdr: Option<str>) -> http.Response {
-    let .Some(blob) = s.media_blobs.get_view(hash) else {
-        return http.Response.error_json(404u16, "not_found", "Media blob not found")
+priv fn handle_media_download(mut s: ServerState, hash: str, range_hdr: Option<str>) -> http.Response needs { std.sys.Fs } {
+    let blob_vec: Vec<u8> = if s.cfg.in_memory_db {
+        match s.media_blobs.get_view(hash) {
+            .Some(b) => b.to_owned(),
+            .None => return http.Response.error_json(404u16, "not_found", "Media blob not found"),
+        }
+    } else {
+        match try fabushi_media.cas_get_bytes(s.cfg.media_dir, hash) {
+            .Ok(b) => b,
+            .Err(_) => return http.Response.error_json(404u16, "not_found", "Media blob not found in CAS"),
+        }
     }
-    let ct: str = match s.media_types.get_view(hash) { .Some(c) => c.to_owned(), .None => "application/octet-stream" }
-    let total: u64 = blob.len()
+    let ct: str = match try s.db.db.query_params("SELECT content_type FROM media_files WHERE sha256 = ?", [bsqlite.OwnedVal.text(hash.clone())]) {
+        .Ok(rs) => if rs.len() > 0u64 { row_str(rs, 0u64, 0u64) } else { "application/octet-stream" },
+        .Err(_) => match s.media_types.get_view(hash) { .Some(c) => c.to_owned(), .None => "application/octet-stream" },
+    }
+    let total: u64 = blob_vec.len()
     if range_hdr is .Some(rh) {
         let spec_opt: Option<fabushi_media.ByteRange> = try fabushi_media.parse_http_range(rh, total)
         match spec_opt {
@@ -740,7 +888,7 @@ priv fn handle_media_download(s: ServerState, hash: str, range_hdr: Option<str>)
                 let slice: Vec<u8> = []
                 let idx: u64 = br.start
                 while idx <= br.end_inclusive && idx < total {
-                    slice.push(blob[idx])
+                    slice.push(blob_vec[idx])
                     idx += 1u64
                 }
                 return http.Response.bytes(206u16, move slice)
@@ -751,7 +899,7 @@ priv fn handle_media_download(s: ServerState, hash: str, range_hdr: Option<str>)
             .None => return http.Response.error_json(416u16, "range_not_satisfiable", "Invalid byte range")
         }
     }
-    http.Response.bytes(200u16, blob.to_owned())
+    http.Response.bytes(200u16, move blob_vec)
         .with_content_type(ct)
         .with_header("Accept-Ranges", "bytes")
 }
@@ -805,8 +953,10 @@ priv fn handle_bot_api_method(mut s: ServerState, token: str, method_name: str, 
             "INSERT INTO messages (chat_id, sender_id, pts, text, created_at_ms) VALUES (?, ?, ?, ?, ?)",
             [bsqlite.OwnedVal.Int(sm.chat_id), bsqlite.OwnedVal.Int(bot_id), bsqlite.OwnedVal.Int(pts), bsqlite.OwnedVal.text(sm.text.clone()), bsqlite.OwnedVal.Int(now)],
         )
-        return http.Response.text(200u16, "{\"ok\":true,\"result\":{\"chat_id\":${sm.chat_id},\"pts\":${pts},\"text\":\"${json_escape(sm.text)}\"}}")
-            .with_content_type("application/json")
+        let upd_json = "{\"chat_id\":${sm.chat_id},\"pts\":$pts,\"text\":\"${json_escape(sm.text)}\"}"
+        let _ = try s.db.db.exec_params("INSERT INTO bot_updates (bot_id, payload_json, delivered) VALUES (?, ?, 0)", [bsqlite.OwnedVal.Int(bot_id), bsqlite.OwnedVal.text(upd_json.clone())])
+        s.broadcast_ws_event("{\"type\":\"new_message\",\"chat_id\":${sm.chat_id},\"sender_id\":$bot_id,\"pts\":$pts,\"text\":\"${json_escape(sm.text)}\"}")
+        return http.Response.text(200u16, "{\"ok\":true,\"result\":$upd_json}").with_content_type("application/json")
     }
     if method_name == "setWebhook" {
         let parsed: Option<BotWebhookRequest> = try std.json.decode<BotWebhookRequest>(body)
@@ -825,18 +975,66 @@ priv fn handle_bot_api_method(mut s: ServerState, token: str, method_name: str, 
             .with_content_type("application/json")
     }
     if method_name == "getUpdates" {
-        return http.Response.text(200u16, r#"{"ok":true,"result":[]}"#).with_content_type("application/json")
+        let urs_opt: Option<bsqlite.RowSet> = try s.db.db.query_params("SELECT update_id, payload_json FROM bot_updates WHERE bot_id = ? AND delivered = 0 ORDER BY update_id ASC LIMIT 50", [bsqlite.OwnedVal.Int(bot_id)])
+        let out = "{\"ok\":true,\"result\":["
+        if urs_opt is .Some(urs) {
+            for i in 0u64..urs.len() {
+                if i > 0u64 { out.push(",") }
+                let uid = row_i64(urs, i, 0u64)
+                out.push("{\"update_id\":$uid,\"message\":${row_str(urs, i, 1u64)}}")
+                let _ = try s.db.db.exec_params("UPDATE bot_updates SET delivered = 1 WHERE update_id = ?", [bsqlite.OwnedVal.Int(uid)])
+            }
+        }
+        out.push("]}")
+        return http.Response.text(200u16, move out).with_content_type("application/json")
     }
     http.Response.error_json(404u16, "unknown_method", "Unsupported Bot API method: ${method_name}")
 }
 
-priv fn handle_metered_inference(mut s: ServerState, body: str) -> http.Response needs { std.sys.Clock } {
+priv fn resolve_server_llm_key(s: ServerState, req_key: str) -> str needs { std.sys.Env } {
+    if !req_key.trim().is_empty() { return req_key.trim().clone() }
+    if !s.cfg.default_llm_api_key.trim().is_empty() { return s.cfg.default_llm_api_key.trim().clone() }
+    if std.sys.Env.var("FABUSHI_LLM_API_KEY") is .Some(k) && !k.trim().is_empty() { return k.trim().clone() }
+    if std.sys.Env.var("OPENAI_API_KEY") is .Some(k) && !k.trim().is_empty() { return k.trim().clone() }
+    if std.sys.Env.var("DEEPSEEK_API_KEY") is .Some(k) && !k.trim().is_empty() { return k.trim().clone() }
+    if std.sys.Env.var("ANTHROPIC_API_KEY") is .Some(k) && !k.trim().is_empty() { return k.trim().clone() }
+    ""
+}
+
+/// Real metered AI inference gateway:
+/// Reserves credits in `CreditLedger`, masks PII, dispatches to live upstream provider via
+/// `fabushi_harness.invoke_llm_live`, and fails closed (503 + credit release) if no provider key is configured.
+priv fn handle_metered_inference(mut s: ServerState, body: str) -> http.Response needs { std.sys.Clock, std.sys.Env, http.Client } {
     s.inference_calls += 1u64
     let parsed: Option<InferenceChatRequest> = try std.json.decode<InferenceChatRequest>(body)
     let req_in: InferenceChatRequest = parsed ?? InferenceChatRequest {}
     let req_id: str = "fb_cmpl_${s.inference_calls}"
-    let masked_prompt: str = fabushi_harness.mask_sensitive_tokens(req_in.prompt)
-    let pii_masked: bool = masked_prompt != req_in.prompt
+
+    let chat_msgs: Vec<fabushi_harness.ChatMessage> = []
+    let pii_masked = false
+    for i in 0u64..req_in.messages.len() {
+        let orig = req_in.messages[i].content
+        let masked = fabushi_harness.mask_sensitive_tokens(orig)
+        if masked != orig { pii_masked = true }
+        chat_msgs.push(fabushi_harness.ChatMessage { role: req_in.messages[i].role.clone(), content: masked })
+    }
+    if chat_msgs.is_empty() && !req_in.prompt.trim().is_empty() {
+        let masked = fabushi_harness.mask_sensitive_tokens(req_in.prompt)
+        if masked != req_in.prompt { pii_masked = true }
+        chat_msgs.push(fabushi_harness.ChatMessage { role: "user", content: masked })
+    }
+    if chat_msgs.is_empty() {
+        return http.Response.error_json(400u16, "empty_prompt", "Either 'messages' or 'prompt' must be non-empty")
+    }
+
+    let provider_id = if !req_in.provider_id.trim().is_empty() { req_in.provider_id.trim().clone() } else { s.cfg.default_llm_provider.clone() }
+    let api_key = resolve_server_llm_key(s, req_in.api_key)
+    let base_url = if !req_in.base_url.trim().is_empty() { req_in.base_url.trim().clone() } else { s.cfg.default_llm_base_url.clone() }
+    let is_local = provider_id == "ollama" || provider_id == "lmstudio" || provider_id == "vllm" || base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost")
+    if api_key.is_empty() && !is_local {
+        return http.Response.error_json(503u16, "upstream_not_configured", "No upstream AI API key configured on server or request (set FABUSHI_LLM_API_KEY / OPENAI_API_KEY or pass api_key)")
+    }
+
     let exp_ms: i64 = now_ms_i64() + 60_000i64
     let res_opt: Option<fabushi_subscription.UsageReservation> = try s.credit_ledger.reserve(
         req_id.clone(),
@@ -847,15 +1045,32 @@ priv fn handle_metered_inference(mut s: ServerState, body: str) -> http.Response
     if res_opt is .None {
         return http.Response.error_json(402u16, "insufficient_credits", "Insufficient Fabushi AI credits")
     }
-    let _ = try s.credit_ledger.capture(req_id.clone(), req_in.estimated_credits)
-    http.Response.json(200u16, InferenceChatResponse {
-        id: req_id,
-        model: req_in.model,
-        content: "[Fabushi Pure-Blood AI Gateway] Processed prompt safely: ${masked_prompt}",
-        provider: "fabushi-cloud",
-        credits_charged: req_in.estimated_credits,
-        pii_masked,
-    })
+
+    let llm_req = fabushi_harness.LlmRequest {
+        provider_id: provider_id.clone(),
+        base_url,
+        api_key,
+        model: req_in.model.clone(),
+        messages: chat_msgs,
+        mask_pii: true,
+    }
+    match try fabushi_harness.invoke_llm_live(llm_req) {
+        .Ok(reply) => {
+            let _ = try s.credit_ledger.capture(req_id.clone(), req_in.estimated_credits)
+            http.Response.json(200u16, InferenceChatResponse {
+                id: req_id,
+                model: reply.model,
+                content: reply.content,
+                provider: provider_id,
+                credits_charged: req_in.estimated_credits,
+                pii_masked,
+            })
+        },
+        .Err(err) => {
+            let _ = s.credit_ledger.release(req_id.clone())
+            http.Response.error_json(502u16, "upstream_error", "Upstream AI provider failed: $err")
+        },
+    }
 }
 
 priv fn handle_atproto_create_account(mut s: ServerState, body: str) -> http.Response needs { std.sys.Clock } {
@@ -879,26 +1094,33 @@ priv fn handle_atproto_create_account(mut s: ServerState, body: str) -> http.Res
     }
 }
 
-priv fn handle_atproto_create_record(mut s: ServerState, body: str) -> http.Response needs { std.sys.Clock } {
+priv fn handle_atproto_create_record(mut s: ServerState, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     let parsed: Option<AtprotoCreateRecordReq> = try std.json.decode<AtprotoCreateRecordReq>(body)
     let .Some(r) = parsed else {
         return http.Response.error_json(400u16, "invalid_json", "Invalid createRecord request")
     }
-    let json_rec: str = "{\"text\":\"${json_escape(r.text)}\",\"createdAt\":\"2026-12-28T00:00:00Z\"}"
+    let now = now_ms_i64()
+    let json_rec: str = "{\"text\":\"${json_escape(r.text)}\",\"createdAt\":\"2026-12-29T00:00:00Z\"}"
     let res_opt: Option<(fabushi_atproto.RepoRecord, fabushi_atproto.RepoCommitEvent)> = try s.atproto_pds.create_record(
-        r.repo,
-        r.collection,
+        r.repo.clone(),
+        r.collection.clone(),
         Option.None,
-        json_rec,
-        now_ms_i64(),
+        json_rec.clone(),
+        now,
     )
     match res_opt {
-        .Some((_, ev)) => {
+        .Some((rec, ev)) => {
+            let uri_str = rec.uri.to_string()
+            let cid_str = "${ev.commit_cid}"
+            let _ = try s.db.db.exec_params(
+                "INSERT OR REPLACE INTO atproto_records (uri, repo, collection, rkey, cid, record_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [bsqlite.OwnedVal.text(uri_str.clone()), bsqlite.OwnedVal.text(r.repo), bsqlite.OwnedVal.text(r.collection), bsqlite.OwnedVal.text(rec.rkey.clone()), bsqlite.OwnedVal.text(cid_str), bsqlite.OwnedVal.text(json_rec), bsqlite.OwnedVal.Int(now)],
+            )
             let jet_ev: Option<fabushi_atproto.JetstreamEvent> = try s.atproto_relay.ingest_commit("connect.ombhrum.com", ev.clone())
             if jet_ev is .Some(je) {
                 s.atproto_appview.ingest_event(je)
             }
-            http.Response.text(200u16, "{\"commit_cid\":\"${ev.commit_cid}\",\"seq\":${ev.seq}}")
+            http.Response.text(200u16, "{\"uri\":\"${json_escape(uri_str)}\",\"commit_cid\":\"${ev.commit_cid}\",\"seq\":${ev.seq}}")
                 .with_content_type("application/json")
         }
         .None => http.Response.error_json(400u16, "repo_error", "Failed to write ATProto record")

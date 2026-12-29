@@ -5,7 +5,7 @@
 /// Note: Blood 0.0.25 std.crypto primitives are pre-alpha and unaudited.
 Package {
     name: "fabushi_crypto"
-    version: "4.0.0-beta.1"
+    version: "4.0.0-beta.2"
     src: "."
     caps: [.Random]
     deps: [

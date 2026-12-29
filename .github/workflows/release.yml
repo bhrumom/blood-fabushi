@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag to build and attach installers to (e.g. v4.0.0-beta.1)"
+        description: "Release tag to build and attach installers to (e.g. v4.0.0-beta.2)"
         required: true
-        default: "v4.0.0-beta.1"
+        default: "v4.0.0-beta.2"
       build_profile:
         description: "Build route: auto (fast for prerelease tags with '-', full for stable), fast, or full"
         required: false

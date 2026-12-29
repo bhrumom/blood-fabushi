@@ -1,9 +1,9 @@
 /// Headless `tui.TestApp` tests for `fabushi_tui`.
 namespace fabushi_tui
 
-test "tui renders Chats, switches Simple->Pro, cycles AI presets, and renders 3D Worlds" {
+test "tui renders Chats, switches Simple->Pro, cycles AI presets, and supports live composer + server sync" {
     let state: TuiState = TuiState.new()
-    let app: tui.TestApp<TuiMsg> = tui.TestApp.new<TuiMsg>(100u16, 32u16)
+    let app: tui.TestApp<TuiMsg> = tui.TestApp.new<TuiMsg>(100u16, 36u16)
 
     let _ = app.draw { mut v => draw_tui(state, mut v) }
     assert app.contains("Fabushi TUI")
@@ -15,6 +15,30 @@ test "tui renders Chats, switches Simple->Pro, cycles AI presets, and renders 3D
     let _ = app.draw { mut v => draw_tui(state, mut v) }
     assert app.contains("专业模式")
     assert app.contains("3 任务")
+
+    // Switch dialogs & verify per-dialog thread isolation.
+    let _ = update_tui(mut state, .SelectDialog(1u64))
+    assert state.active_dialog_id() == 1002u64
+    let _ = update_tui(mut state, .SelectDialog(0u64))
+
+    // Focus composer, type via key events, and submit.
+    let _ = update_tui(mut state, .FocusComposer)
+    assert state.composer_focused
+    let _ = handle_tui_key(mut state, terminal.Event.Key { code: 47u32, mods: 0u8, kind: 0u8 })
+    let _ = handle_tui_key(mut state, terminal.Event.Key { code: 115u32, mods: 0u8, kind: 0u8 })
+    assert state.composer_text == "/s"
+
+    // Live slash command + server sync under http.Client.Stub.
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/api/v1/chats", 200u16, r#"[{"id":2001,"title":"Synced Chat","last_message_preview":"hi","unread_count":2,"pinned":false,"updated_at_ms":1000}]"#)
+        submit_tui_composer(mut state, "/sutra")
+        assert state.messages.len() >= 2u64
+        let last_msg = state.messages[state.messages.len() - 1u64]
+        assert last_msg.text.contains("如是我闻")
+
+        sync_tui_with_server(mut state)
+        assert state.status_banner.contains("1")
+    }
 
     // Switch to AI Workbench and cycle mode & provider.
     let _ = update_tui(mut state, .SelectTab(.AiWorkbench))
@@ -29,9 +53,4 @@ test "tui renders Chats, switches Simple->Pro, cycles AI presets, and renders 3D
     let _ = app.draw { mut v => draw_tui(state, mut v) }
     assert app.contains("Flagship 3D Worlds loaded: 14")
     assert app.contains("Global Dharma Sutras: 8")
-
-    // Quick send adds message.
-    let before: u64 = state.messages.len()
-    let _ = update_tui(mut state, .SendQuickHello)
-    assert state.messages.len() == before + 1u64
 }

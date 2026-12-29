@@ -1,0 +1,175 @@
+/// Real Disk Persistence for `~/.fabushi/`:
+/// - Canonical config directory (`FABUSHI_HOME` / `$HOME/.fabushi`, read-only fallback `~/.openbot`)
+/// - Persistent `FabushiUserConfig` JSON (`config.json`: server URL, AI provider credentials, UI theme/accent/backdrop/locale/font)
+/// - Real `~/.fabushi/skills/<slug>/SKILL.md` scanner with DFA security verification
+/// - Real `MEMORY.md`, `USER.md`, `SOUL.md`, and `memory_facts.json` disk load/save
+namespace fabushi_harness
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SavedProviderEntry {
+    pub provider_id: str,
+    pub api_key: str = "",
+    pub base_url: str = "",
+    pub model: str = "",
+    pub enabled: bool = true,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FabushiUserConfig {
+    pub server_url: str = fabushi_core.DEFAULT_SERVER_URL,
+    pub active_provider_id: str = "openai",
+    pub active_model: str = "gpt-4o",
+    pub routing_strategy: str = "smart",
+    pub theme_id: str = "fabushi-dark",
+    pub accent_id: str = "blue",
+    pub backdrop_id: str = "none",
+    pub locale_zh: bool = true,
+    pub font_size: u32 = 14u32,
+    pub bubble_radius: u32 = 22u32,
+    pub sidebar_width: u32 = 288u32,
+    pub show_read_receipts: bool = true,
+    pub show_online_status: bool = true,
+    pub proactive_butler_enabled: bool = true,
+    pub notifications_enabled: bool = true,
+    pub providers: Vec<SavedProviderEntry> = [],
+    pub mcp_servers: Vec<str> = [],
+}
+
+pub fn FabushiUserConfig.default() -> FabushiUserConfig {
+    FabushiUserConfig {}
+}
+
+pub fn FabushiUserConfig.find_provider(cfg: FabushiUserConfig, provider_id: str) -> Option<SavedProviderEntry> {
+    let key = fabushi_core.ascii_lower(provider_id.trim())
+    for i in 0u64..cfg.providers.len() {
+        if fabushi_core.ascii_lower(cfg.providers[i].provider_id) == key {
+            return .Some(cfg.providers[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn FabushiUserConfig.upsert_provider(mut cfg: FabushiUserConfig, entry: SavedProviderEntry) {
+    let key = fabushi_core.ascii_lower(entry.provider_id.trim())
+    for i in 0u64..cfg.providers.len() {
+        if fabushi_core.ascii_lower(cfg.providers[i].provider_id) == key {
+            cfg.providers[i] = entry.clone()
+            return
+        }
+    }
+    cfg.providers.push(entry.clone())
+}
+
+/// Resolves the canonical `~/.fabushi` root directory using `FABUSHI_HOME`, `HOME`, or `USERPROFILE`.
+pub fn resolve_fabushi_home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("FABUSHI_HOME") is .Some(custom) {
+        if !custom.trim().is_empty() { return custom.trim().clone() }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.trim().is_empty() { return "${home.trim()}/.fabushi" }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(prof) {
+        if !prof.trim().is_empty() { return "${prof.trim()}/.fabushi" }
+    }
+    ".fabushi"
+}
+
+/// Loads `FabushiUserConfig` from `<dir>/config.json`, falling back to defaults cleanly on first launch.
+pub fn load_user_config_from(dir: str) -> FabushiUserConfig needs { std.sys.Fs } {
+    let path = "$dir/config.json"
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(path)
+    if txt_opt is .Some(txt) {
+        let dec: Option<FabushiUserConfig> = try std.json.decode<FabushiUserConfig>(txt)
+        if dec is .Some(cfg) { return cfg }
+    }
+    FabushiUserConfig.default()
+}
+
+/// Persists `FabushiUserConfig` atomically to `<dir>/config.json`.
+pub fn save_user_config_to(dir: str, cfg: FabushiUserConfig) needs { std.sys.Fs } fails { fabushi_core.FabushiError } {
+    let mk = try std.sys.Fs.make_dir_all(dir)
+    if mk is .Err(e) {
+        fail fabushi_core.FabushiError.Database { message: "Failed to create config dir $dir: $e" }
+    }
+    let json = std.json.encode(cfg)
+    let wr = try std.sys.write_text("$dir/config.json", json)
+    if wr is .Err(e) {
+        fail fabushi_core.FabushiError.Database { message: "Failed to save config.json: $e" }
+    }
+}
+
+/// Scans `<skills_dir>/<slug>/SKILL.md` on disk, runs the single-pass DFA scanner,
+/// and returns all clean/warning skills (blocking malicious skills fail-closed).
+pub fn load_skills_from_disk(skills_dir: str) -> Vec<SkillRecord> needs { std.sys.Fs } {
+    let out: Vec<SkillRecord> = []
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(skills_dir)
+    let .Some(entries) = entries_opt else { return out }
+    for i in 0u64..entries.len() {
+        let slug = entries[i].name.clone()
+        if !is_valid_skill_slug(slug) { continue }
+        let skill_file = "$skills_dir/$slug/SKILL.md"
+        let md_opt: Option<str> = try std.sys.Fs.read_text(skill_file)
+        let .Some(md) = md_opt else { continue }
+        let (verdict, _) = scan_skill_content(md)
+        if verdict == .Blocked { continue }
+        out.push(parse_skill_sections(slug, .Execution, ["default"], md))
+    }
+    out
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct PersistedMemorySnapshot {
+    pub facts: Vec<MemoryFact> = [],
+    pub soul_md: str = "",
+}
+
+/// Loads L1 `MEMORY.md`/`USER.md`/`SOUL.md` and L2 `memory_facts.json` from `<base_dir>`.
+pub fn load_memory_from_disk(base_dir: str) -> MemoryEngine needs { std.sys.Fs } {
+    let engine = MemoryEngine.new()
+    let soul_opt: Option<str> = try std.sys.Fs.read_text("$base_dir/SOUL.md")
+    if soul_opt is .Some(soul) {
+        engine.soul_md = soul
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text("$base_dir/memory_facts.json")
+    if raw_opt is .Some(raw) {
+        let snap_opt: Option<PersistedMemorySnapshot> = try std.json.decode<PersistedMemorySnapshot>(raw)
+        if snap_opt is .Some(snap) {
+            if engine.soul_md.is_empty() { engine.soul_md = snap.soul_md }
+            for i in 0u64..snap.facts.len() {
+                let f = snap.facts[i]
+                engine.facts.insert(f.key.clone(), f.clone())
+            }
+        }
+    }
+    engine
+}
+
+/// Persists L2 durable facts and `MEMORY.md` / `SOUL.md` to `<base_dir>`.
+pub fn save_memory_to_disk(base_dir: str, engine: MemoryEngine) needs { std.sys.Fs } fails { fabushi_core.FabushiError } {
+    let mk = try std.sys.Fs.make_dir_all(base_dir)
+    if mk is .Err(e) {
+        fail fabushi_core.FabushiError.Database { message: "Failed to create memory dir: $e" }
+    }
+    let facts_vec: Vec<MemoryFact> = []
+    let keys = engine.facts.keys_view()
+    let md_lines: Vec<str> = ["# Fabushi Durable Memory"]
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if engine.facts.lookup(k) is .Some(fact) {
+            facts_vec.push(fact.clone())
+            md_lines.push("- **${fact.key}**: ${fact.content}")
+        }
+    }
+    let snap = PersistedMemorySnapshot { facts: facts_vec, soul_md: engine.soul_md.clone() }
+    let wr1 = try std.sys.write_text("$base_dir/memory_facts.json", std.json.encode(snap))
+    if wr1 is .Err(e) {
+        fail fabushi_core.FabushiError.Database { message: "Failed to save memory_facts.json: $e" }
+    }
+    let wr2 = try std.sys.write_text("$base_dir/MEMORY.md", std.text.join(md_lines, "\n"))
+    if wr2 is .Err(e) {
+        fail fabushi_core.FabushiError.Database { message: "Failed to save MEMORY.md: $e" }
+    }
+    if !engine.soul_md.is_empty() {
+        let _ = try std.sys.write_text("$base_dir/SOUL.md", engine.soul_md)
+    }
+}

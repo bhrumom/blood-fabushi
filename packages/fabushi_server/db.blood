@@ -1,4 +1,5 @@
 /// Pure-Blood `bsqlite` SQLite 3 WAL storage engine for `fabushi_server`.
+/// All 35+ tables are actively wired by `routes.blood` and `routes_ext.blood` (zero dead DDL).
 /// Always synchronizes `db.set_clock_wall_ns(std.sys.Clock.wall().ns)` before queries/migrations.
 namespace fabushi_server
 
@@ -47,6 +48,8 @@ pub fn FabushiDb.migrate(mut s: FabushiDb) needs { std.sys.Fs, std.sys.Clock } f
         "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, display_name TEXT NOT NULL, password_hash TEXT NOT NULL, salt_hex TEXT NOT NULL, plan_tier TEXT NOT NULL DEFAULT 'free', created_at_ms INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, device_name TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1, created_at_ms INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)",
         "CREATE TABLE IF NOT EXISTS vault_items (user_id INTEGER NOT NULL, item_key TEXT NOT NULL, sealed_b64 TEXT NOT NULL, nonce_hex TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, PRIMARY KEY (user_id, item_key))",
+        "CREATE TABLE IF NOT EXISTS qr_pairings (qr_token TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'pending', user_id INTEGER NOT NULL DEFAULT 0, session_token TEXT NOT NULL DEFAULT '', expires_at_ms INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS otp_challenges (target TEXT PRIMARY KEY, code_hash TEXT NOT NULL, channel TEXT NOT NULL DEFAULT 'email', expires_at_ms INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS chats (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'group', owner_id INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, muted INTEGER NOT NULL DEFAULT 0, boost_count INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS chat_members (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role TEXT NOT NULL DEFAULT 'member', joined_at_ms INTEGER NOT NULL, PRIMARY KEY (chat_id, user_id))",
         "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, sender_id INTEGER NOT NULL, pts INTEGER NOT NULL, text TEXT NOT NULL, reply_to_id INTEGER NOT NULL DEFAULT 0, edited_at_ms INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, ttl_seconds INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL)",
@@ -54,6 +57,8 @@ pub fn FabushiDb.migrate(mut s: FabushiDb) needs { std.sys.Fs, std.sys.Clock } f
         "CREATE TABLE IF NOT EXISTS reactions (chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, user_id INTEGER NOT NULL, emoji TEXT NOT NULL, PRIMARY KEY (chat_id, message_id, user_id, emoji))",
         "CREATE TABLE IF NOT EXISTS polls (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, question TEXT NOT NULL, options_json TEXT NOT NULL, is_quiz INTEGER NOT NULL DEFAULT 0, closed INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS poll_votes (poll_id INTEGER NOT NULL, user_id INTEGER NOT NULL, option_idx INTEGER NOT NULL, PRIMARY KEY (poll_id, user_id, option_idx))",
+        "CREATE TABLE IF NOT EXISTS todos (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, creator_id INTEGER NOT NULL, title TEXT NOT NULL, created_at_ms INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS todo_items (todo_id INTEGER NOT NULL, item_idx INTEGER NOT NULL, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (todo_id, item_idx))",
         "CREATE TABLE IF NOT EXISTS scheduled_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, sender_id INTEGER NOT NULL, text TEXT NOT NULL, send_at_ms INTEGER NOT NULL, dispatched INTEGER NOT NULL DEFAULT 0)",
         "CREATE TABLE IF NOT EXISTS folders (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, title TEXT NOT NULL, chat_ids_json TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS topics (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, title TEXT NOT NULL, icon TEXT NOT NULL DEFAULT 'chat', closed INTEGER NOT NULL DEFAULT 0)",
@@ -61,21 +66,30 @@ pub fn FabushiDb.migrate(mut s: FabushiDb) needs { std.sys.Fs, std.sys.Clock } f
         "CREATE TABLE IF NOT EXISTS join_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at_ms INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS admin_log (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL, actor_id INTEGER NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL, created_at_ms INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS stories (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, caption TEXT NOT NULL, media_hash TEXT NOT NULL, expires_at_ms INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS contacts (owner_id INTEGER NOT NULL, contact_user_id INTEGER NOT NULL, alias TEXT NOT NULL DEFAULT '', blocked INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL, PRIMARY KEY (owner_id, contact_user_id))",
+        "CREATE TABLE IF NOT EXISTS privacy_settings (user_id INTEGER PRIMARY KEY, last_seen TEXT NOT NULL DEFAULT 'contacts', phone_visibility TEXT NOT NULL DEFAULT 'nobody', profile_photo TEXT NOT NULL DEFAULT 'everybody', calls TEXT NOT NULL DEFAULT 'contacts')",
+        "CREATE TABLE IF NOT EXISTS read_states (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, last_read_msg_id INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL, PRIMARY KEY (chat_id, user_id))",
+        "CREATE TABLE IF NOT EXISTS drafts (chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL, draft_text TEXT NOT NULL DEFAULT '', updated_at_ms INTEGER NOT NULL, PRIMARY KEY (chat_id, user_id))",
+        "CREATE TABLE IF NOT EXISTS media_files (sha256 TEXT PRIMARY KEY, content_type TEXT NOT NULL, size_bytes INTEGER NOT NULL, owner_id INTEGER NOT NULL, created_at_ms INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS bots (id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL, username TEXT UNIQUE NOT NULL, token TEXT UNIQUE NOT NULL, webhook_url TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS bot_updates (update_id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER NOT NULL, payload_json TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0)",
-        "CREATE TABLE IF NOT EXISTS api_keys (key_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, prefix TEXT NOT NULL, scopes TEXT NOT NULL, created_at_ms INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS api_keys (key_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, label TEXT NOT NULL DEFAULT 'default', prefix TEXT NOT NULL, scopes TEXT NOT NULL, created_at_ms INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS webhook_replays (event_id TEXT PRIMARY KEY, received_at_ms INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS integrations (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, driver_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'connected', updated_at_ms INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS moments (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, created_at_ms INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS creations (id INTEGER PRIMARY KEY AUTOINCREMENT, author_id INTEGER NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, price_cents INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS community_posts (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, author_id TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, votes INTEGER NOT NULL DEFAULT 1, created_at_ms INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS community_comments (id INTEGER PRIMARY KEY AUTOINCREMENT, post_id INTEGER NOT NULL, author_id TEXT NOT NULL, body TEXT NOT NULL, created_at_ms INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS atproto_records (uri TEXT PRIMARY KEY, repo TEXT NOT NULL, collection TEXT NOT NULL, rkey TEXT NOT NULL, cid TEXT NOT NULL, record_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS calls_log (call_id TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, caller_id INTEGER NOT NULL, callee_id INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'voice', state TEXT NOT NULL DEFAULT 'ringing', created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS sfu_rooms_db (room_id TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, creator_id INTEGER NOT NULL, participants_json TEXT NOT NULL DEFAULT '[]', created_at_ms INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS moderation_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, reporter_id INTEGER NOT NULL, target_kind TEXT NOT NULL, target_id TEXT NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', created_at_ms INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS kv_probe (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
     ]
     for stmt in ddl {
         let _ = s.db.exec(stmt)?
     }
-    // Ensure global PTS counter exists.
     let _ = s.db.exec("INSERT OR IGNORE INTO pts_sequences (scope_id, current_pts) VALUES (1, 0)")?
-    // Seed default workspace chats if empty.
     let existing: bsqlite.RowSet = s.db.query("SELECT COUNT(*) FROM chats")?
     if row_i64(existing, 0u64, 0u64) == 0i64 {
         let now_ms: i64 = std.sys.Clock.wall().ns / 1_000_000i64
@@ -100,11 +114,35 @@ pub fn FabushiDb.migrate(mut s: FabushiDb) needs { std.sys.Fs, std.sys.Clock } f
             ],
         )?
         let _ = s.db.exec_params(
+            "INSERT INTO chats (title, kind, owner_id, pinned, created_at_ms) VALUES (?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text("Blood 架构研发群"),
+                bsqlite.OwnedVal.text("group"),
+                bsqlite.OwnedVal.Int(1i64),
+                bsqlite.OwnedVal.Int(0i64),
+                bsqlite.OwnedVal.Int(now_ms),
+            ],
+        )?
+        let _ = s.db.exec_params(
+            "INSERT INTO chat_members (chat_id, user_id, role, joined_at_ms) VALUES (1, 1, 'owner', ?), (2, 1, 'owner', ?), (3, 1, 'owner', ?)",
+            [bsqlite.OwnedVal.Int(now_ms), bsqlite.OwnedVal.Int(now_ms), bsqlite.OwnedVal.Int(now_ms)],
+        )?
+        let pts1 = s.next_pts()?
+        let _ = s.db.exec_params(
+            "INSERT INTO messages (chat_id, sender_id, pts, text, created_at_ms) VALUES (1, 0, ?, ?, ?)",
+            [bsqlite.OwnedVal.Int(pts1), bsqlite.OwnedVal.text("欢迎使用 Fabushi！我是你的 AI 助手，支持 51 家模型供应商、MCP 工具、3D 世界与技能工作流。"), bsqlite.OwnedVal.Int(now_ms)],
+        )?
+        let pts2 = s.next_pts()?
+        let _ = s.db.exec_params(
+            "INSERT INTO messages (chat_id, sender_id, pts, text, created_at_ms) VALUES (2, 0, ?, ?, ?)",
+            [bsqlite.OwnedVal.Int(pts2), bsqlite.OwnedVal.text("全球法布施共修频道已开启：8 部经典经文、4 组全球共修广播与 .fworld v2 3D 场景现已就绪。"), bsqlite.OwnedVal.Int(now_ms)],
+        )?
+        let _ = s.db.exec_params(
             "INSERT INTO moments (user_id, title, body, created_at_ms) VALUES (?, ?, ?, ?)",
             [
                 bsqlite.OwnedVal.Int(1i64),
-                bsqlite.OwnedVal.text("Blood-Fabushi v4.0.0-beta.1 上线"),
-                bsqlite.OwnedVal.text("全栈纯血 Blood 重构完成，零 unsafe、零分配热路径、完整保留全部特性。"),
+                bsqlite.OwnedVal.text("Blood-Fabushi 全面纯血重构发布"),
+                bsqlite.OwnedVal.text("全栈纯血 Blood 架构升级：原生 GPU OpenBot 三区外壳、真实多协议 LLM 网关、.fworld v2 3D 实时渲染与完整持久化后端。"),
                 bsqlite.OwnedVal.Int(now_ms),
             ],
         )?

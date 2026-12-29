@@ -1,0 +1,469 @@
+/// All 11 Non-Chat/Non-Settings Workspace Panels (`views_panels.blood`):
+/// Scenes (3D `.fworld` v2), Agents (51 AI Providers), Community + 全球法布施, Calls + TalkOrb,
+/// TaskCenter (Workflows/Memory/Skills), McpTools (BM25F + Tool Runner), Browser (SSRF + Fetch),
+/// WorkspaceIde (Local Files + Terminal), RemoteComputers (CUA 3.0 + KillSwitch), OpenBot (12 Drivers),
+/// and ContentHub (6 Tabs).
+namespace fabushi_desktop
+
+priv fn panel_card_style(pal: DesktopPalette, mut v: ui.View<DesktopMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(pal.elevated),
+        radius: 14.0f32,
+        squircle: true,
+        border_w: 1.0f32,
+        border: .Some(pal.border),
+    })
+}
+
+// --- 1. 3D Worlds (`.fworld` v2 FBWLD002 Live Rasterizer + 14-World Gallery) ---
+
+pub fn draw_scenes_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let worlds = fabushi_fworld.builtin_world_catalog()
+    let cur = worlds.get_cloned(s.active_world_idx % worlds.len()) ?? worlds[0u64].clone()
+    let card_st = panel_card_style(pal, mut v)
+
+    v.row("scenes_panel", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0f32), gap: 12.0f32 }) { mut v =>
+        v.col("viewport_card", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0f32), gap: 10.0f32, style: card_st }) { mut v =>
+            v.row("sc_hdr", ui.Box { w: .Fill, align: .Center, gap: 8.0f32 }) { mut v =>
+                v.col("st", ui.Box { w: .Fill, gap: 2.0f32 }) { mut v =>
+                    draw_txt(mut v, "name", "${cur.title} (${cur.slug})", 16.0f32, pal.text)
+                    draw_txt(mut v, "meta", "${s.world_loaded_summary} · ${cur.world_tris} tris · Yaw ${s.world_yaw.to_i32()}° Pitch ${s.world_pitch.to_i32()}°", 11.5f32, pal.muted)
+                }
+                draw_pill_btn(mut v, "sc_prev", if s.locale_zh { "← 上一个" } else { "← Prev" }, false, pal, .PrevWorld)
+                draw_pill_btn(mut v, "sc_next", if s.locale_zh { "下一个 →" } else { "Next →" }, true, pal, .NextWorld)
+            }
+
+            let vp_st = v.style(ui.Style { bg: .Some(pal.bg), radius: 12.0f32, border_w: 1.0f32, border: .Some(pal.border), clip_children: true })
+            v.col("fworld_3d_viewport", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: vp_st }) { mut v =>
+                if s.world_image_id is .Some(img_id) {
+                    v.image_styled("gpu_3d_tex", ui.Size { w: 576.0f32, h: 336.0f32 }, img_id, vp_st)
+                } else {
+                    v.canvas_static("fb_3d_canvas", ui.Size { w: 576.0f32, h: 336.0f32 }, |mut c: ui.canvas.Ctx| {
+                        paint_fworld_fallback_canvas(s.world_yaw, s.world_pitch, s.active_world_idx, pal, mut c)
+                    })
+                }
+            }
+
+            v.row("sc_ctrls", ui.Box { w: .Fill, gap: 6.0f32, align: .Center }) { mut v =>
+                draw_pill_btn(mut v, "yaw_l", "⟲ -15°", false, pal, .SwipeWorldYaw(-15i32))
+                draw_pill_btn(mut v, "yaw_r", "⟳ +15°", false, pal, .SwipeWorldYaw(15i32))
+                draw_pill_btn(mut v, "pit_u", "↑ 仰视", false, pal, .SwipeWorldPitch(8i32))
+                draw_pill_btn(mut v, "pit_d", "↓ 俯视", false, pal, .SwipeWorldPitch(-8i32))
+                draw_pill_btn(mut v, "zm_in", "+ 放大", false, pal, .AdjustWorldZoom(15i32))
+                draw_pill_btn(mut v, "zm_out", "- 缩小", false, pal, .AdjustWorldZoom(-15i32))
+                draw_hsp(mut v, "sp")
+                draw_pill_btn(mut v, "tour", if s.world_auto_tour { "⏸ 停止巡游" } else { "▶ 自动巡游" }, s.world_auto_tour, pal, .ToggleWorldAutoTour)
+            }
+        }
+
+        v.col("worlds_list_card", ui.Box { w: .Fixed { pt: 240.0f32 }, h: .Fill, pad: ui.Insets.all(10.0f32), gap: 6.0f32, style: card_st }) { mut v =>
+            draw_txt(mut v, "wt", if s.locale_zh { "14 个 .fworld v2 场景" } else { "14 .fworld v2 Worlds" }, 13.0f32, pal.text)
+            v.scroll("worlds_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0f32 }) { mut v =>
+                for wi in 0u64..worlds.len() {
+                    let w = worlds[wi]
+                    let active = s.active_world_idx == wi
+                    let wst = v.style(ui.Style { bg: .Some(if active { pal.accent.with_alpha(0.20f32) } else { pal.surface }), hover_bg: .Some(pal.border), radius: 10.0f32 })
+                    draw_click_col(mut v, "w_$wi", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0f32, 7.0f32), gap: 2.0f32, style: wst }, .SelectWorld(wi)) { mut v =>
+                        draw_txt(mut v, "t", w.title.clone(), 12.0f32, if active { pal.accent } else { pal.text })
+                        draw_txt(mut v, "s", "${w.slug} · ${w.world_tris / 1000u64}k tris", 10.5f32, pal.muted)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- 2. AI Agents & 51 Providers Live Configurator ---
+
+pub fn draw_agents_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let presets = fabushi_harness.builtin_provider_presets()
+    let cur = presets.get_cloned(s.provider_idx % presets.len()) ?? presets[0u64].clone()
+    let card_st = panel_card_style(pal, mut v)
+
+    v.row("agents_panel", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0f32), gap: 12.0f32 }) { mut v =>
+        v.col("prov_list_card", ui.Box { w: .Fixed { pt: 260.0f32 }, h: .Fill, pad: ui.Insets.all(10.0f32), gap: 8.0f32, style: card_st }) { mut v =>
+            draw_txt(mut v, "pt", if s.locale_zh { "51 家内置 AI 厂商" } else { "51 Built-in AI Providers" }, 13.5f32, pal.text)
+            draw_input_field(mut v, "prov_search", if s.locale_zh { "搜索 OpenAI / DeepSeek / Ollama..." } else { "Search providers..." }, s.provider_search.clone(), 30.0f32, pal, { move q => DesktopMsg.SetProviderSearch(q) })
+            let q_lo = fabushi_core.ascii_lower(s.provider_search.trim())
+            v.scroll("prov_scroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0f32 }) { mut v =>
+                for pi in 0u64..presets.len() {
+                    let p = presets[pi]
+                    if !q_lo.is_empty() && !fabushi_core.ascii_lower(p.display_name).contains(q_lo) && !fabushi_core.ascii_lower(p.id).contains(q_lo) { continue }
+                    let act = s.provider_idx == pi
+                    let pst = v.style(ui.Style { bg: .Some(if act { pal.accent.with_alpha(0.20f32) } else { pal.surface }), hover_bg: .Some(pal.border), radius: 10.0f32 })
+                    draw_click_col(mut v, "pr_$pi", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0f32, 7.0f32), gap: 2.0f32, style: pst }, .SelectProvider(pi)) { mut v =>
+                        draw_txt(mut v, "n", p.display_name.clone(), 12.0f32, if act { pal.accent } else { pal.text })
+                        draw_txt(mut v, "m", "${p.id} · ${p.default_model}", 10.5f32, pal.muted)
+                    }
+                }
+            }
+        }
+
+        v.scroll("agent_cfg_scroll", ui.Box { w: .Fill, h: .Fill, gap: 12.0f32 }) { mut v =>
+            v.col("prov_editor", ui.Box { w: .Fill, pad: ui.Insets.all(16.0f32), gap: 10.0f32, style: card_st }) { mut v =>
+                v.row("eh", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                    v.col("ec", ui.Box { w: .Fill, gap: 2.0f32 }) { mut v =>
+                        draw_txt(mut v, "t", "${cur.display_name} (${cur.id})", 16.0f32, pal.text)
+                        let proto_lbl = match cur.protocol {
+                            .ChatCompletions => "OpenAI ChatCompletions",
+                            .AnthropicMessages => "Anthropic Messages API",
+                            .GeminiGenerateContent => "Google Gemini GenerateContent",
+                            .CodexResponses => "OpenAI Codex Responses",
+                        }
+                        draw_txt(mut v, "s", "协议：$proto_lbl · OAuth 订阅支持：${if cur.supports_oauth_link { "支持" } else { "API Key" }}", 11.5f32, pal.muted)
+                    }
+                    let mode_s = match s.agent_mode { .Build => "Build", .Plan => "Plan", .Explore => "Explore" }
+                    draw_pill_btn(mut v, "ag_mode", "Agent 模式：$mode_s", false, pal, .CycleAgentMode)
+                }
+
+                draw_txt(mut v, "l1", "API Key (保存到 ~/.fabushi/config.json)", 12.0f32, pal.muted)
+                draw_input_field(mut v, "f_apikey", "sk-...", s.provider_api_key.clone(), 34.0f32, pal, { move k => DesktopMsg.SetProviderApiKey(k) })
+                draw_txt(mut v, "l2", "Base URL", 12.0f32, pal.muted)
+                draw_input_field(mut v, "f_baseurl", cur.base_url.clone(), s.provider_base_url.clone(), 34.0f32, pal, { move u => DesktopMsg.SetProviderBaseUrl(u) })
+                draw_txt(mut v, "l3", "默认模型 (Model ID)", 12.0f32, pal.muted)
+                draw_input_field(mut v, "f_model", cur.default_model.clone(), s.provider_model.clone(), 34.0f32, pal, { move m => DesktopMsg.SetProviderModel(m) })
+
+                v.row("p_btns", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                    draw_pill_btn(mut v, "save_p", if s.locale_zh { "💾 保存并设为默认" } else { "Save & Activate" }, true, pal, .SaveProviderConfig)
+                    draw_pill_btn(mut v, "test_p", if s.locale_zh { "⚡ 真实连通性测试" } else { "Test Live Connection" }, false, pal, .TestProviderLive)
+                }
+
+                if !s.provider_test_status.is_empty() {
+                    let st_bg = v.style(ui.Style { bg: .Some(pal.surface), radius: 10.0f32, border_w: 1.0f32, border: .Some(pal.border) })
+                    v.col("test_out", ui.Box { w: .Fill, pad: ui.Insets.all(10.0f32), style: st_bg }) { mut v =>
+                        draw_txt(mut v, "to", s.provider_test_status.clone(), 12.0f32, pal.text)
+                    }
+                }
+            }
+
+            v.col("routing_card", ui.Box { w: .Fill, pad: ui.Insets.all(16.0f32), gap: 8.0f32, style: card_st }) { mut v =>
+                draw_txt(mut v, "rt", if s.locale_zh { "8 种智能路由与熔断策略" } else { "8 Smart Routing Strategies" }, 14.0f32, pal.text)
+                let strats: Vec<str> = ["LowestCost", "FastestLatency", "RoundRobin", "Weighted", "StickyAffinity", "FailoverChain", "QualityFirst", "LocalFirst"]
+                v.row("r1", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+                    for si in 0u64..4u64 { draw_pill_btn(mut v, "rs_$si", strats[si], s.routing_strategy_idx == si, pal, .SelectRoutingStrategy(si)) }
+                }
+                v.row("r2", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+                    for si in 4u64..8u64 { draw_pill_btn(mut v, "rs_$si", strats[si], s.routing_strategy_idx == si, pal, .SelectRoutingStrategy(si)) }
+                }
+            }
+        }
+    }
+}
+
+// --- 3. Community Feed + Flagship 全球法布施 (Global Dharma) ---
+
+pub fn draw_community_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let card_st = panel_card_style(pal, mut v)
+    let sutras = fabushi_harness.flagship_dharma_sutras()
+    let cur_sutra = sutras[s.dharma_sutra_idx % sutras.len()]
+
+    v.row("community_panel", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0f32), gap: 12.0f32 }) { mut v =>
+        v.scroll("comm_feed_scroll", ui.Box { w: .Fill, h: .Fill, gap: 10.0f32 }) { mut v =>
+            v.row("sort_row", ui.Box { w: .Fill, gap: 6.0f32, align: .Center }) { mut v =>
+                draw_pill_btn(mut v, "s_fy", "为你推荐", s.community_sort == .ForYou, pal, .SetCommunitySort(.ForYou))
+                draw_pill_btn(mut v, "s_hot", "热门", s.community_sort == .Hot, pal, .SetCommunitySort(.Hot))
+                draw_pill_btn(mut v, "s_best", "精选", s.community_sort == .Best, pal, .SetCommunitySort(.Best))
+                draw_pill_btn(mut v, "s_new", "最新", s.community_sort == .New, pal, .SetCommunitySort(.New))
+            }
+
+            v.col("new_post_card", ui.Box { w: .Fill, pad: ui.Insets.all(12.0f32), gap: 8.0f32, style: card_st }) { mut v =>
+                draw_txt(mut v, "nt", if s.locale_zh { "发布社区动态" } else { "Publish Community Post" }, 13.0f32, pal.text)
+                draw_input_field(mut v, "cp_title", if s.locale_zh { "帖子标题..." } else { "Post title..." }, s.comm_post_title.clone(), 32.0f32, pal, { move t => DesktopMsg.SetCommPostTitle(t) })
+                draw_input_field(mut v, "cp_body", if s.locale_zh { "分享想法、经文感悟或 3D 场景作品..." } else { "Share thoughts, notes, or 3D worlds..." }, s.comm_post_body.clone(), 36.0f32, pal, { move b => DesktopMsg.SetCommPostBody(b) })
+                v.row("cp_row", ui.Box { w: .Fill, justify: .End }) { mut v =>
+                    draw_pill_btn(mut v, "cp_pub", if s.locale_zh { "发布帖子" } else { "Publish" }, true, pal, .SubmitCommunityPost)
+                }
+            }
+
+            for pi in 0u64..s.community_posts.len() {
+                let p = s.community_posts[pi]
+                v.col("post_$pi", ui.Box { w: .Fill, pad: ui.Insets.all(14.0f32), gap: 6.0f32, style: card_st }) { mut v =>
+                    v.row("ph", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        draw_txt(mut v, "pt", p.title.clone(), 14.5f32, pal.text)
+                        draw_hsp(mut v, "sp")
+                        draw_txt(mut v, "slug", "#${p.community_slug}", 11.0f32, pal.accent)
+                    }
+                    draw_txt(mut v, "pb", p.body.clone(), 12.5f32, pal.muted)
+                    v.row("pf", ui.Box { w: .Fill, gap: 10.0f32, align: .Center }) { mut v =>
+                        draw_pill_btn(mut v, "up_$pi", "▲ ${p.upvotes}", false, pal, .UpvoteCommunityPost(pi))
+                        draw_txt(mut v, "lk", "♥ ${p.likes} · 💬 ${p.comment_count}", 11.5f32, pal.muted)
+                    }
+                }
+            }
+        }
+
+        v.col("dharma_card", ui.Box { w: .Fixed { pt: 320.0f32 }, h: .Fill, pad: ui.Insets.all(14.0f32), gap: 8.0f32, style: card_st }) { mut v =>
+            v.row("dh_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                draw_txt(mut v, "dt", "🪷 全球法布施 · 8部经典", 14.0f32, pal.warning)
+                draw_hsp(mut v, "sp")
+                draw_pill_btn(mut v, "merit_btn", "回向 ${s.dharma_merit_count}", true, pal, .IncrementMerit)
+            }
+            draw_txt(mut v, "st", "${cur_sutra.title_zh} (${cur_sutra.chapters}章)", 13.5f32, pal.text)
+            let reader_st = v.style(ui.Style { bg: .Some(pal.surface), radius: 10.0f32, border_w: 1.0f32, border: .Some(pal.border) })
+            v.scroll("sutra_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 150.0f32 }, pad: ui.Insets.all(10.0f32), style: reader_st }) { mut v =>
+                draw_txt(mut v, "txt", fabushi_harness.sutra_opening_text(cur_sutra.id, s.locale_zh), 12.5f32, pal.text)
+            }
+            v.row("sut_btns", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+                draw_pill_btn(mut v, "sut_next", "切换经文 →", false, pal, .NextDharmaSutra)
+                draw_pill_btn(mut v, "sut_play", if s.audio_playing { "⏸ 暂停广播" } else { "▶ 共修广播" }, s.audio_playing, pal, .ToggleAudioBar)
+            }
+            draw_txt(mut v, "bc_lbl", "4 组全球共修广播速率：", 11.5f32, pal.muted)
+            let bcs = fabushi_harness.flagship_broadcast_presets()
+            for bi in 0u64..bcs.len() {
+                draw_pill_btn(mut v, "bc_$bi", "${bcs[bi].label} · ${bcs[bi].bytes_per_sec / 1000u64} KB/s", s.dharma_broadcast_idx == bi && s.audio_playing, pal, .SelectDharmaBroadcast(bi))
+            }
+        }
+    }
+}
+
+// --- 4. Calls & Talk Mode Voice Orb ---
+
+pub fn draw_calls_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let card_st = panel_card_style(pal, mut v)
+    v.col("calls_panel", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(18.0f32), gap: 14.0f32, align: .Center, justify: .Center }) { mut v =>
+        v.col("call_card", ui.Box { w: .Fixed { pt: 460.0f32 }, pad: ui.Insets.all(22.0f32), gap: 14.0f32, align: .Center, style: card_st }) { mut v =>
+            draw_txt(mut v, "ct", if s.locale_zh { "WebRTC 加密通话 · Talk Mode 语音球" } else { "WebRTC Encrypted Calls & Talk Orb" }, 16.0f32, pal.text)
+            v.canvas_static("talk_orb_c", ui.Size { w: 180.0f32, h: 180.0f32 }, |mut c: ui.canvas.Ctx| {
+                paint_talk_orb_canvas(s.talk_listening || s.call_active, pal, mut c)
+            })
+            draw_txt(mut v, "cs", if s.call_active { "通话已连接 · DTLS-SRTP + TURN 临时凭证已就绪" } else if s.talk_listening { "Talk Mode 正在倾听，支持随时语音打断 (Barge-In)" } else { "点击下方按钮发起端到端加密语音通话或启动 AI 实时语音" }, 12.0f32, pal.muted)
+            v.row("cb", ui.Box { w: .Hug, gap: 10.0f32 }) { mut v =>
+                draw_pill_btn(mut v, "call_tog", if s.call_active { "挂断通话" } else { "发起语音通话" }, !s.call_active, pal, .ToggleCallActive)
+                draw_pill_btn(mut v, "call_mute", if s.call_muted { "取消静音" } else { "静音麦克风" }, false, pal, .ToggleCallMuted)
+                draw_pill_btn(mut v, "talk_tog", if s.talk_listening { "停止 Talk Orb" } else { "开启 Talk Mode" }, s.talk_listening, pal, .ToggleTalkListening)
+            }
+        }
+    }
+}
+
+// --- 5. TaskCenter (Workflows, Durable Memory L1/L2, Skills DFA Scanner) ---
+
+pub fn draw_task_center_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let card_st = panel_card_style(pal, mut v)
+    v.scroll("task_center_panel", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0f32), gap: 12.0f32 }) { mut v =>
+        v.row("tc_top", ui.Box { w: .Fill, gap: 12.0f32 }) { mut v =>
+            v.col("wf_card", ui.Box { w: .Fill, pad: ui.Insets.all(14.0f32), gap: 8.0f32, style: card_st }) { mut v =>
+                draw_txt(mut v, "t", "⚡ 零 Token 工作流 DAG 执行引擎", 14.0f32, pal.text)
+                draw_txt(mut v, "l", s.workflow_log.clone(), 12.0f32, pal.muted)
+                draw_pill_btn(mut v, "wf_run", "▶ 运行真实工作流 DAG", true, pal, .RunWorkflowDemo)
+            }
+            v.col("sk_card", ui.Box { w: .Fill, pad: ui.Insets.all(14.0f32), gap: 8.0f32, style: card_st }) { mut v =>
+                draw_txt(mut v, "t", "🛡️ 技能包 DFA 静态安全扫描 (${s.loaded_skills.len()} 已加载)", 14.0f32, pal.text)
+                draw_txt(mut v, "d", "自动扫描 ~/.fabushi/skills/*/SKILL.md 并拦截危险脚本注入。", 12.0f32, pal.muted)
+                for si in 0u64..s.loaded_skills.len() {
+                    draw_txt(mut v, "sk_$si", "• ${s.loaded_skills[si].slug}", 12.0f32, pal.success)
+                }
+            }
+        }
+
+        v.col("mem_card", ui.Box { w: .Fill, pad: ui.Insets.all(14.0f32), gap: 8.0f32, style: card_st }) { mut v =>
+            draw_txt(mut v, "mt", "🧠 三层持久记忆 (${s.memory_engine.facts.len()} 条 · 持久化到 ~/.fabushi/MEMORY.md)", 14.0f32, pal.text)
+            v.row("mi_row", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                draw_input_field(mut v, "mk", "记忆键 (如 preferred_language)", s.mem_key_input.clone(), 32.0f32, pal, { move k => DesktopMsg.SetMemKey(k) })
+                draw_input_field(mut v, "mv", "记忆内容 (如 Pure Blood)", s.mem_val_input.clone(), 32.0f32, pal, { move val => DesktopMsg.SetMemVal(val) })
+                draw_pill_btn(mut v, "m_add", "写入记忆", true, pal, .SubmitMemoryFact)
+            }
+            let keys = s.memory_engine.facts.keys_view()
+            for ki in 0u64..keys.len() {
+                let k = keys[ki]
+                if s.memory_engine.facts.lookup(k) is .Some(f) {
+                    draw_txt(mut v, "mf_$ki", "• ${f.key}: ${f.content}", 12.0f32, pal.text)
+                }
+            }
+        }
+    }
+}
+
+// --- 6. MCP Tools & BM25F Live Search + Tool Runner ---
+
+pub fn draw_mcp_tools_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let card_st = panel_card_style(pal, mut v)
+    let cat = fabushi_harness.FabushiToolCatalog.new()
+    cat.register(fabushi_harness.ToolSpec { name: "read_file", summary: "Read workspace file", description: "Confined workspace file read", tags: "file read code", schema_json: "{}", tier: .DirectCore })
+    cat.register(fabushi_harness.ToolSpec { name: "list_files", summary: "List directory", description: "List workspace directory entries", tags: "file ls dir", schema_json: "{}", tier: .DirectCore })
+    cat.register(fabushi_harness.ToolSpec { name: "shell", summary: "Run guarded shell", description: "Execute shell under danger guardrails", tags: "shell bash command", schema_json: "{}", tier: .DirectCore })
+    cat.register(fabushi_harness.ToolSpec { name: "send_message", summary: "Send IM message", description: "Send message to Fabushi chat", tags: "im message chat", schema_json: "{}", tier: .DirectCore })
+    cat.register(fabushi_harness.ToolSpec { name: "browser_navigate", summary: "SSRF-guarded browser", description: "Navigate web under CDP allowlist", tags: "browser web ssrf", schema_json: "{}", tier: .Deferred })
+    let hits = cat.search_bm25f(s.mcp_search_query, 10u64)
+
+    v.scroll("mcp_tools_panel", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0f32), gap: 12.0f32 }) { mut v =>
+        v.col("mcp_search_card", ui.Box { w: .Fill, pad: ui.Insets.all(14.0f32), gap: 8.0f32, style: card_st }) { mut v =>
+            draw_txt(mut v, "t", "🔌 MCP 工具目录 · BM25F 实时检索引擎 (JSON 深度上限 128)", 14.5f32, pal.text)
+            draw_input_field(mut v, "mcp_q", "搜索工具 (如 file, shell, browser, message)...", s.mcp_search_query.clone(), 32.0f32, pal, { move q => DesktopMsg.SetMcpQuery(q) })
+            for hi in 0u64..hits.len() {
+                draw_txt(mut v, "mh_$hi", "• ${hits[hi].name} (score=${hits[hi].score})", 12.5f32, pal.accent)
+            }
+        }
+        v.col("mcp_exec_card", ui.Box { w: .Fill, pad: ui.Insets.all(14.0f32), gap: 8.0f32, style: card_st }) { mut v =>
+            draw_txt(mut v, "et", "真实本地内置工具测试台", 13.5f32, pal.text)
+            v.row("eb", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                draw_pill_btn(mut v, "t_ls", "执行 list_files", true, pal, .RunBuiltinToolDemo("list_files"))
+                draw_pill_btn(mut v, "t_rd", "执行 read_file (README.md)", false, pal, .RunBuiltinToolDemo("read_file"))
+                draw_pill_btn(mut v, "t_sh", "执行 shell (uname -a)", false, pal, .RunBuiltinToolDemo("shell"))
+            }
+            let out_st = v.style(ui.Style { bg: .Some(pal.bg), radius: 10.0f32, border_w: 1.0f32, border: .Some(pal.border) })
+            v.col("out_box", ui.Box { w: .Fill, pad: ui.Insets.all(10.0f32), style: out_st }) { mut v =>
+                draw_txt(mut v, "ot", s.mcp_tool_output.clone(), 11.5f32, pal.success)
+            }
+        }
+    }
+}
+
+// --- 7. Browser (Real URL Bar + SSRF Live Policy Verdict + Nonce-Fenced Fetch) ---
+
+pub fn draw_browser_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let card_st = panel_card_style(pal, mut v)
+    let verdict = fabushi_policy.validate_outbound_url(s.browser_url_input, !s.ssrf_strict, !s.ssrf_strict)
+    let cdp_count = fabushi_policy.allowed_cdp_methods().len()
+
+    v.col("browser_panel", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0f32), gap: 10.0f32 }) { mut v =>
+        v.row("br_bar", ui.Box { w: .Fill, gap: 8.0f32, align: .Center }) { mut v =>
+            draw_input_field(mut v, "br_url", "https://...", s.browser_url_input.clone(), 34.0f32, pal, { move u => DesktopMsg.SetBrowserUrl(u) })
+            draw_pill_btn(mut v, "br_go", if s.locale_zh { "安全访问" } else { "Fetch Safely" }, true, pal, .FetchBrowserLive)
+        }
+        v.row("br_policy", ui.Box { w: .Fill, gap: 10.0f32, align: .Center }) { mut v =>
+            let v_txt = if verdict.is_allowed() { "✅ SSRF 策略：允许访问" } else { "🚫 SSRF / 纯净守卫拦截（内网/元数据/file:// 禁止）" }
+            draw_txt(mut v, "vt", v_txt, 12.0f32, if verdict.is_allowed() { pal.success } else { pal.danger })
+            draw_hsp(mut v, "sp")
+            draw_txt(mut v, "cdp", "CDP 沙箱白名单：$cdp_count 项方法", 11.5f32, pal.muted)
+        }
+        v.scroll("br_body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0f32), style: card_st }) { mut v =>
+            draw_txt(mut v, "bb", s.browser_preview_body.clone(), 12.0f32, pal.text)
+        }
+    }
+}
+
+// --- 8. Workspace IDE (Real Local File Explorer + Source Viewer + Confined Terminal) ---
+
+pub fn draw_workspace_ide_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let card_st = panel_card_style(pal, mut v)
+    v.row("workspace_ide_panel", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0f32), gap: 12.0f32 }) { mut v =>
+        v.col("ide_files", ui.Box { w: .Fixed { pt: 220.0f32 }, h: .Fill, pad: ui.Insets.all(10.0f32), gap: 4.0f32, style: card_st }) { mut v =>
+            draw_txt(mut v, "ft", "📂 工作区文件", 13.0f32, pal.text)
+            v.scroll("fl_sc", ui.Box { w: .Fill, h: .Fill, gap: 2.0f32 }) { mut v =>
+                for fi in 0u64..s.ide_files.len() {
+                    let fname = s.ide_files[fi]
+                    let act = s.ide_selected_file == fname
+                    let fst = v.style(ui.Style { bg: .Some(if act { pal.accent.with_alpha(0.20f32) } else { ui.Color.clear() }), hover_bg: .Some(pal.surface), radius: 8.0f32 })
+                    draw_click_row(mut v, "if_$fi", ui.Box { w: .Fill, pad: ui.Insets.xy(8.0f32, 5.0f32), style: fst }, .SelectIdeFile(fname.clone())) { mut v =>
+                        draw_txt(mut v, "n", fname, 12.0f32, if act { pal.accent } else { pal.text })
+                    }
+                }
+            }
+        }
+        v.col("ide_right", ui.Box { w: .Fill, h: .Fill, gap: 10.0f32 }) { mut v =>
+            v.scroll("ide_code", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(12.0f32), style: card_st }) { mut v =>
+                draw_txt(mut v, "fn", "📄 ${s.ide_selected_file}", 12.5f32, pal.accent)
+                draw_txt(mut v, "fc", s.ide_file_content.clone(), 12.0f32, pal.text)
+            }
+            v.col("ide_term", ui.Box { w: .Fill, h: .Fixed { pt: 165.0f32 }, pad: ui.Insets.all(10.0f32), gap: 6.0f32, style: card_st }) { mut v =>
+                v.row("tr", ui.Box { w: .Fill, gap: 8.0f32, align: .Center }) { mut v =>
+                    draw_input_field(mut v, "ide_c", "输入受限终端命令 (如 git status, ls)...", s.ide_cmd_input.clone(), 30.0f32, pal, { move c => DesktopMsg.SetIdeCmd(c) })
+                    draw_pill_btn(mut v, "ide_run", "运行", true, pal, .RunIdeCmd)
+                }
+                v.scroll("to_sc", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    draw_txt(mut v, "to", s.ide_terminal_output.clone(), 11.5f32, pal.success)
+                }
+            }
+        }
+    }
+}
+
+// --- 9. Remote Computers + CUA 3.0 Freefall & KillSwitch ---
+
+pub fn draw_remote_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let card_st = panel_card_style(pal, mut v)
+    let cua_lbl = match s.cua_mode { .DryRun => "DryRun", .Guide => "Guide", .Background => "Background", .Drive => "Drive" }
+    v.scroll("remote_panel", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0f32), gap: 12.0f32 }) { mut v =>
+        v.col("rc_card", ui.Box { w: .Fill, pad: ui.Insets.all(14.0f32), gap: 8.0f32, style: card_st }) { mut v =>
+            v.row("rh", ui.Box { w: .Fill, align: .Center, gap: 8.0f32 }) { mut v =>
+                draw_txt(mut v, "t", "🖥️ 远程电脑与 CUA 3.0 监护中心", 15.0f32, pal.text)
+                draw_hsp(mut v, "sp")
+                draw_pill_btn(mut v, "cua_m", "模式：$cua_lbl", false, pal, .CycleCuaMode)
+                draw_pill_btn(mut v, "cua_ks", if s.cua_kill_switch { "解除急停" } else { "🛑 紧急急停" }, true, pal, if s.cua_kill_switch { .ResetCuaKillSwitch } else { .EngageCuaKillSwitch })
+            }
+            v.row("rc_in", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                draw_input_field(mut v, "rh_f", "http://127.0.0.1:7878", s.remote_host_input.clone(), 32.0f32, pal, { move h => DesktopMsg.SetRemoteHost(h) })
+                draw_input_field(mut v, "rc_f", "远程/本地命令...", s.remote_cmd_input.clone(), 32.0f32, pal, { move c => DesktopMsg.SetRemoteCmd(c) })
+                draw_pill_btn(mut v, "rc_go", "执行", true, pal, .RunRemoteCmd)
+            }
+            for li in 0u64..s.remote_output_log.len() {
+                draw_txt(mut v, "rl_$li", s.remote_output_log[li].clone(), 11.5f32, pal.success)
+            }
+        }
+    }
+}
+
+// --- 10. OpenBot Ecosystem (12 Link-Sub Drivers, Site Federation, ATProto) ---
+
+pub fn draw_openbot_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let card_st = panel_card_style(pal, mut v)
+    let drivers = fabushi_harness.builtin_link_subscription_drivers()
+    v.scroll("openbot_panel", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0f32), gap: 12.0f32 }) { mut v =>
+        v.col("ob_card", ui.Box { w: .Fill, pad: ui.Insets.all(14.0f32), gap: 8.0f32, style: card_st }) { mut v =>
+            draw_txt(mut v, "t", "🤖 OpenBot 生态 · 12 个外部订阅桥接驱动", 15.0f32, pal.text)
+            for di in 0u64..drivers.len() {
+                let d = drivers[di]
+                v.row("dr_$di", ui.Box { w: .Fill, pad: ui.Insets.xy(8.0f32, 4.0f32), align: .Center }) { mut v =>
+                    draw_txt(mut v, "dn", "${d.display_name} (${d.id})", 12.5f32, pal.text)
+                    draw_hsp(mut v, "sp")
+                    draw_txt(mut v, "dm", d.id.clone(), 11.5f32, pal.accent)
+                }
+            }
+        }
+        v.col("fed_card", ui.Box { w: .Fill, pad: ui.Insets.all(14.0f32), gap: 6.0f32, style: card_st }) { mut v =>
+            draw_txt(mut v, "ft", "🌐 Site-as-a-Bot 联邦 & ATProto PDS", 14.0f32, pal.text)
+            draw_txt(mut v, "fd", "DID: did:web:connect.ombhrum.com · 默认自托管源：${s.server_origin} · Zero-Telegram-DC 纯净守卫已激活", 12.0f32, pal.muted)
+        }
+    }
+}
+
+// --- 11. Content Hub (All 6 Tabs) ---
+
+pub fn draw_content_hub_panel(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let card_st = panel_card_style(pal, mut v)
+    let tabs = all_content_hub_tabs()
+    v.col("content_hub_panel", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0f32), gap: 10.0f32 }) { mut v =>
+        v.row("ch_tabs", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+            for ti in 0u64..tabs.len() {
+                let t = tabs[ti]
+                draw_pill_btn(mut v, "ch_${t.id()}", t.label(s.locale_zh), s.content_hub_tab == t, pal, .SelectContentHubTab(t))
+            }
+        }
+        v.scroll("ch_body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0f32), gap: 8.0f32, style: card_st }) { mut v =>
+            match s.content_hub_tab {
+                .Books => {
+                    let sutras = fabushi_harness.flagship_dharma_sutras()
+                    for si in 0u64..sutras.len() {
+                        let su = sutras[si]
+                        v.row("bk_$si", ui.Box { w: .Fill, pad: ui.Insets.xy(8.0f32, 6.0f32), align: .Center }) { mut v =>
+                            draw_txt(mut v, "t", "📖 ${su.title_zh} (${su.title_en}) · ${su.chapters} 章", 13.0f32, pal.text)
+                            draw_hsp(mut v, "sp")
+                            draw_pill_btn(mut v, "rd_$si", "诵读", false, pal, .OpenModal(.MiniAppHost))
+                        }
+                    }
+                },
+                .Music => {
+                    let bcs = fabushi_harness.flagship_broadcast_presets()
+                    for bi in 0u64..bcs.len() {
+                        draw_pill_btn(mut v, "mu_$bi", "🎵 ${bcs[bi].label} (${bcs[bi].bytes_per_sec / 1000u64} KB/s)", s.dharma_broadcast_idx == bi && s.audio_playing, pal, .SelectDharmaBroadcast(bi))
+                    }
+                },
+                .AppStore => {
+                    draw_txt(mut v, "as", "🪷 旗舰小应用：全球法布施 (com.fabushi.global-dharma) · 27 项默认拒绝能力沙箱 · 107 款 .fapp 插件目录已内嵌 assets/market_plugins/catalog.json", 13.0f32, pal.text)
+                    draw_pill_btn(mut v, "open_dh", "立即打开全球法布施小应用", true, pal, .OpenModal(.MiniAppHost))
+                },
+                .Marketplace => {
+                    draw_txt(mut v, "mk", "已加载本地技能：${s.loaded_skills.len()} 个 · 支持一键 DFA 安全扫描安装", 13.0f32, pal.text)
+                },
+                .Games => {
+                    draw_txt(mut v, "gm", "🎮 轻量益智与 3D 净土巡游小游戏沙箱，点击「3D 世界」体验实时交互。", 13.0f32, pal.text)
+                    draw_pill_btn(mut v, "go_3d", "进入 3D 世界", true, pal, .SelectPanel(.Scenes))
+                },
+                .MyCreations => {
+                    draw_txt(mut v, "mc", "我的创作与已发布动态：${s.community_posts.len()} 项", 13.0f32, pal.text)
+                },
+            }
+        }
+    }
+}

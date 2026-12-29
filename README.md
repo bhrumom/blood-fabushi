@@ -1,4 +1,4 @@
-# Blood-Fabushi (`v4.0.0-beta.1`)
+# Blood-Fabushi (`v4.0.0-beta.2`)
 
 > **100% Pure-Blood Refactor of `gpui-fabushi` (`v3.0.0-beta.4`)** — built from the ground up in [Blood](https://github.com/anomalyco/blood) (`v0.0.25`) with **zero `unsafe`**, **least-privilege capability manifests**, **zero-allocation hot paths** (`@budget(max_heap_allocs: 0)`), **native GPU Desktop UI (`pkg/ui`)**, **native Terminal UI (`pkg/tui`)**, **pure-Blood SQLite 3 WAL (`pkg/bsqlite`)**, and **100% feature parity** across IM, AI Agent Harness, ATProto/Bluesky, Community, 3D Worlds, MiniApps, WebRTC, Billing, and Remote Control.
 
@@ -8,7 +8,7 @@
 
 `gpui-fabushi` accumulated ~2.4M LOC of Rust + GPUI including unwired compatibility ledger structs. **Blood-Fabushi** distills 100% of production behavior into **21 modular, capability-isolated pure-Blood packages** enforced by compile-time capability checking, algebraic error handling, checked arithmetic, and runtime-free verification:
 
-| Guarantee | Blood-Fabushi `v4.0.0-beta.1` (Measured) |
+| Guarantee | Blood-Fabushi `v4.0.0-beta.2` (Measured) |
 |---|---|
 | `std.Unsafe` across all 21 packages (100 `.blood` files) | **0** (machine-verified by `fabushi-verify`) |
 | Layer-0 Domain Capabilities | **`caps: []`** (zero I/O, zero network, zero env) |
@@ -54,15 +54,15 @@
 
 ---
 
-## Download Native Installers (`v4.0.0-beta.1`)
+## Download Native Installers (`v4.0.0-beta.2`)
 
-Download pre-built installers directly from [GitHub Releases (`v4.0.0-beta.1`)](https://github.com/bhrumom/blood-fabushi/releases/tag/v4.0.0-beta.1):
+Download pre-built installers directly from [GitHub Releases (`v4.0.0-beta.2`)](https://github.com/bhrumom/blood-fabushi/releases/tag/v4.0.0-beta.2):
 
 | Platform | Native Installer | Portable Archive | One-Line Install |
 |---|---|---|---|
-| **macOS (Apple Silicon `arm64`)** | `Fabushi-4.0.0-beta.1-macos-arm64.dmg` (Drag-to-Applications) · `.pkg` (Click-to-Install + `/usr/local/bin` CLI) | `Fabushi-4.0.0-beta.1-macos-arm64.zip` | `curl -fsSL https://raw.githubusercontent.com/bhrumom/blood-fabushi/main/scripts/install.sh \| sh` |
-| **Windows (`x86_64`)** | `Fabushi-4.0.0-beta.1-windows-x86_64-setup.exe` (Inno Setup 6 Wizard + PATH + Uninstaller) | `Fabushi-4.0.0-beta.1-windows-x86_64.zip` | `irm https://raw.githubusercontent.com/bhrumom/blood-fabushi/main/scripts/install.ps1 \| iex` |
-| **Linux (`x86_64`)** | `Fabushi-4.0.0-beta.1-linux-amd64.deb` (`sudo apt install ./Fabushi-*.deb`) · `.rpm` (`sudo dnf install ./Fabushi-*.rpm`) | `blood-fabushi-v4.0.0-beta.1-linux-x86_64.tar.gz` | `curl -fsSL https://raw.githubusercontent.com/bhrumom/blood-fabushi/main/scripts/install.sh \| sh` |
+| **macOS (Apple Silicon `arm64`)** | `Fabushi-4.0.0-beta.2-macos-arm64.dmg` (Drag-to-Applications) · `.pkg` (Click-to-Install + `/usr/local/bin` CLI) | `Fabushi-4.0.0-beta.2-macos-arm64.zip` | `curl -fsSL https://raw.githubusercontent.com/bhrumom/blood-fabushi/main/scripts/install.sh \| sh` |
+| **Windows (`x86_64`)** | `Fabushi-4.0.0-beta.2-windows-x86_64-setup.exe` (Inno Setup 6 Wizard + PATH + Uninstaller) | `Fabushi-4.0.0-beta.2-windows-x86_64.zip` | `irm https://raw.githubusercontent.com/bhrumom/blood-fabushi/main/scripts/install.ps1 \| iex` |
+| **Linux (`x86_64`)** | `Fabushi-4.0.0-beta.2-linux-amd64.deb` (`sudo apt install ./Fabushi-*.deb`) · `.rpm` (`sudo dnf install ./Fabushi-*.rpm`) | `blood-fabushi-v4.0.0-beta.2-linux-x86_64.tar.gz` | `curl -fsSL https://raw.githubusercontent.com/bhrumom/blood-fabushi/main/scripts/install.sh \| sh` |
 
 ---
 

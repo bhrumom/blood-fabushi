@@ -23,6 +23,9 @@ priv fn parse_server_args(args: Vec<str>) -> (ServerStartConfig, bool) {
         } else if a == "--db" && i + 1u64 < args.len() {
             cfg.db_path = args[i + 1u64].clone()
             i += 2u64
+        } else if a == "--media-dir" && i + 1u64 < args.len() {
+            cfg.media_dir = args[i + 1u64].clone()
+            i += 2u64
         } else if a == "--memory-db" {
             cfg.in_memory_db = true
             i += 1u64
@@ -36,7 +39,7 @@ priv fn parse_server_args(args: Vec<str>) -> (ServerStartConfig, bool) {
 priv fn serve_with_store(
     st_mux: std.sync.Mutex<ServerState>,
     move srv: http.BoundServer,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Signals, http.Client } {
     provide {
         LiveServerStore(st_mux),
         FabushiExchange,
@@ -59,12 +62,16 @@ priv fn serve_with_store(
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    let client_cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: false,
+    }
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(client_cfg) } {
         let args: Vec<str> = std.os.args()
         let (cfg, show_help): (ServerStartConfig, bool) = parse_server_args(args)
         if show_help {
             let _ = try std.sys.Stdio.write_out(
-                "fabushi-server ${fabushi_core.APP_VERSION} — Pure-Blood Unified Server\nUsage: fabushi-server [--host 0.0.0.0|127.0.0.1] [--port 8080] [--db PATH | --memory-db]\n"
+                "fabushi-server ${fabushi_core.APP_VERSION} — Pure-Blood Unified Server\nUsage: fabushi-server [--host 0.0.0.0|127.0.0.1] [--port 8080] [--db PATH | --memory-db] [--media-dir DIR]\n"
             )
             return 0u8
         }
@@ -75,11 +82,23 @@ pub fn main() -> u8 {
         if std.sys.Env.var("FABUSHI_DB_PATH") is .Some(dp) && cfg.db_path == "./data/fabushi.db" {
             cfg.db_path = dp
         }
+        if std.sys.Env.var("FABUSHI_MEDIA_DIR") is .Some(md) && cfg.media_dir == "./data/cas" {
+            cfg.media_dir = md
+        }
         if std.sys.Env.var("FABUSHI_TURN_SECRET") is .Some(ts) {
             cfg.turn_secret = ts
         }
         if std.sys.Env.var("FABUSHI_PUBLIC_ORIGIN") is .Some(po) {
             cfg.public_origin = po
+        }
+        if std.sys.Env.var("FABUSHI_LLM_PROVIDER") is .Some(lp) {
+            cfg.default_llm_provider = lp
+        }
+        if std.sys.Env.var("FABUSHI_LLM_API_KEY") is .Some(lk) {
+            cfg.default_llm_api_key = lk
+        }
+        if std.sys.Env.var("FABUSHI_LLM_BASE_URL") is .Some(lb) {
+            cfg.default_llm_base_url = lb
         }
 
         let state_opt: Option<ServerState> = try ServerState.new(cfg.clone())

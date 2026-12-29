@@ -57,7 +57,7 @@ def find_iscc() -> str | None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Package Blood-Fabushi Windows installers (.exe setup + .zip).")
-    parser.add_argument("--version", required=True, help="Release version without leading v (e.g. 4.0.0-beta.1)")
+    parser.add_argument("--version", required=True, help="Release version without leading v (e.g. 4.0.0-beta.2)")
     parser.add_argument("--arch", default="x86_64", help="Target architecture (default: x86_64)")
     parser.add_argument("--bin-dir", required=True, help="Directory with compiled Windows .exe binaries")
     parser.add_argument("--out-dir", required=True, help="Output directory for installers")
@@ -103,6 +103,9 @@ def main() -> int:
         deploy_src = repo_root / "deploy"
         if deploy_src.is_dir():
             shutil.copytree(deploy_src, stage_dir / "deploy")
+        assets_src = repo_root / "assets"
+        if assets_src.is_dir():
+            shutil.copytree(assets_src, stage_dir / "assets")
 
         # 1. Portable ZIP
         if zip_path.exists():

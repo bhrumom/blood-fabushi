@@ -1,11 +1,46 @@
-/// `.fworld` v2 (`FBWLD002`) binary format codec, camera spline, spatial light grid,
-/// 24 PBR material IDs, and the 14 built-in compiled world catalog.
+/// Bit-for-bit compatible `.fworld` v2 (`FBWLD002`) binary 3D world codec:
+/// - Locked 128-byte header (`0..128`) + 128-byte 8-entry 64B-aligned section directory (`128..256`)
+/// - Pure-Blood `std.compress.zstd` bounded decompression (64 MiB compressed / 192 MiB raw cap)
+/// - Constant-time SHA-256 verification over payload `[128..EOF]`
+/// - Full POD decoding: `FWorldMeshDesc` (48B), `FWorldVertex24` (24B + Cigolle octahedral normal),
+///   `u32` indices, `FWorldInstance64` (64B row-major 3x4 affine), `FWorldBinaryCameraKey` (40B),
+///   `FWorldLight` (32B), `FWorldMetaJson`
+/// - True 4-point Catmull-Rom camera spline + quaternion orientation evaluation
+/// - 24 canonical PBR material classes + 14 built-in flagship worlds catalog (`caps: []`)
 namespace fabushi_fworld
 
 pub const FWORLD_MAGIC: str = "FBWLD002"
 pub const FWORLD_VERSION: u32 = 2u32
 pub const FWORLD_HEADER_BYTES: u64 = 128u64
+pub const FWORLD_DIR_BYTES: u64 = 128u64
+pub const FWORLD_DIR_ENTRY_COUNT: u64 = 8u64
+pub const FWORLD_ALIGNMENT: u64 = 64u64
+pub const FWORLD_MAX_COMPRESSED_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 pub const FWORLD_MAX_RAW_BYTES: u64 = 192u64 * 1024u64 * 1024u64
+
+pub const FWORLD_FLAG_HAS_CLOUDS: u32 = 1u32 << 0u32
+pub const FWORLD_FLAG_HAS_WATER: u32 = 1u32 << 1u32
+pub const FWORLD_FLAG_HAS_GREAT_TURN: u32 = 1u32 << 2u32
+pub const FWORLD_FLAG_HAS_TRAIN: u32 = 1u32 << 3u32
+
+pub const MESH_FLAG_DOUBLE_SIDED: u16 = 1u16 << 0u16
+pub const MESH_FLAG_TRANSPARENT: u16 = 1u16 << 1u16
+pub const MESH_FLAG_ADDITIVE: u16 = 1u16 << 2u16
+pub const MESH_FLAG_CAST_SHADOW: u16 = 1u16 << 3u16
+pub const MESH_FLAG_NO_CULL: u16 = 1u16 << 4u16
+
+pub const SECTION_MESHES: u64 = 0u64
+pub const SECTION_VERTICES: u64 = 1u64
+pub const SECTION_INDICES: u64 = 2u64
+pub const SECTION_INSTANCES: u64 = 3u64
+pub const SECTION_CAMERA_KEYS: u64 = 4u64
+pub const SECTION_NODE_TRACKS: u64 = 5u64
+pub const SECTION_LIGHTS: u64 = 6u64
+pub const SECTION_META_JSON: u64 = 7u64
+
+pub const MATERIAL_COUNT: u16 = 24u16
+
+// --- Vector & Quaternion Math ---
 
 @derive(Copy, std.Eq, std.Show, std.Json)
 pub struct Vec3 {
@@ -15,6 +50,7 @@ pub struct Vec3 {
 }
 
 pub fn Vec3.new(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+pub fn Vec3.zero() -> Vec3 { Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
 pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
 pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
 pub fn Vec3.scale(v: Vec3, s: f32) -> Vec3 { Vec3 { x: v.x * s, y: v.y * s, z: v.z * s } }
@@ -26,23 +62,120 @@ pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
         z: a.x * b.y - a.y * b.x,
     }
 }
+pub fn Vec3.len(v: Vec3) -> f32 {
+    std.f32.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+}
 pub fn Vec3.normalize(v: Vec3) -> Vec3 {
     let len_sq = v.x * v.x + v.y * v.y + v.z * v.z
-    if len_sq <= 0.000001 { return Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+    if len_sq <= 0.000001 || !std.f32.is_finite(len_sq) {
+        return Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    }
     let inv = 1.0 / std.f32.sqrt(len_sq)
     Vec3 { x: v.x * inv, y: v.y * inv, z: v.z * inv }
 }
 
+/// Rotates vector `v` by unit quaternion `q = [x, y, z, w]`.
+pub fn quat_rotate_vec3(q: [f32; 4], v: Vec3) -> Vec3 {
+    let qv = Vec3.new(q[0u64], q[1u64], q[2u64])
+    let qw = q[3u64]
+    let t = Vec3.scale(Vec3.cross(qv, v), 2.0)
+    Vec3.add(Vec3.add(v, Vec3.scale(t, qw)), Vec3.cross(qv, t))
+}
+
+/// Normalizes a quaternion `[x, y, z, w]`.
+pub fn quat_normalize(q: [f32; 4]) -> [f32; 4] {
+    let n2 = q[0u64] * q[0u64] + q[1u64] * q[1u64] + q[2u64] * q[2u64] + q[3u64] * q[3u64]
+    if n2 <= 0.000001 || !std.f32.is_finite(n2) {
+        return [0.0, 0.0, 0.0, 1.0]
+    }
+    let inv = 1.0 / std.f32.sqrt(n2)
+    [q[0u64] * inv, q[1u64] * inv, q[2u64] * inv, q[3u64] * inv]
+}
+
+/// Normalized linear interpolation (nlerp) between two unit quaternions along the shortest arc.
+pub fn quat_nlerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let dot = a[0u64] * b[0u64] + a[1u64] * b[1u64] + a[2u64] * b[2u64] + a[3u64] * b[3u64]
+    let sign = if dot < 0.0 { -1.0 } else { 1.0 }
+    let u = 1.0 - t
+    quat_normalize([
+        a[0u64] * u + b[0u64] * sign * t,
+        a[1u64] * u + b[1u64] * sign * t,
+        a[2u64] * u + b[2u64] * sign * t,
+        a[3u64] * u + b[3u64] * sign * t,
+    ])
+}
+
+// --- Cigolle Octahedral Normal Codec (bit-exact with gpui-fabushi pod.rs) ---
+
+pub fn encode_oct_normal(n: Vec3) -> [i16; 2] {
+    let l1 = std.f32.abs(n.x) + std.f32.abs(n.y) + std.f32.abs(n.z)
+    let ox = if l1 > 0.00000001 && std.f32.is_finite(l1) { n.x / l1 } else { 0.0 }
+    let oy = if l1 > 0.00000001 && std.f32.is_finite(l1) { n.y / l1 } else { 0.0 }
+    if n.z < 0.0 {
+        let sx = if ox >= 0.0 { 1.0 } else { -1.0 }
+        let sy = if oy >= 0.0 { 1.0 } else { -1.0 }
+        let px = ox
+        ox = (1.0 - std.f32.abs(oy)) * sx
+        oy = (1.0 - std.f32.abs(px)) * sy
+    }
+    let qx = std.f32.clamp(std.f32.round(std.f32.clamp(ox, -1.0, 1.0) * 32767.0), -32767.0, 32767.0).to_i16()
+    let qy = std.f32.clamp(std.f32.round(std.f32.clamp(oy, -1.0, 1.0) * 32767.0), -32767.0, 32767.0).to_i16()
+    [qx, qy]
+}
+
+pub fn decode_oct_normal(oct: [i16; 2]) -> Vec3 {
+    let x = std.f32.clamp(oct[0u64].to_f32() / 32767.0, -1.0, 1.0)
+    let y = std.f32.clamp(oct[1u64].to_f32() / 32767.0, -1.0, 1.0)
+    let z = 1.0 - std.f32.abs(x) - std.f32.abs(y)
+    if z < 0.0 {
+        let sx = if x >= 0.0 { 1.0 } else { -1.0 }
+        let sy = if y >= 0.0 { 1.0 } else { -1.0 }
+        let px = x
+        x = (1.0 - std.f32.abs(y)) * sx
+        y = (1.0 - std.f32.abs(px)) * sy
+    }
+    Vec3.normalize(Vec3.new(x, y, z))
+}
+
+// --- Locked `FBWLD002` Header & Section Structures ---
+
 @derive(Copy, std.Eq, std.Show, std.Json)
 pub struct FWorldHeader {
     pub version: u32 = FWORLD_VERSION,
+    pub flags: u32 = 0u32,
+    pub num_nodes: u32 = 0u32,
     pub mesh_count: u32 = 0u32,
     pub vertex_count: u32 = 0u32,
     pub index_count: u32 = 0u32,
     pub instance_count: u32 = 0u32,
-    pub light_count: u32 = 0u32,
     pub camera_key_count: u32 = 0u32,
     pub rig_track_count: u32 = 0u32,
+    pub light_count: u32 = 0u32,
+    pub tour_duration_secs: f32 = 30.0,
+    pub sun_dir: Vec3 = Vec3 { x: 0.45, y: 0.72, z: 0.52 },
+    pub sky_zenith_rgb: Vec3 = Vec3 { x: 0.12, y: 0.28, z: 0.62 },
+    pub sky_horizon_rgb: Vec3 = Vec3 { x: 0.52, y: 0.68, z: 0.88 },
+    pub fog_density: f32 = 0.002,
+    pub meta_json_len: u32 = 0u32,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct FWorldSectionEntry {
+    pub offset: u64 = 0u64,
+    pub byte_len: u64 = 0u64,
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct FWorldMeshDesc {
+    pub first_index: u32,
+    pub index_count: u32,
+    pub vertex_offset: u32,
+    pub vertex_count: u32,
+    pub bounds_center: Vec3,
+    pub bounds_radius: f32,
+    pub material_id: u16 = 0u16,
+    pub flags: u16 = 0u16,
+    pub lod_max_dist: f32 = 0.0,
 }
 
 @derive(Copy, std.Eq, std.Show, std.Json)
@@ -53,6 +186,16 @@ pub struct FWorldVertex {
     pub material_id: u8 = 0u8,
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub struct FWorldInstance {
+    pub mat_3x4: [f32; 12],
+    pub bounds_radius: f32,
+    pub mesh_id: u32,
+    pub node_id: u16 = 0u16,
+    pub material_id: u16 = 0u16,
+    pub color_rgba: u32 = 0xFFFFFFFFu32,
+}
+
 @derive(Copy, std.Eq, std.Show, std.Json)
 pub struct FWorldLight {
     pub pos: Vec3,
@@ -61,12 +204,50 @@ pub struct FWorldLight {
     pub intensity: f32,
 }
 
+/// High-level look-at camera pose (used by splines, tests, and viewport controller).
 @derive(Copy, std.Eq, std.Show, std.Json)
 pub struct FWorldCameraKey {
     pub time_sec: f32,
     pub eye: Vec3,
     pub target: Vec3,
     pub fov_deg: f32 = 55.0,
+}
+
+/// Binary 40-byte `FBWLD002` camera keyframe (`SECTION_CAMERA_KEYS`).
+@derive(Copy, std.Eq, std.Show)
+pub struct FWorldBinaryCameraKey {
+    pub t_secs: f32,
+    pub pos: Vec3,
+    pub quat: [f32; 4],
+    pub fov_deg: f32 = 55.0,
+    pub phase: f32 = 0.0,
+}
+
+pub fn FWorldBinaryCameraKey.to_look_at(k: FWorldBinaryCameraKey) -> FWorldCameraKey {
+    let fwd = quat_rotate_vec3(k.quat, Vec3.new(0.0, 0.0, -1.0))
+    let target = Vec3.add(k.pos, Vec3.scale(Vec3.normalize(fwd), 16.0))
+    FWorldCameraKey {
+        time_sec: k.t_secs,
+        eye: k.pos,
+        target,
+        fov_deg: if k.fov_deg > 10.0 && k.fov_deg < 140.0 { k.fov_deg } else { 55.0 },
+    }
+}
+
+/// Complete decoded `.fworld` v2 scene ready for 3D rendering.
+pub struct FWorldScene {
+    pub slug: str,
+    pub title: str,
+    pub header: FWorldHeader,
+    pub meshes: Vec<FWorldMeshDesc>,
+    pub vertices: Vec<FWorldVertex>,
+    pub indices: Vec<u32>,
+    pub instances: Vec<FWorldInstance>,
+    pub camera_keys: Vec<FWorldBinaryCameraKey>,
+    pub lights: Vec<FWorldLight>,
+    pub meta_json: str,
+    pub world_tris: u64 = 0u64,
+    pub from_binary_archive: bool = false,
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -99,11 +280,30 @@ pub fn builtin_world_catalog() -> Vec<FWorldCatalogEntry> {
     ]
 }
 
-/// Evaluates a smooth Catmull-Rom camera tour pose at `t_sec`.
+// --- True 4-Point Catmull-Rom Camera Spline ---
+
+priv fn catmull_rom_f32(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let t2 = t * t
+    let t3 = t2 * t
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+priv fn catmull_rom_vec3(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, t: f32) -> Vec3 {
+    Vec3.new(
+        catmull_rom_f32(p0.x, p1.x, p2.x, p3.x, t),
+        catmull_rom_f32(p0.y, p1.y, p2.y, p3.y, t),
+        catmull_rom_f32(p0.z, p1.z, p2.z, p3.z, t),
+    )
+}
+
+/// Evaluates a true 4-point Catmull-Rom camera tour pose at `t_sec`.
 pub fn evaluate_camera_spline(keys: Vec<FWorldCameraKey>, t_sec: f32) -> FWorldCameraKey {
     let n = keys.len()
     if n == 0u64 {
-        return FWorldCameraKey { time_sec: t_sec, eye: Vec3.new(0.0, 4.0, 10.0), target: Vec3.new(0.0, 0.0, 0.0) }
+        return FWorldCameraKey { time_sec: t_sec, eye: Vec3.new(0.0, 6.0, 16.0), target: Vec3.new(0.0, 1.0, 0.0) }
     }
     if n == 1u64 || t_sec <= keys[0u64].time_sec { return keys[0u64] }
     let last = keys[n - 1u64]
@@ -115,46 +315,106 @@ pub fn evaluate_camera_spline(keys: Vec<FWorldCameraKey>, t_sec: f32) -> FWorldC
             break
         }
     }
-    let k0 = keys[seg]
-    let k1 = keys[seg + 1u64]
-    let span = k1.time_sec - k0.time_sec
-    let u = if span > 0.0001 { std.num.clamp((t_sec - k0.time_sec) / span, 0.0, 1.0) } else { 0.0 }
-    // Smoothstep Hermite interpolation
-    let s = u * u * (3.0 - 2.0 * u)
+    let i0 = if seg == 0u64 { 0u64 } else { seg - 1u64 }
+    let i1 = seg
+    let i2 = seg + 1u64
+    let i3 = if seg + 2u64 < n { seg + 2u64 } else { n - 1u64 }
+    let k0 = keys[i0]
+    let k1 = keys[i1]
+    let k2 = keys[i2]
+    let k3 = keys[i3]
+    let span = k2.time_sec - k1.time_sec
+    let u = if span > 0.0001 { std.num.clamp((t_sec - k1.time_sec) / span, 0.0, 1.0) } else { 0.0 }
     FWorldCameraKey {
         time_sec: t_sec,
-        eye: Vec3.new(
-            k0.eye.x + (k1.eye.x - k0.eye.x) * s,
-            k0.eye.y + (k1.eye.y - k0.eye.y) * s,
-            k0.eye.z + (k1.eye.z - k0.eye.z) * s,
-        ),
-        target: Vec3.new(
-            k0.target.x + (k1.target.x - k0.target.x) * s,
-            k0.target.y + (k1.target.y - k0.target.y) * s,
-            k0.target.z + (k1.target.z - k0.target.z) * s,
-        ),
-        fov_deg: k0.fov_deg + (k1.fov_deg - k0.fov_deg) * s,
+        eye: catmull_rom_vec3(k0.eye, k1.eye, k2.eye, k3.eye, u),
+        target: catmull_rom_vec3(k0.target, k1.target, k2.target, k3.target, u),
+        fov_deg: k1.fov_deg + (k2.fov_deg - k1.fov_deg) * u,
     }
 }
 
-/// Encodes a `.fworld` v2 (`FBWLD002`) 128-byte aligned header + inner SHA-256 checksum.
+/// Evaluates the binary camera tour of a decoded `FWorldScene` at `t_sec` (wrapping smoothly).
+pub fn evaluate_scene_camera(scene: FWorldScene, t_sec: f32) -> FWorldCameraKey {
+    let n = scene.camera_keys.len()
+    if n == 0u64 {
+        return FWorldCameraKey { time_sec: t_sec, eye: Vec3.new(0.0, 10.0, 26.0), target: Vec3.new(0.0, 2.0, 0.0), fov_deg: 55.0 }
+    }
+    if n == 1u64 {
+        return scene.camera_keys[0u64].to_look_at()
+    }
+    let dur = if scene.header.tour_duration_secs > 0.1 {
+        scene.header.tour_duration_secs
+    } else {
+        scene.camera_keys[n - 1u64].t_secs
+    }
+    let wrapped = if dur > 0.1 {
+        let m = t_sec - std.f32.floor(t_sec / dur) * dur
+        if m < 0.0 { m + dur } else { m }
+    } else {
+        0.0
+    }
+    let seg: u64 = 0u64
+    for i in 0u64..(n - 1u64) {
+        if wrapped >= scene.camera_keys[i].t_secs && wrapped <= scene.camera_keys[i + 1u64].t_secs {
+            seg = i
+            break
+        }
+    }
+    let i0 = if seg == 0u64 { 0u64 } else { seg - 1u64 }
+    let i1 = seg
+    let i2 = seg + 1u64
+    let i3 = if seg + 2u64 < n { seg + 2u64 } else { n - 1u64 }
+    let k0 = scene.camera_keys[i0]
+    let k1 = scene.camera_keys[i1]
+    let k2 = scene.camera_keys[i2]
+    let k3 = scene.camera_keys[i3]
+    let span = k2.t_secs - k1.t_secs
+    let u = if span > 0.0001 { std.num.clamp((wrapped - k1.t_secs) / span, 0.0, 1.0) } else { 0.0 }
+    let eye = catmull_rom_vec3(k0.pos, k1.pos, k2.pos, k3.pos, u)
+    let q = quat_nlerp(k1.quat, k2.quat, u)
+    let fwd = Vec3.normalize(quat_rotate_vec3(q, Vec3.new(0.0, 0.0, -1.0)))
+    let fov = k1.fov_deg + (k2.fov_deg - k1.fov_deg) * u
+    FWorldCameraKey {
+        time_sec: wrapped,
+        eye,
+        target: Vec3.add(eye, Vec3.scale(fwd, 20.0)),
+        fov_deg: if fov > 15.0 && fov < 130.0 { fov } else { 55.0 },
+    }
+}
+
+// --- Locked `FBWLD002` Binary Header & Full Archive Codec ---
+
+/// Encodes a locked 128-byte `FBWLD002` binary header matching `gpui-fabushi/crates/fabushi_harness/src/fworld/format.rs`.
 pub fn encode_fworld_header(h: FWorldHeader, payload_sha256: [u8; 32]) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(FWORLD_HEADER_BYTES)
-    b.push_str(FWORLD_MAGIC)
-    b.push_u32_le(h.version)
-    b.push_u32_le(h.mesh_count)
-    b.push_u32_le(h.vertex_count)
-    b.push_u32_le(h.index_count)
-    b.push_u32_le(h.instance_count)
-    b.push_u32_le(h.light_count)
-    b.push_u32_le(h.camera_key_count)
-    b.push_u32_le(h.rig_track_count)
-    b.push_bytes(payload_sha256)
-    while b.len() < FWORLD_HEADER_BYTES { b.push_byte(0u8) }
+    b.push_str(FWORLD_MAGIC)                       // 0..8
+    b.push_u32_le(h.version)                       // 8..12
+    b.push_u32_le(h.flags)                         // 12..16
+    b.push_bytes(payload_sha256)                   // 16..48
+    b.push_u32_le(h.num_nodes)                     // 48..52
+    b.push_u32_le(h.mesh_count)                    // 52..56
+    b.push_u32_le(h.vertex_count)                  // 56..60
+    b.push_u32_le(h.index_count)                   // 60..64
+    b.push_u32_le(h.instance_count)                // 64..68
+    b.push_u32_le(h.camera_key_count)              // 68..72
+    b.push_u32_le(h.rig_track_count)               // 72..76
+    b.push_u32_le(h.light_count)                   // 76..80
+    b.push_u32_le(std.f32.to_bits(h.tour_duration_secs)) // 80..84
+    b.push_u32_le(std.f32.to_bits(h.sun_dir.x))    // 84..88
+    b.push_u32_le(std.f32.to_bits(h.sun_dir.y))    // 88..92
+    b.push_u32_le(std.f32.to_bits(h.sun_dir.z))    // 92..96
+    b.push_u32_le(std.f32.to_bits(h.sky_zenith_rgb.x))  // 96..100
+    b.push_u32_le(std.f32.to_bits(h.sky_zenith_rgb.y))  // 100..104
+    b.push_u32_le(std.f32.to_bits(h.sky_zenith_rgb.z))  // 104..108
+    b.push_u32_le(std.f32.to_bits(h.sky_horizon_rgb.x)) // 108..112
+    b.push_u32_le(std.f32.to_bits(h.sky_horizon_rgb.y)) // 112..116
+    b.push_u32_le(std.f32.to_bits(h.sky_horizon_rgb.z)) // 116..120
+    b.push_u32_le(std.f32.to_bits(h.fog_density))  // 120..124
+    b.push_u32_le(h.meta_json_len)                 // 124..128
     std.bytes.Bytes.into_vec(move b)
 }
 
-/// Validates and decodes a `.fworld` v2 (`FBWLD002`) 128-byte header.
+/// Validates and decodes a locked 128-byte `FBWLD002` binary header.
 pub fn decode_fworld_header(raw: [u8]) -> FWorldHeader fails { fabushi_core.FabushiError } {
     if raw.len < FWORLD_HEADER_BYTES {
         fail fabushi_core.FabushiError.Validation { message: "Truncated .fworld v2 header" }
@@ -171,14 +431,218 @@ pub fn decode_fworld_header(raw: [u8]) -> FWorldHeader fails { fabushi_core.Fabu
     }
     FWorldHeader {
         version,
-        mesh_count: read_u32_le(raw, 12u64),
-        vertex_count: read_u32_le(raw, 16u64),
-        index_count: read_u32_le(raw, 20u64),
-        instance_count: read_u32_le(raw, 24u64),
-        light_count: read_u32_le(raw, 28u64),
-        camera_key_count: read_u32_le(raw, 32u64),
-        rig_track_count: read_u32_le(raw, 36u64),
+        flags: read_u32_le(raw, 12u64),
+        num_nodes: read_u32_le(raw, 48u64),
+        mesh_count: read_u32_le(raw, 52u64),
+        vertex_count: read_u32_le(raw, 56u64),
+        index_count: read_u32_le(raw, 60u64),
+        instance_count: read_u32_le(raw, 64u64),
+        camera_key_count: read_u32_le(raw, 68u64),
+        rig_track_count: read_u32_le(raw, 72u64),
+        light_count: read_u32_le(raw, 76u64),
+        tour_duration_secs: read_f32_le(raw, 80u64),
+        sun_dir: Vec3.new(read_f32_le(raw, 84u64), read_f32_le(raw, 88u64), read_f32_le(raw, 92u64)),
+        sky_zenith_rgb: Vec3.new(read_f32_le(raw, 96u64), read_f32_le(raw, 100u64), read_f32_le(raw, 104u64)),
+        sky_horizon_rgb: Vec3.new(read_f32_le(raw, 108u64), read_f32_le(raw, 112u64), read_f32_le(raw, 116u64)),
+        fog_density: read_f32_le(raw, 120u64),
+        meta_json_len: read_u32_le(raw, 124u64),
     }
+}
+
+/// Decodes a complete `.fworld` v2 archive (zstd-compressed or raw `FBWLD002` bytes),
+/// verifying header magic, version, SHA-256 payload digest, 64B section alignment, and bounds.
+pub fn decode_fworld_archive(input: [u8], slug: str, fallback_title: str) -> FWorldScene
+    fails { fabushi_core.FabushiError }
+{
+    if input.len < 8u64 {
+        fail fabushi_core.FabushiError.Validation { message: "Empty or truncated .fworld file" }
+    }
+    if input.len > FWORLD_MAX_COMPRESSED_BYTES {
+        fail fabushi_core.FabushiError.Validation { message: ".fworld archive exceeds 64 MiB safety limit" }
+    }
+    let is_zstd = input[0u64] == 0x28u8 && input[1u64] == 0xB5u8 && input[2u64] == 0x2Fu8 && input[3u64] == 0xFDu8
+    let raw_vec: Vec<u8> = if is_zstd {
+        match try std.compress.zstd.decompress(input, FWORLD_MAX_RAW_BYTES) {
+            .Ok(v) => v,
+            .Err(e) => fail fabushi_core.FabushiError.Validation { message: "zstd decompression failed: $e" },
+        }
+    } else {
+        let copy = Vec.with_capacity<u8>(input.len)
+        for i in 0u64..input.len { copy.push(input[i]) }
+        copy
+    }
+    decode_fworld_raw_bytes(raw_vec.view_of(), slug, fallback_title)?
+}
+
+/// Decodes an uncompressed `FBWLD002` byte buffer into a verified `FWorldScene`.
+pub fn decode_fworld_raw_bytes(raw: [u8], slug: str, fallback_title: str) -> FWorldScene
+    fails { fabushi_core.FabushiError }
+{
+    let min_len = FWORLD_HEADER_BYTES + FWORLD_DIR_BYTES
+    if raw.len < min_len {
+        fail fabushi_core.FabushiError.Validation { message: "Truncated FBWLD002 header/directory" }
+    }
+    let hdr = decode_fworld_header(raw)?
+    // Constant-time SHA-256 verification over payload `[128..EOF]`
+    let expected_sha = raw[16u64..48u64]
+    let actual_sha = std.crypto.sha256(raw[FWORLD_HEADER_BYTES..raw.len])
+    if !std.crypto.ct_eq(expected_sha, actual_sha) {
+        fail fabushi_core.FabushiError.Validation { message: "FBWLD002 payload SHA-256 checksum mismatch" }
+    }
+    // Parse 8 section directory entries (`128..256`)
+    let secs = Vec.with_capacity<FWorldSectionEntry>(FWORLD_DIR_ENTRY_COUNT)
+    for si in 0u64..FWORLD_DIR_ENTRY_COUNT {
+        let base = FWORLD_HEADER_BYTES + si * 16u64
+        let off = read_u64_le(raw, base)
+        let blen = read_u64_le(raw, base + 8u64)
+        if blen > 0u64 {
+            if off % FWORLD_ALIGNMENT != 0u64 {
+                fail fabushi_core.FabushiError.Validation { message: "Section $si offset $off is not 64-byte aligned" }
+            }
+            if off > raw.len || blen > raw.len - off {
+                fail fabushi_core.FabushiError.Validation { message: "Section $si range exceeds payload length" }
+            }
+        }
+        secs.push(FWorldSectionEntry { offset: off, byte_len: blen })
+    }
+
+    // [0] Meshes (48B each)
+    let meshes = Vec.with_capacity<FWorldMeshDesc>(hdr.mesh_count.to_u64())
+    let s_mesh = secs[SECTION_MESHES]
+    let max_meshes = s_mesh.byte_len / 48u64
+    let m_count = std.num.min(hdr.mesh_count.to_u64(), max_meshes)
+    for i in 0u64..m_count {
+        let p = s_mesh.offset + i * 48u64
+        meshes.push(FWorldMeshDesc {
+            first_index: read_u32_le(raw, p),
+            index_count: read_u32_le(raw, p + 4u64),
+            vertex_offset: read_u32_le(raw, p + 8u64),
+            vertex_count: read_u32_le(raw, p + 12u64),
+            bounds_center: Vec3.new(read_f32_le(raw, p + 16u64), read_f32_le(raw, p + 20u64), read_f32_le(raw, p + 24u64)),
+            bounds_radius: read_f32_le(raw, p + 28u64),
+            material_id: read_u16_le(raw, p + 32u64),
+            flags: read_u16_le(raw, p + 34u64),
+            lod_max_dist: read_f32_le(raw, p + 36u64),
+        })
+    }
+
+    // [1] Vertices (24B each)
+    let vertices = Vec.with_capacity<FWorldVertex>(hdr.vertex_count.to_u64())
+    let s_vert = secs[SECTION_VERTICES]
+    let v_count = std.num.min(hdr.vertex_count.to_u64(), s_vert.byte_len / 24u64)
+    for i in 0u64..v_count {
+        let p = s_vert.offset + i * 24u64
+        let oct = [read_i16_le(raw, p + 12u64), read_i16_le(raw, p + 14u64)]
+        let rgba = (raw[p + 20u64].to_u32() << 24u32)
+            | (raw[p + 21u64].to_u32() << 16u32)
+            | (raw[p + 22u64].to_u32() << 8u32)
+            | raw[p + 23u64].to_u32()
+        vertices.push(FWorldVertex {
+            pos: Vec3.new(read_f32_le(raw, p), read_f32_le(raw, p + 4u64), read_f32_le(raw, p + 8u64)),
+            normal: decode_oct_normal(oct),
+            color_rgba: rgba,
+            material_id: 0u8,
+        })
+    }
+
+    // [2] Indices (4B each)
+    let indices = Vec.with_capacity<u32>(hdr.index_count.to_u64())
+    let s_idx = secs[SECTION_INDICES]
+    let idx_count = std.num.min(hdr.index_count.to_u64(), s_idx.byte_len / 4u64)
+    for i in 0u64..idx_count {
+        indices.push(read_u32_le(raw, s_idx.offset + i * 4u64))
+    }
+
+    // [3] Instances (64B each)
+    let instances = Vec.with_capacity<FWorldInstance>(hdr.instance_count.to_u64())
+    let s_inst = secs[SECTION_INSTANCES]
+    let inst_count = std.num.min(hdr.instance_count.to_u64(), s_inst.byte_len / 64u64)
+    let world_tris: u64 = 0u64
+    for i in 0u64..inst_count {
+        let p = s_inst.offset + i * 64u64
+        let mat: [f32; 12] = [
+            read_f32_le(raw, p), read_f32_le(raw, p + 4u64), read_f32_le(raw, p + 8u64), read_f32_le(raw, p + 12u64),
+            read_f32_le(raw, p + 16u64), read_f32_le(raw, p + 20u64), read_f32_le(raw, p + 24u64), read_f32_le(raw, p + 28u64),
+            read_f32_le(raw, p + 32u64), read_f32_le(raw, p + 36u64), read_f32_le(raw, p + 40u64), read_f32_le(raw, p + 44u64),
+        ]
+        let mid = read_u32_le(raw, p + 52u64)
+        let rgba = (raw[p + 60u64].to_u32() << 24u32)
+            | (raw[p + 61u64].to_u32() << 16u32)
+            | (raw[p + 62u64].to_u32() << 8u32)
+            | raw[p + 63u64].to_u32()
+        if mid.to_u64() < meshes.len() {
+            world_tris += (meshes[mid.to_u64()].index_count / 3u32).to_u64()
+        }
+        instances.push(FWorldInstance {
+            mat_3x4: mat,
+            bounds_radius: read_f32_le(raw, p + 48u64),
+            mesh_id: mid,
+            node_id: read_u16_le(raw, p + 56u64),
+            material_id: read_u16_le(raw, p + 58u64),
+            color_rgba: rgba,
+        })
+    }
+
+    // [4] Camera keys (40B each)
+    let camera_keys = Vec.with_capacity<FWorldBinaryCameraKey>(hdr.camera_key_count.to_u64())
+    let s_cam = secs[SECTION_CAMERA_KEYS]
+    let cam_count = std.num.min(hdr.camera_key_count.to_u64(), s_cam.byte_len / 40u64)
+    for i in 0u64..cam_count {
+        let p = s_cam.offset + i * 40u64
+        camera_keys.push(FWorldBinaryCameraKey {
+            t_secs: read_f32_le(raw, p),
+            pos: Vec3.new(read_f32_le(raw, p + 4u64), read_f32_le(raw, p + 8u64), read_f32_le(raw, p + 12u64)),
+            quat: quat_normalize([read_f32_le(raw, p + 16u64), read_f32_le(raw, p + 20u64), read_f32_le(raw, p + 24u64), read_f32_le(raw, p + 28u64)]),
+            fov_deg: read_f32_le(raw, p + 32u64),
+            phase: read_f32_le(raw, p + 36u64),
+        })
+    }
+
+    // [6] Lights (32B each)
+    let lights = Vec.with_capacity<FWorldLight>(hdr.light_count.to_u64())
+    let s_light = secs[SECTION_LIGHTS]
+    let l_count = std.num.min(hdr.light_count.to_u64(), s_light.byte_len / 32u64)
+    for i in 0u64..l_count {
+        let p = s_light.offset + i * 32u64
+        lights.push(FWorldLight {
+            pos: Vec3.new(read_f32_le(raw, p), read_f32_le(raw, p + 4u64), read_f32_le(raw, p + 8u64)),
+            radius: read_f32_le(raw, p + 12u64),
+            color_rgb: Vec3.new(read_f32_le(raw, p + 16u64), read_f32_le(raw, p + 20u64), read_f32_le(raw, p + 24u64)),
+            intensity: read_f32_le(raw, p + 28u64),
+        })
+    }
+
+    // [7] Meta JSON
+    let s_meta = secs[SECTION_META_JSON]
+    let meta_json = if s_meta.byte_len > 0u64 {
+        std.text.from_utf8_slice(raw[s_meta.offset..(s_meta.offset + s_meta.byte_len)]) ?? "{}"
+    } else {
+        "{}"
+    }
+
+    FWorldScene {
+        slug: slug.clone(),
+        title: fallback_title.clone(),
+        header: hdr,
+        meshes,
+        vertices,
+        indices,
+        instances,
+        camera_keys,
+        lights,
+        meta_json,
+        world_tris,
+        from_binary_archive: true,
+    }
+}
+
+priv fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_i16_le(b: [u8], off: u64) -> i16 {
+    let u = read_u16_le(b, off).to_i32()
+    if u >= 32768i32 { (u - 65536i32).to_i16() } else { u.to_i16() }
 }
 
 priv fn read_u32_le(b: [u8], off: u64) -> u32 {
@@ -188,49 +652,10 @@ priv fn read_u32_le(b: [u8], off: u64) -> u32 {
         | (b[off + 3u64].to_u32() << 24u32)
 }
 
-/// Renders an atmospheric sky + Lambert/PBR shaded 3D preview frame (`w * h * 4` RGBA8 bytes)
-/// for cross-platform `.fworld` viewport rendering with zero WebView overhead.
-pub fn rasterize_world_preview(
-    w: u32,
-    h: u32,
-    cam: FWorldCameraKey,
-    sun_elevation: f32,
-) -> Vec<u8> {
-    let wi = std.num.max(w, 1u32).to_u64()
-    let hi = std.num.max(h, 1u32).to_u64()
-    let out = Vec.filled<u8>(wi * hi * 4u64, 255u8)
-    let sun_dir = Vec3.normalize(Vec3.new(0.45, std.num.clamp(sun_elevation, 0.1, 1.0), 0.65))
-    let horizon = (hi * 58u64) / 100u64
-    let cam_yaw = cam.eye.x * 0.05
-    for y in 0u64..hi {
-        let is_sky = y < horizon
-        let yf = y.to_f32() / hi.to_f32()
-        for x in 0u64..wi {
-            let xf = x.to_f32() / wi.to_f32()
-            let idx = (y * wi + x) * 4u64
-            if is_sky {
-                let t = std.num.clamp(yf * 1.7, 0.0, 1.0)
-                let r = (24.0 + t * 92.0).to_u8()
-                let g = (62.0 + t * 118.0).to_u8()
-                let b = (145.0 + t * 96.0).to_u8()
-                out[idx] = r
-                out[idx + 1u64] = g
-                out[idx + 2u64] = b
-            } else {
-                let n = Vec3.normalize(Vec3.new((xf - 0.5 + cam_yaw) * 0.6, 1.0, (yf - 0.58) * 0.8))
-                let diff = std.num.clamp(Vec3.dot(n, sun_dir), 0.18, 1.0)
-                let is_ocean = ((x + y) / 7u64) % 3u64 != 0u64
-                if is_ocean {
-                    out[idx] = (22.0 * diff).to_u8()
-                    out[idx + 1u64] = (110.0 * diff).to_u8()
-                    out[idx + 2u64] = (165.0 * diff).to_u8()
-                } else {
-                    out[idx] = (54.0 * diff).to_u8()
-                    out[idx + 1u64] = (138.0 * diff).to_u8()
-                    out[idx + 2u64] = (86.0 * diff).to_u8()
-                }
-            }
-        }
-    }
-    out
+priv fn read_u64_le(b: [u8], off: u64) -> u64 {
+    read_u32_le(b, off).to_u64() | (read_u32_le(b, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn read_f32_le(b: [u8], off: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(b, off))
 }

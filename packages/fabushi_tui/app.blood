@@ -1,4 +1,4 @@
-/// Retained-frame TUI state, layout, keyboard navigation, and rendering for `fabushi-tui`.
+/// Retained-frame TUI state, layout, live composer, server sync, and keyboard navigation for `fabushi-tui`.
 namespace fabushi_tui
 
 @derive(Copy, Eq, Show)
@@ -17,7 +17,10 @@ pub enum TuiMsg {
     ToggleSimplePro
     ToggleLocale
     ToggleTheme
+    FocusComposer
+    SubmitComposer
     SendQuickHello
+    SyncServer
     CycleAgentMode
     NextPreset
     Quit
@@ -30,6 +33,12 @@ pub struct TuiChatMessage {
     pub ts_label: str
 }
 
+@derive(Eq, Show)
+pub struct TuiThread {
+    pub dialog_id: u64
+    pub messages: Vec<TuiChatMessage>
+}
+
 pub struct TuiState {
     pub active_tab: TuiTab = .Chats
     pub ux_mode: fabushi_ui_specs.UxComplexityMode = .Simple
@@ -37,10 +46,14 @@ pub struct TuiState {
     pub dark_theme: bool = true
     pub selected_dialog_idx: u64 = 0u64
     pub dialogs: Vec<fabushi_opencode.IndexedDialog> = []
+    pub threads: Vec<TuiThread> = []
     pub messages: Vec<TuiChatMessage> = []
+    pub composer_text: str = ""
+    pub composer_focused: bool = false
     pub agent_mode: fabushi_harness.AgentMode = .Build
     pub preset_idx: u64 = 0u64
     pub server_origin: str = "https://connect.ombhrum.com"
+    pub auth_token: str = ""
     pub status_banner: str = ""
 }
 
@@ -49,7 +62,7 @@ pub fn TuiState.new() -> TuiState {
         fabushi_opencode.IndexedDialog {
             id: 1001u64,
             title: "AI 伙伴 · 法布施助手",
-            preview: "你好！我可以帮你写代码、读经典、做计划",
+            preview: "按 [i] 输入消息，Enter 发送，/help 查看命令",
             unread_count: 1u32,
             pinned: true,
             last_activity_ts: 1735400000i64,
@@ -71,10 +84,10 @@ pub fn TuiState.new() -> TuiState {
             last_activity_ts: 1735399800i64,
         },
     ]
-    let messages: Vec<TuiChatMessage> = [
+    let m1: Vec<TuiChatMessage> = [
         TuiChatMessage {
             sender: "Fabushi AI",
-            text: "欢迎使用 Blood-Fabushi v4.0.0-beta.1 纯血终端版！按 1-5 切换面板，m 切换简洁/专业模式，q 退出。",
+            text: "欢迎使用 Blood-Fabushi ${fabushi_core.APP_VERSION} 纯血终端版！按 [i] 编辑消息并 Enter 发送，[1-5] 切换面板，[r] 同步服务端，[m] 简洁/专业，[q] 退出。",
             ts_label: "15:50",
         },
         TuiChatMessage {
@@ -84,14 +97,224 @@ pub fn TuiState.new() -> TuiState {
         },
         TuiChatMessage {
             sender: "Fabushi AI",
-            text: "全部 14 个核心引擎模块已就绪：IM 73项、ATProto 31项、OpenCode 36项、3D Worlds 14场景、零unsafe守卫通过。",
+            text: "全部核心引擎已就绪：IM 同步、51 家多协议 LLM 网关、ATProto、3D .fworld v2、零 unsafe 守卫通过。",
             ts_label: "15:51",
         },
     ]
+    let m2: Vec<TuiChatMessage> = [
+        TuiChatMessage {
+            sender: "全球法布施",
+            text: "《金刚般若波罗蜜经》共修频道已就绪。输入 /sutra 可随时展开经文开篇。",
+            ts_label: "15:52",
+        },
+    ]
+    let m3: Vec<TuiChatMessage> = [
+        TuiChatMessage {
+            sender: "OpenCode",
+            text: "零分配 FastDialogIndex + Fenwick ViewportVirtualizer + BM25F 工具索引均在运行中。",
+            ts_label: "15:53",
+        },
+    ]
+    let threads: Vec<TuiThread> = [
+        TuiThread { dialog_id: 1001u64, messages: m1.clone() },
+        TuiThread { dialog_id: 1002u64, messages: m2 },
+        TuiThread { dialog_id: 1003u64, messages: m3 },
+    ]
     TuiState {
         dialogs,
-        messages,
+        threads,
+        messages: m1,
         server_origin: fabushi_core.DEFAULT_SERVER_URL,
+    }
+}
+
+pub fn TuiState.active_dialog_id(s: TuiState) -> u64 {
+    if s.selected_dialog_idx < s.dialogs.len() {
+        s.dialogs[s.selected_dialog_idx].id
+    } else {
+        1001u64
+    }
+}
+
+priv fn sync_active_messages_cache(mut s: TuiState) {
+    let did = s.active_dialog_id()
+    for i in 0u64..s.threads.len() {
+        if s.threads[i].dialog_id == did {
+            s.messages = s.threads[i].messages.clone()
+            return
+        }
+    }
+    s.messages = []
+}
+
+priv fn push_msg_to_active_thread(mut s: TuiState, sender: str, text: str, ts: str) {
+    let did = s.active_dialog_id()
+    let found = false
+    for i in 0u64..s.threads.len() {
+        if s.threads[i].dialog_id == did {
+            s.threads[i].messages.push(TuiChatMessage {
+                sender: sender.clone(),
+                text: text.clone(),
+                ts_label: ts.clone(),
+            })
+            found = true
+            break
+        }
+    }
+    if !found {
+        s.threads.push(TuiThread {
+            dialog_id: did,
+            messages: [TuiChatMessage { sender: sender.clone(), text: text.clone(), ts_label: ts.clone() }],
+        })
+    }
+    for i in 0u64..s.dialogs.len() {
+        if s.dialogs[i].id == did {
+            s.dialogs[i].preview = text.clone()
+            break
+        }
+    }
+    sync_active_messages_cache(mut s)
+}
+
+priv fn resolve_tui_llm_creds(s: TuiState) -> (str, str, str, str) needs { std.sys.Env, std.sys.Fs } {
+    let presets = fabushi_harness.builtin_provider_presets()
+    let pid = if s.preset_idx < presets.len() { presets[s.preset_idx].id.clone() } else { "openai" }
+    let base = if s.preset_idx < presets.len() { presets[s.preset_idx].base_url.clone() } else { "https://api.openai.com/v1" }
+    let model = if s.preset_idx < presets.len() { presets[s.preset_idx].default_model.clone() } else { "gpt-4o" }
+    let key: str = ""
+    let home = fabushi_harness.resolve_fabushi_home()
+    let cfg = fabushi_harness.load_user_config_from(home)
+    if cfg.find_provider(pid) is .Some(saved) {
+        if !saved.api_key.trim().is_empty() { key = saved.api_key.trim().clone() }
+        if !saved.base_url.trim().is_empty() { base = saved.base_url.trim().clone() }
+        if !saved.model.trim().is_empty() { model = saved.model.trim().clone() }
+    }
+    if key.is_empty() {
+        let env_names: Vec<str> = ["FABUSHI_LLM_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"]
+        for i in 0u64..env_names.len() {
+            if std.sys.Env.var(env_names[i]) is .Some(v) && !v.trim().is_empty() {
+                key = v.trim().clone()
+                break
+            }
+        }
+    }
+    (pid, base, key, model)
+}
+
+pub fn sync_tui_with_server(mut s: TuiState) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let tok = s.auth_token.trim().clone()
+    if tok.is_empty() {
+        let home = fabushi_harness.resolve_fabushi_home()
+        if fabushi_client.load_session_from(home) is .Some(sess) {
+            if !sess.token.is_empty() {
+                tok = sess.token.clone()
+                s.auth_token = sess.token
+            }
+        }
+    }
+    let api = fabushi_client.FabushiApiClient.new(
+        s.server_origin,
+        if tok.is_empty() { .None } else { .Some(tok) },
+    )
+    match try api.list_chats() {
+        .Ok(chats) => {
+            if !chats.is_empty() {
+                let updated: Vec<fabushi_opencode.IndexedDialog> = []
+                for i in 0u64..chats.len() {
+                    updated.push(fabushi_opencode.IndexedDialog {
+                        id: chats[i].id.to_u64(),
+                        title: chats[i].title.clone(),
+                        preview: "${chats[i].kind} · synced",
+                        unread_count: 0u32,
+                        pinned: chats[i].pinned,
+                        last_activity_ts: 1735400000i64,
+                    })
+                }
+                s.dialogs = updated
+                if s.selected_dialog_idx >= s.dialogs.len() { s.selected_dialog_idx = 0u64 }
+            }
+            s.status_banner = if s.locale_zh {
+                "已同步服务端 ${s.server_origin} (${chats.len()} 个会话)"
+            } else {
+                "Synced ${chats.len()} chats from ${s.server_origin}"
+            }
+        },
+        .Err(_) => {
+            s.status_banner = if s.locale_zh {
+                "离线模式：未能连接 ${s.server_origin}（保留本地工作区）"
+            } else {
+                "Offline: could not reach ${s.server_origin}"
+            }
+        },
+    }
+}
+
+pub fn submit_tui_composer(mut s: TuiState, raw_text: str) needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let text = raw_text.trim().clone()
+    if text.is_empty() { return }
+    push_msg_to_active_thread(mut s, "You", text.clone(), "now")
+    s.composer_text = ""
+
+    // Built-in terminal slash commands
+    if text == "/help" {
+        push_msg_to_active_thread(mut s, "System", "命令：/help 帮助 | /status 系统状态 | /sutra 经文开篇 | /clear 清空当前会话", "now")
+        return
+    }
+    if text == "/status" {
+        let p_cnt = fabushi_harness.builtin_provider_presets().len()
+        let w_cnt = fabushi_fworld.builtin_world_catalog().len()
+        push_msg_to_active_thread(mut s, "System", "Fabushi TUI ${fabushi_core.APP_VERSION} · Server=${s.server_origin} · ${p_cnt} Providers · ${w_cnt} 3D Worlds", "now")
+        return
+    }
+    if text == "/sutra" {
+        push_msg_to_active_thread(mut s, "全球法布施", fabushi_harness.sutra_opening_text("diamond", s.locale_zh), "now")
+        return
+    }
+    if text == "/clear" {
+        let did = s.active_dialog_id()
+        for i in 0u64..s.threads.len() {
+            if s.threads[i].dialog_id == did { s.threads[i].messages = [] }
+        }
+        sync_active_messages_cache(mut s)
+        return
+    }
+
+    // Forward to server if authenticated
+    if !s.auth_token.trim().is_empty() {
+        let api = fabushi_client.FabushiApiClient.new(s.server_origin, .Some(s.auth_token.trim().clone()))
+        let _ = try api.send_message(s.active_dialog_id().to_i64(), text.clone(), 0i64)
+    }
+
+    // Live AI reply when chatting with AI Assistant (dialog 1001)
+    if s.active_dialog_id() == 1001u64 {
+        let (pid, base, key, model) = resolve_tui_llm_creds(s)
+        if !key.is_empty() || pid == "ollama" || pid == "lmstudio" {
+            let req = fabushi_harness.LlmRequest {
+                provider_id: pid.clone(),
+                base_url: base,
+                api_key: key,
+                model: model.clone(),
+                system_prompt: "You are Fabushi AI running inside fabushi-tui. Reply concisely.",
+                messages: [fabushi_harness.ChatMessage { role: "user", content: text.clone() }],
+                max_tokens: 512u32,
+                temperature: 0.7,
+            }
+            match try fabushi_harness.invoke_llm_live(req) {
+                .Ok(resp) => push_msg_to_active_thread(mut s, "Fabushi AI (${resp.model})", resp.content, "now"),
+                .Err(e) => push_msg_to_active_thread(mut s, "System", "LLM 调用失败 (${pid}): ${e}", "now"),
+            }
+        } else {
+            push_msg_to_active_thread(
+                mut s,
+                "System",
+                if s.locale_zh {
+                    "尚未配置 ${pid} API Key：请在 ~/.fabushi/config.json 或设置 OPENAI_API_KEY / DEEPSEEK_API_KEY 后重试。"
+                } else {
+                    "No API key configured for ${pid}. Set OPENAI_API_KEY or configure ~/.fabushi/config.json."
+                },
+                "now",
+            )
+        }
     }
 }
 
@@ -109,11 +332,13 @@ pub fn update_tui(mut s: TuiState, msg: TuiMsg) -> tui.Action {
     match msg {
         .SelectTab(t) => {
             s.active_tab = t
+            s.composer_focused = false
             .Redraw
         }
         .SelectDialog(idx) => {
             if idx < s.dialogs.len() {
                 s.selected_dialog_idx = idx
+                sync_active_messages_cache(mut s)
             }
             .Redraw
         }
@@ -136,9 +361,28 @@ pub fn update_tui(mut s: TuiState, msg: TuiMsg) -> tui.Action {
             s.dark_theme = !s.dark_theme
             .Redraw
         }
+        .FocusComposer => {
+            s.active_tab = .Chats
+            s.composer_focused = true
+            s.status_banner = if s.locale_zh { "编辑模式：输入后按 Enter 发送，Esc 退出输入" } else { "Compose mode: Enter to send, Esc to exit" }
+            .Redraw
+        }
+        .SubmitComposer => {
+            let txt = s.composer_text.trim().clone()
+            if !txt.is_empty() {
+                push_msg_to_active_thread(mut s, "You", txt, "now")
+                s.composer_text = ""
+            }
+            s.composer_focused = false
+            .Redraw
+        }
         .SendQuickHello => {
             let reply: str = if s.locale_zh { "你好，法布施！(终端快速发送)" } else { "Hello, Fabushi! (Quick Send)" }
-            s.messages.push(TuiChatMessage { sender: "You", text: reply, ts_label: "now" })
+            push_msg_to_active_thread(mut s, "You", reply, "now")
+            .Redraw
+        }
+        .SyncServer => {
+            s.status_banner = if s.locale_zh { "正在同步 ${s.server_origin}..." } else { "Syncing ${s.server_origin}..." }
             .Redraw
         }
         .CycleAgentMode => {
@@ -157,6 +401,24 @@ pub fn update_tui(mut s: TuiState, msg: TuiMsg) -> tui.Action {
             .Redraw
         }
         .Quit => .Quit
+    }
+}
+
+pub fn update_tui_live(mut s: TuiState, msg: TuiMsg) -> tui.Action
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs }
+{
+    match msg {
+        .SubmitComposer => {
+            let draft = s.composer_text.clone()
+            submit_tui_composer(mut s, draft)
+            s.composer_focused = false
+            .Redraw
+        },
+        .SyncServer => {
+            sync_tui_with_server(mut s)
+            .Redraw
+        },
+        other => update_tui(mut s, other),
     }
 }
 
@@ -180,11 +442,12 @@ pub fn draw_tui(s: TuiState, mut v: tui.View<TuiMsg>) {
             v.button("tab_explore", tab_title(.WorldsAndApps, s.locale_zh), .SelectTab(.WorldsAndApps))
             v.button("tab_status", tab_title(.BillingAndStatus, s.locale_zh), .SelectTab(.BillingAndStatus))
             v.button("btn_mode", if s.locale_zh { "[m]切换模式" } else { "[m]Mode" }, .ToggleSimplePro)
+            v.button("btn_sync", if s.locale_zh { "[r]同步" } else { "[r]Sync" }, .SyncServer)
         }
         v.divider(.{})
         match s.active_tab {
             .Chats => {
-                v.text(if s.locale_zh { "会话列表" } else { "Dialogs" }, .{ bold: true })
+                v.text(if s.locale_zh { "会话列表 ([j/k] 切换)" } else { "Dialogs ([j/k] navigate)" }, .{ bold: true })
                 for i in 0u64..s.dialogs.len() {
                     let d: fabushi_opencode.IndexedDialog = s.dialogs[i].clone()
                     let marker: str = if i == s.selected_dialog_idx { "> " } else { "  " }
@@ -192,10 +455,31 @@ pub fn draw_tui(s: TuiState, mut v: tui.View<TuiMsg>) {
                 }
                 v.divider(.{})
                 v.text(if s.locale_zh { "消息流" } else { "Messages" }, .{ bold: true })
-                for m in s.messages {
+                let msg_count = s.messages.len()
+                let start_idx = if msg_count > 10u64 { msg_count - 10u64 } else { 0u64 }
+                for mi in start_idx..msg_count {
+                    let m = s.messages[mi]
                     v.text("[${m.ts_label}] ${m.sender}: ${m.text}", .{})
                 }
-                v.button("btn_send", if s.locale_zh { "快捷发送问候" } else { "Quick Send Hello" }, .SendQuickHello)
+                v.divider(.{})
+                let display_val = if !s.composer_text.is_empty() {
+                    "${s.composer_text}_"
+                } else if s.composer_focused {
+                    "|"
+                } else if s.locale_zh {
+                    "按 [i] 输入消息或 /help，Enter 发送..."
+                } else {
+                    "Press [i] to type a message or /help, Enter to send..."
+                }
+                v.input_box("composer_input", display_val, tui.InputOptions {
+                    border: .Rounded,
+                    is_placeholder: s.composer_text.is_empty() && !s.composer_focused,
+                })
+                v.row(tui.Box { gap: 1u8 }) { mut v =>
+                    v.button("btn_compose", if s.locale_zh { "[i] 编辑消息" } else { "[i] Compose" }, .FocusComposer)
+                    v.button("btn_submit", if s.locale_zh { "[Enter] 发送" } else { "[Enter] Send" }, .SubmitComposer)
+                    v.button("btn_send", if s.locale_zh { "快捷问候" } else { "Quick Hello" }, .SendQuickHello)
+                }
             }
             .AiWorkbench => {
                 let presets: Vec<fabushi_harness.ProviderPreset> = fabushi_harness.builtin_provider_presets()
@@ -248,12 +532,49 @@ pub fn draw_tui(s: TuiState, mut v: tui.View<TuiMsg>) {
         if s.status_banner.len > 0u64 {
             v.text(s.status_banner, .{ dim: true })
         }
-        v.text(if s.locale_zh { "快捷键: 1-5 切换面板 | m 简洁/专业 | l 中/英 | q 退出" } else { "Keys: 1-5 tabs | m Simple/Pro | l zh/en | q quit" }, .{ dim: true })
+        v.text(if s.locale_zh { "快捷键: 1-5 面板 | i 输入 | Enter 发送 | j/k 切换会话 | r 同步 | m 简洁/专业 | l 中/英 | q 退出" } else { "Keys: 1-5 tabs | i compose | Enter send | j/k dialog | r sync | m Simple/Pro | q quit" }, .{ dim: true })
     }
 }
 
 pub fn handle_tui_key(mut s: TuiState, ev: terminal.Event) -> tui.Action {
+    if s.composer_focused {
+        if ev is .Key { code, mods, kind, .. } {
+            if kind == 2u8 { return .None }
+            if code == 27u32 {
+                s.composer_focused = false
+                return .Redraw
+            }
+            if code == 13u32 || code == 10u32 {
+                return update_tui(mut s, .SubmitComposer)
+            }
+            if code == 8u32 || code == 127u32 {
+                let len = s.composer_text.len()
+                if len > 0u64 {
+                    s.composer_text = s.composer_text[0u64..(len - 1u64)].clone()
+                }
+                return .Redraw
+            }
+            if mods == 0u8 && code >= 32u32 && code < 127u32 {
+                let ch_bytes: Vec<u8> = [code.to_u8()]
+                if (try std.text.from_utf8_slice(ch_bytes.view_of())) is .Ok(ch) {
+                    s.composer_text.push(ch)
+                    return .Redraw
+                }
+            }
+        }
+        return .None
+    }
     if tui.matches_chord(tui.chord('q', 0u8), ev) { return .Quit }
+    if tui.matches_chord(tui.chord('i', 0u8), ev) { return update_tui(mut s, .FocusComposer) }
+    if tui.matches_chord(tui.chord('r', 0u8), ev) { return update_tui(mut s, .SyncServer) }
+    if tui.matches_chord(tui.chord('j', 0u8), ev) {
+        let next = if s.dialogs.len() > 0u64 { (s.selected_dialog_idx + 1u64) % s.dialogs.len() } else { 0u64 }
+        return update_tui(mut s, .SelectDialog(next))
+    }
+    if tui.matches_chord(tui.chord('k', 0u8), ev) {
+        let prev = if s.selected_dialog_idx > 0u64 { s.selected_dialog_idx - 1u64 } else if s.dialogs.len() > 0u64 { s.dialogs.len() - 1u64 } else { 0u64 }
+        return update_tui(mut s, .SelectDialog(prev))
+    }
     if tui.matches_chord(tui.chord('1', 0u8), ev) { return update_tui(mut s, .SelectTab(.Chats)) }
     if tui.matches_chord(tui.chord('2', 0u8), ev) { return update_tui(mut s, .SelectTab(.AiWorkbench)) }
     if tui.matches_chord(tui.chord('3', 0u8), ev) { return update_tui(mut s, .SelectTab(.Tasks)) }
@@ -263,4 +584,21 @@ pub fn handle_tui_key(mut s: TuiState, ev: terminal.Event) -> tui.Action {
     if tui.matches_chord(tui.chord('l', 0u8), ev) { return update_tui(mut s, .ToggleLocale) }
     if tui.matches_chord(tui.chord('t', 0u8), ev) { return update_tui(mut s, .ToggleTheme) }
     .None
+}
+
+pub fn handle_tui_key_live(mut s: TuiState, ev: terminal.Event) -> tui.Action
+    needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs }
+{
+    if s.composer_focused {
+        if ev is .Key { code, kind, .. } {
+            if kind != 2u8 && (code == 13u32 || code == 10u32) {
+                return update_tui_live(mut s, .SubmitComposer)
+            }
+        }
+        return handle_tui_key(mut s, ev)
+    }
+    if tui.matches_chord(tui.chord('r', 0u8), ev) {
+        return update_tui_live(mut s, .SyncServer)
+    }
+    handle_tui_key(mut s, ev)
 }

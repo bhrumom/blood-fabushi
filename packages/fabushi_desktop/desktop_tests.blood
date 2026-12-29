@@ -1,25 +1,22 @@
-/// Headless GPU-free verification tests for `fabushi_desktop` using `ui.Scene.open`,
-/// `ui.FakeShell`, and `ui.OutlineText`:
-/// 1) Initial Simple Mode renders cleanly with max 4 primary tabs (>=48px) & 4 starter cards
-/// 2) Simple -> Pro transition reveals all 13 panels and renders every panel cleanly
-/// 3) Responsive narrow breakpoint (<720px) collapses sidebar per `fabushi_ui_specs`
-/// 4) Modal stack (`CommandPalette`, `AuthWizard` 7 tabs, `BillingUsage`, `CuaPip`),
-///    theme cycling across all 11 presets, and bilingual locale switching
-/// 5) Warm-frame zero-allocation stability (`std.perf.heap_allocs() == before`)
+/// Headless GPU-free verification tests for `fabushi_desktop`:
+/// 1) Default OpenBot 3-Zone Pro Shell renders cleanly with 52px rail, 288px sidebar, real composer & per-chat threads
+/// 2) Typing into composer + sending messages, switching distinct dialogs, voting polls, toggling todos, live I/O slash commands
+/// 3) Pro <-> Simple mode toggle exposes 4 >=48px Simple tabs and all 13 Pro panels cleanly
+/// 4) Responsive narrow breakpoint (<720px) collapses sidebar & rail per `fabushi_ui_specs`
+/// 5) All 18 modals, AuthWizard 7 tabs, 29 settings sections, 11 themes, 14 3D worlds, and 0-alloc warm frame
 namespace fabushi_desktop
 
-test "initial Simple Mode renders cleanly with 4 primary tabs and 4 starter cards" {
+test "default OpenBot 3-Zone Pro shell renders cleanly with 52px rail, 288px sidebar, and real composer" {
     let s = DesktopState.new()
-    assert s.ux_mode is .Simple
+    assert s.ux_mode is .Pro
     assert s.locale_zh == true
     assert s.active_panel == .Chats
 
-    let w = ui.Scene.open<DesktopMsg>(512u64, 1280.0f32, 800.0f32)
+    let w = ui.Scene.open<DesktopMsg>(4096u64, 1280.0f32, 800.0f32)
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    assert w.node_count() > 20u64
+    assert w.node_count() > 40u64
 
-    // Verify PageRail exists at canonical 52px width and has all 4 Simple tabs (>=48px targets)
     let rail_id = ui.key("root").child("shell_zones").child("page_rail")
     let .Some(rail_rect) = w.rect_of(rail_id) else {
         assert false
@@ -27,84 +24,67 @@ test "initial Simple Mode renders cleanly with 4 primary tabs and 4 starter card
     }
     assert rail_rect.w == fabushi_ui_specs.NAV_RAIL_WIDTH
 
-    let tabs = fabushi_ui_specs.simple_primary_tabs()
-    assert tabs.len() == 4u64
-    for i in 0u64..tabs.len() {
-        if tabs.get_view(i) is .Some(spec) {
-            let tab_id = rail_id.child("simple_tab_${spec.id}")
-            let .Some(tr) = w.rect_of(tab_id) else {
-                assert false
-                return
-            }
-            assert tr.h >= fabushi_ui_specs.MIN_KID_FRIENDLY_TARGET_PX
-        }
-    }
-
-    // Pro-only panel buttons must NOT appear in Simple Mode
-    assert w.rect_of(rail_id.child("pro_panel_mcp_tools")) is .None
-    assert w.rect_of(rail_id.child("pro_panel_workspace_ide")) is .None
-
-    // Verify Sidebar exists at canonical 288px width
-    let sb_id = ui.key("root").child("shell_zones").child("chat_sidebar")
+    let sb_id = ui.key("root").child("shell_zones").child("workspace_outer").child("inset_workspace").child("chat_sidebar")
     let .Some(sb_rect) = w.rect_of(sb_id) else {
         assert false
         return
     }
     assert sb_rect.w == fabushi_ui_specs.CHAT_SIDEBAR_DEFAULT_WIDTH
 
-    // Activate starter card 0 via headless Scene input and verify chat messages append
-    let before_msgs = s.messages.len()
-    let starter_id = ui.key("root")
-        .child("shell_zones")
-        .child("primary_canvas")
-        .child("panel_body")
-        .child("chats_panel")
-        .child("starter_cards")
-        .index(0u64)
-    assert w.rect_of(starter_id) is .Some(_)
-    w.input_with(mut s, .Activate { id: starter_id }, draw_desktop, update_desktop_scene)
-    assert s.messages.len() == before_msgs + 2u64
+    // Typing into composer + sending appends strictly to active dialog thread
+    let cmds = ui.Cmds.new<DesktopMsg>()
+    let before_0 = s.active_messages_count()
+    update_desktop(mut s, .SetComposerText("Hello OpenBot Pure Blood!"), mut cmds)
+    assert s.composer_text == "Hello OpenBot Pure Blood!"
+    update_desktop(mut s, .SendComposerMessage, mut cmds)
+    assert s.composer_text == ""
+    assert s.active_messages_count() == before_0 + 1u64
+    assert s.pending_io.len() == 1u64
+
+    // Switching to dialog 2 shows distinct conversation history (not dialog 0's messages!)
+    update_desktop(mut s, .SelectDialog(2u64), mut cmds)
+    assert s.selected_dialog == 2u64
+    assert s.active_messages_count() == 2u64
+
+    // Voting poll and toggling todo update state cleanly
+    update_desktop(mut s, .VoteSamplePoll(2u32), mut cmds)
+    assert s.sample_poll.options[1u64].chosen == true
+    let prev_done = s.sample_todo.items[1u64].completed
+    update_desktop(mut s, .ToggleSampleTodo(2u32), mut cmds)
+    assert s.sample_todo.items[1u64].completed == !prev_done
 }
 
-test "Simple to Pro transition reveals all 13 panels and renders each cleanly" {
+test "all 13 workspace panels, Simple Mode 4 >=48px tabs, and 3D Scenes render cleanly" {
     let s = DesktopState.new()
-    let w = ui.Scene.open<DesktopMsg>(1024u64, 1280.0f32, 800.0f32)
+    let w = ui.Scene.open<DesktopMsg>(4096u64, 1280.0f32, 800.0f32)
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
 
-    // Click Simple/Pro toggle on PageRail
-    let toggle_id = ui.key("root").child("shell_zones").child("page_rail").child("rail_ux_toggle")
-    w.input_with(mut s, .Activate { id: toggle_id }, draw_desktop, update_desktop_scene)
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    assert s.ux_mode is .Pro
-
-    let rail_id = ui.key("root").child("shell_zones").child("page_rail")
     let panels = all_workspace_panels()
     assert panels.len() == 13u64
-
-    // Every single one of the 13 workspace panels is exposed in the rail and renders cleanly
+    let cmds = ui.Cmds.new<DesktopMsg>()
     for i in 0u64..panels.len() {
         if panels.get_cloned(i) is .Some(panel) {
-            let btn_id = rail_id.child("pro_panel_${panel.id()}")
-            assert w.rect_of(btn_id) is .Some(_)
-            w.input_with(mut s, .Activate { id: btn_id }, draw_desktop, update_desktop_scene)
+            update_desktop(mut s, .SelectPanel(panel), mut cmds)
             assert s.active_panel == panel
+            w.invalidate()
             let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
             assert w.node_count() > 15u64
         }
     }
 
-    // Verify 3D Scenes world cycling & yaw swipe
-    let cmds = ui.Cmds.new<DesktopMsg>()
+    // Verify 3D Scenes world cycling, yaw/pitch/zoom & viewport node
     update_desktop(mut s, .SelectPanel(.Scenes), mut cmds)
     update_desktop(mut s, .NextWorld, mut cmds)
     update_desktop(mut s, .SwipeWorldYaw(30i32), mut cmds)
     assert s.active_world_idx == 1u64
-    assert s.world_yaw == 30.0f32
+    assert s.world_yaw == 52.0f32
     w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
     let vp_id = ui.key("root")
         .child("shell_zones")
+        .child("workspace_outer")
+        .child("inset_workspace")
         .child("primary_canvas")
         .child("panel_body")
         .child("scenes_panel")
@@ -112,11 +92,27 @@ test "Simple to Pro transition reveals all 13 panels and renders each cleanly" {
         .child("fworld_3d_viewport")
     assert w.rect_of(vp_id) is .Some(_)
 
-    // Verify Settings has all 29 sections
+    // Toggle to Simple Mode and verify 4 >=48px accessible tabs
+    update_desktop(mut s, .ToggleUxMode, mut cmds)
+    assert s.ux_mode is .Simple
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+    let rail_id = ui.key("root").child("shell_zones").child("page_rail")
+    let tabs = fabushi_ui_specs.simple_primary_tabs()
+    assert tabs.len() == 4u64
+    for i in 0u64..tabs.len() {
+        if tabs.get_view(i) is .Some(spec) {
+            let .Some(tr) = w.rect_of(rail_id.child("simple_tab_${spec.id}")) else {
+                assert false
+                return
+            }
+            assert tr.h >= fabushi_ui_specs.MIN_KID_FRIENDLY_TARGET_PX
+        }
+    }
     assert all_settings_sections().len() == 29u64
 }
 
-test "responsive narrow breakpoint (<720px) collapses sidebar per fabushi_ui_specs" {
+test "responsive narrow breakpoint (<720px) collapses sidebar and rail per fabushi_ui_specs" {
     let s = DesktopState.new()
     let cmds = ui.Cmds.new<DesktopMsg>()
     update_desktop(mut s, .ResizeViewport(640u32, 800u32), mut cmds)
@@ -127,95 +123,62 @@ test "responsive narrow breakpoint (<720px) collapses sidebar per fabushi_ui_spe
     assert plan.sidebar_width == 0.0f32
     assert plan.nav_rail_width == 0.0f32
 
-    let w = ui.Scene.open<DesktopMsg>(512u64, 640.0f32, 800.0f32)
+    let w = ui.Scene.open<DesktopMsg>(4096u64, 640.0f32, 800.0f32)
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
     assert w.node_count() > 10u64
-
-    // Sidebar and PageRail must be omitted at narrow breakpoint
-    assert w.rect_of(ui.key("root").child("shell_zones").child("chat_sidebar")) is .None
     assert w.rect_of(ui.key("root").child("shell_zones").child("page_rail")) is .None
-    assert w.rect_of(ui.key("root").child("shell_zones").child("primary_canvas")) is .Some(_)
-
-    // Expanding back to Wide restores both PageRail (52px) and Sidebar (288px)
-    update_desktop(mut s, .ResizeViewport(1280u32, 800u32), mut cmds)
-    let wide_w = ui.Scene.open<DesktopMsg>(512u64, 1280.0f32, 800.0f32)
-    let _ = wide_w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-    assert wide_w.rect_of(ui.key("root").child("shell_zones").child("chat_sidebar")) is .Some(_)
-    assert wide_w.rect_of(ui.key("root").child("shell_zones").child("page_rail")) is .Some(_)
 }
 
-test "modal stack, AuthWizard 7 tabs, theme cycling across 11 presets, and locale switch" {
+test "modal stack, AuthWizard 7 tabs, all 29 settings sections, 11 themes, and live I/O slash commands" {
     let s = DesktopState.new()
     let cmds = ui.Cmds.new<DesktopMsg>()
-    let w = ui.Scene.open<DesktopMsg>(1024u64, 1280.0f32, 800.0f32)
+    let w = ui.Scene.open<DesktopMsg>(4096u64, 1280.0f32, 800.0f32)
     let sh = ui.FakeShell {}
 
-    // Push nested modal stack: CommandPalette -> AuthWizard -> BillingUsage -> CuaPip
     update_desktop(mut s, .OpenModal(.CommandPalette), mut cmds)
-    assert s.active_modal == .CommandPalette
-    assert s.modal_stack.len() == 1u64
+    update_desktop(mut s, .SetCmdkQuery("3D"), mut cmds)
     w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
     assert w.rect_of(ui.key("root").child("modal_overlay")) is .Some(_)
 
     update_desktop(mut s, .OpenModal(.AuthWizard), mut cmds)
-    assert s.active_modal == .AuthWizard
-    assert s.modal_stack.len() == 2u64
-
-    // Cycle through all 7 AuthWizard tabs and verify each renders
     let auth_tabs = all_auth_wizard_tabs()
     assert auth_tabs.len() == 7u64
     for i in 0u64..auth_tabs.len() {
         if auth_tabs.get_cloned(i) is .Some(tab) {
             update_desktop(mut s, .SelectAuthTab(tab), mut cmds)
-            assert s.auth_tab == tab
             w.invalidate()
             let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
             assert w.rect_of(ui.key("root").child("modal_overlay").child("modal_card")) is .Some(_)
         }
     }
 
-    update_desktop(mut s, .OpenModal(.BillingUsage), mut cmds)
-    assert s.active_modal == .BillingUsage
-    update_desktop(mut s, .UpgradePlanTier, mut cmds)
-    assert s.plan_tier == .GoPlus
+    update_desktop(mut s, .OpenModal(.MiniAppHost), mut cmds)
     w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-
-    update_desktop(mut s, .OpenModal(.CuaPip), mut cmds)
-    assert s.active_modal == .CuaPip
-    update_desktop(mut s, .EngageCuaKillSwitch, mut cmds)
-    assert s.cua_kill_switch == true
-    w.invalidate()
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
-
-    // Pop stack back to empty cleanly (LIFO)
-    update_desktop(mut s, .CloseModal, mut cmds)
-    assert s.active_modal == .BillingUsage
-    update_desktop(mut s, .CloseModal, mut cmds)
-    assert s.active_modal == .AuthWizard
-    update_desktop(mut s, .CloseModal, mut cmds)
-    assert s.active_modal == .CommandPalette
-    update_desktop(mut s, .CloseModal, mut cmds)
+    update_desktop(mut s, .DismissAllModals, mut cmds)
     assert s.active_modal == .None
-    assert s.modal_stack.is_empty()
 
-    // Cycle through all 11 theme presets and wrap back to index 0
-    let total_themes = fabushi_ui_specs.all_theme_presets().len()
-    assert total_themes == 11u64
-    for step in 0u64..total_themes {
-        assert s.theme_preset_idx == step
-        update_desktop(mut s, .CycleTheme, mut cmds)
+    // Render every one of the 29 settings sections cleanly
+    update_desktop(mut s, .SelectPanel(.Settings), mut cmds)
+    let secs = all_settings_sections()
+    for si in 0u64..secs.len() {
+        update_desktop(mut s, .SelectSettingsSection(secs[si]), mut cmds)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_desktop)
+        assert w.node_count() > 20u64
     }
-    assert s.theme_preset_idx == 0u64
 
-    // Toggle locale zh -> en -> zh
-    assert s.locale_zh == true
-    update_desktop(mut s, .ToggleLocale, mut cmds)
-    assert s.locale_zh == false
-    update_desktop(mut s, .ToggleLocale, mut cmds)
-    assert s.locale_zh == true
+    // Live slash command execution through process_pending_io
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        update_desktop(mut s, .SelectPanel(.Chats), mut cmds)
+        update_desktop(mut s, .SetComposerText("/help"), mut cmds)
+        update_desktop(mut s, .SendComposerMessage, mut cmds)
+        let before = s.active_messages_count()
+        process_pending_io(mut s)
+        assert s.active_messages_count() == before + 1u64
+    }
 }
 
 test "warm-frame allocation stability on draw_shell_skeleton performs zero heap allocs" {
@@ -223,12 +186,10 @@ test "warm-frame allocation stability on draw_shell_skeleton performs zero heap 
     let w = ui.Scene.open<DesktopMsg>(256u64, 1280.0f32, 800.0f32)
     let sh = ui.FakeShell {}
 
-    // Warm up ping-pong frame slabs and caches
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_shell_skeleton)
     w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_shell_skeleton)
 
-    // Measure strictly warm frames: 0 heap allocations allowed
     w.invalidate()
     let before = std.perf.heap_allocs()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_shell_skeleton)

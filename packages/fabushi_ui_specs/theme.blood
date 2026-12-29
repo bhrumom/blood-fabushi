@@ -201,7 +201,38 @@ pub struct ThemePreset {
     pub tokens: ThemeTokens,
 }
 
+/// Canonical OpenBot Inset-Card visual tokens from `gpui-fabushi` (`383a35d2`).
+pub const OPENBOT_INSET_RADIUS_PX: f32 = 14.0
+pub const OPENBOT_BUBBLE_RADIUS_PX: f32 = 22.0
+pub const OPENBOT_BUBBLE_GROUPED_RADIUS_PX: f32 = 6.0
+pub const OPENBOT_COMPOSER_HEIGHT_PX: f32 = 48.0
+pub const OPENBOT_UNREAD_PLUM_BG_HEX: u32 = 0x705083u32
+pub const OPENBOT_UNREAD_PLUM_FG_HEX: u32 = 0xF6EFE2u32
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AccentSwatch {
+    pub id: str,
+    pub name_zh: str,
+    pub name_en: str,
+    pub color: RgbaColor,
+}
+
+/// Returns all 8 canonical accent swatches matching `gpui-fabushi`.
+pub fn all_accent_swatches() -> Vec<AccentSwatch> {
+    [
+        AccentSwatch { id: "blue", name_zh: "湛蓝", name_en: "Blue", color: RgbaColor.from_hex_u32(0x007CF7u32) },
+        AccentSwatch { id: "indigo", name_zh: "靛蓝", name_en: "Indigo", color: RgbaColor.from_hex_u32(0x5E5CE6u32) },
+        AccentSwatch { id: "purple", name_zh: "紫韵", name_en: "Purple", color: RgbaColor.from_hex_u32(0xBF5AF2u32) },
+        AccentSwatch { id: "pink", name_zh: "绯红", name_en: "Pink", color: RgbaColor.from_hex_u32(0xFF375Fu32) },
+        AccentSwatch { id: "orange", name_zh: "暖橙", name_en: "Orange", color: RgbaColor.from_hex_u32(0xFF9F0Au32) },
+        AccentSwatch { id: "green", name_zh: "青翠", name_en: "Green", color: RgbaColor.from_hex_u32(0x30D158u32) },
+        AccentSwatch { id: "teal", name_zh: "晴青", name_en: "Teal", color: RgbaColor.from_hex_u32(0x32ADE6u32) },
+        AccentSwatch { id: "plum", name_zh: "梅紫", name_en: "Plum", color: RgbaColor.from_hex_u32(0x705083u32) },
+    ]
+}
+
 /// Returns all 11 canonical named Fabushi theme presets.
+/// `Fabushi Dark` and `Fabushi Light` match `gpui-fabushi`'s exact OpenBot monochrome chrome.
 pub fn all_theme_presets() -> Vec<ThemePreset> {
     [
         ThemePreset {
@@ -211,18 +242,18 @@ pub fn all_theme_presets() -> Vec<ThemePreset> {
             is_dark: true,
             is_high_contrast: false,
             tokens: ThemeTokens {
-                bg: RgbaColor.from_hex_u32(0x0F1419u32),
-                surface: RgbaColor.from_hex_u32(0x17212Bu32),
-                surface_elevated: RgbaColor.from_hex_u32(0x202B36u32),
-                border: RgbaColor.from_hex_u32(0x2B3947u32),
-                text: RgbaColor.from_hex_u32(0xF5F7FAu32),
-                text_muted: RgbaColor.from_hex_u32(0x8E9FADu32),
-                accent: RgbaColor.from_hex_u32(0x4EA4F6u32),
-                bubble_out: RgbaColor.from_hex_u32(0x2B5278u32),
-                bubble_in: RgbaColor.from_hex_u32(0x182533u32),
-                danger: RgbaColor.from_hex_u32(0xF26363u32),
-                success: RgbaColor.from_hex_u32(0x4CC38Au32),
-                warning: RgbaColor.from_hex_u32(0xF5B74Fu32),
+                bg: RgbaColor.from_hex_u32(0x181819u32),
+                surface: RgbaColor.from_hex_u32(0x1E1E1Fu32),
+                surface_elevated: RgbaColor.from_hex_u32(0x252527u32),
+                border: RgbaColor.from_hex_u32(0x2C2C2Eu32),
+                text: RgbaColor.from_hex_u32(0xFFFFFFu32),
+                text_muted: RgbaColor.from_hex_u32(0x979797u32),
+                accent: RgbaColor.from_hex_u32(0x007CF7u32),
+                bubble_out: RgbaColor.from_hex_u32(0x0066D6u32),
+                bubble_in: RgbaColor.from_hex_u32(0x242426u32),
+                danger: RgbaColor.from_hex_u32(0xFD2F3Bu32),
+                success: RgbaColor.from_hex_u32(0x31CF76u32),
+                warning: RgbaColor.from_hex_u32(0xFF9412u32),
             },
         },
         ThemePreset {
@@ -232,18 +263,18 @@ pub fn all_theme_presets() -> Vec<ThemePreset> {
             is_dark: false,
             is_high_contrast: false,
             tokens: ThemeTokens {
-                bg: RgbaColor.from_hex_u32(0xFFFFFFu32),
-                surface: RgbaColor.from_hex_u32(0xF4F6F8u32),
-                surface_elevated: RgbaColor.from_hex_u32(0xEAEFF4u32),
-                border: RgbaColor.from_hex_u32(0xD8E0E8u32),
-                text: RgbaColor.from_hex_u32(0x161B22u32),
-                text_muted: RgbaColor.from_hex_u32(0x576574u32),
-                accent: RgbaColor.from_hex_u32(0x257AD9u32),
-                bubble_out: RgbaColor.from_hex_u32(0xDFF0FFu32),
-                bubble_in: RgbaColor.from_hex_u32(0xF1F4F8u32),
-                danger: RgbaColor.from_hex_u32(0xD9383Au32),
-                success: RgbaColor.from_hex_u32(0x1F8A5Bu32),
-                warning: RgbaColor.from_hex_u32(0xB86E00u32),
+                bg: RgbaColor.from_hex_u32(0xF3F3F5u32),
+                surface: RgbaColor.from_hex_u32(0xF5F5F6u32),
+                surface_elevated: RgbaColor.from_hex_u32(0xFFFFFFu32),
+                border: RgbaColor.from_hex_u32(0xE4E4E8u32),
+                text: RgbaColor.from_hex_u32(0x141414u32),
+                text_muted: RgbaColor.from_hex_u32(0x6B6B70u32),
+                accent: RgbaColor.from_hex_u32(0x007CF7u32),
+                bubble_out: RgbaColor.from_hex_u32(0x0066D6u32),
+                bubble_in: RgbaColor.from_hex_u32(0xE9E9EBu32),
+                danger: RgbaColor.from_hex_u32(0xE8222Du32),
+                success: RgbaColor.from_hex_u32(0x1FA85Au32),
+                warning: RgbaColor.from_hex_u32(0xD47800u32),
             },
         },
         ThemePreset {

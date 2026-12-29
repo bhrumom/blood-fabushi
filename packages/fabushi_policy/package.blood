@@ -2,7 +2,7 @@
 /// anti-detection fingerprint policy, and random-nonce BrowserHostFacts fencing (`caps: []`).
 Package {
     name: "fabushi_policy"
-    version: "4.0.0-beta.1"
+    version: "4.0.0-beta.2"
     src: "."
     caps: []
     deps: [

@@ -1,15 +1,17 @@
 /// Unified `http.Exchange` layer providing HTTP/1.1 catch-all routing, SSE event streams,
-/// and real RFC 6455 WebSocket upgrade (`GET /api/v1/ws`, `GET /api/v1/bots/ws`) via
-/// `Outcome.Upgrade` + `Exchange.on_upgrade` + `http.Duplex` + `http.ws_decode_frame`/`ws_encode_frame`.
+/// real RFC 6455 WebSocket upgrade (`GET /api/v1/ws`, `GET /api/v1/bots/ws`) with live
+/// server-push broadcast fan-out, and interactive Flagship 全球法布施 (`com.fabushi.global-dharma`) MiniApp Host.
 namespace fabushi_server
 
 pub service ServerStore {
     fn handle_http(req: http.Request) -> http.Response;
     fn record_ws_upgrade();
     fn current_pts_val() -> i64;
+    fn current_ws_seq() -> i64;
+    fn poll_ws_events(after_seq: i64) -> (i64, Vec<str>);
 }
 
-pub layer LiveServerStore(st: std.sync.Mutex<ServerState>): ServerStore needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub layer LiveServerStore(st: std.sync.Mutex<ServerState>): ServerStore needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, http.Client } {
     fn handle_http(req: http.Request) -> http.Response {
         std.sync.Mutex.with<ServerState, http.Response>(st, |mut s: ServerState| -> http.Response {
             dispatch_http_request(mut s, req)
@@ -27,6 +29,18 @@ pub layer LiveServerStore(st: std.sync.Mutex<ServerState>): ServerStore needs { 
             match try s.db.current_pts() { .Ok(v) => v, .Err(_) => 0i64 }
         })
     }
+
+    fn current_ws_seq() -> i64 {
+        std.sync.Mutex.with<ServerState, i64>(st, |mut s: ServerState| -> i64 {
+            s.ws_seq
+        })
+    }
+
+    fn poll_ws_events(after_seq: i64) -> (i64, Vec<str>) {
+        std.sync.Mutex.with<ServerState, (i64, Vec<str>)>(st, |mut s: ServerState| -> (i64, Vec<str>) {
+            s.ws_events_since(after_seq)
+        })
+    }
 }
 
 priv fn add_hdr_or(move head: http.ResponseHead, name: str, val: str) -> http.ResponseHead {
@@ -36,19 +50,29 @@ priv fn add_hdr_or(move head: http.ResponseHead, name: str, val: str) -> http.Re
     }
 }
 
-/// Handle one upgraded RFC 6455 WebSocket connection over `http.Duplex`.
-/// Sends an initial JSON welcome/PTS frame, uses `std.sys.Poll` (`epoll`/`kqueue`) when
-/// the non-blocking socket reports `.Blocked`, decodes complete RFC 6455 frames (Ping -> Pong,
-/// Text JSON `WsClientFrame` -> `WsServerFrame` Pong/Ack), and exits cleanly on Close/EOF/idle timeout.
-priv fn drive_ws_duplex(move d: http.Duplex, current_pts: i64) needs { std.sys.Net, std.sys.Poll } {
-    let welcome: str = "{\"type\":\"sync_ready\",\"brand\":\"${fabushi_core.BRAND_NAME}\",\"version\":\"${fabushi_core.APP_VERSION}\",\"pts\":${current_pts}}"
-    let w_bytes: Vec<u8> = std.bytes.of_str(welcome)
-    let greeting: std.bytes.Bytes = http.ws_encode_frame(true, 1u8, w_bytes.view_of(), Option.None)
-    let (d1, _): (http.Duplex, http.DuplexFlow) = http.Duplex.write(move d, greeting.view_of())
-    let (d2, _): (http.Duplex, http.DuplexFlush) = http.Duplex.flush(move d1)
+priv fn ws_send_text(move d: http.Duplex, txt: str) -> (http.Duplex, bool) needs { std.sys.Net } {
+    let bytes: Vec<u8> = std.bytes.of_str(txt)
+    let frame: std.bytes.Bytes = http.ws_encode_frame(true, 1u8, bytes.view_of(), Option.None)
+    let (d1, wflow): (http.Duplex, http.DuplexFlow) = http.Duplex.write(move d, frame.view_of())
+    if wflow is .Ended || wflow is .Failed { .. } {
+        return (move d1, false)
+    }
+    let (d2, fflow): (http.Duplex, http.DuplexFlush) = http.Duplex.flush(move d1)
+    let ok = !(fflow is .Failed { .. })
+    (move d2, ok)
+}
+
+/// Handle one upgraded RFC 6455 WebSocket connection over `http.Duplex` with live server-push fan-out.
+priv fn drive_ws_duplex(move d: http.Duplex, initial_pts: i64, initial_seq: i64) needs { ServerStore, std.sys.Net, std.sys.Poll } {
+    let welcome: str = "{\"type\":\"sync_ready\",\"brand\":\"${fabushi_core.BRAND_NAME}\",\"version\":\"${fabushi_core.APP_VERSION}\",\"pts\":${initial_pts}}"
+    let (d0, ok0) = ws_send_text(move d, welcome)
+    if !ok0 {
+        http.Duplex.close(move d0)
+        return
+    }
 
     let rx: std.bytes.Bytes = std.bytes.Bytes.new()
-    let cur: http.Duplex = move d2
+    let cur: http.Duplex = move d0
     let sock_fd: i32 = http.Duplex.fd(cur)
     let poller: std.sys.Poller = match try std.sys.Poll.open() {
         .Ok(p) => p
@@ -65,9 +89,23 @@ priv fn drive_ws_duplex(move d: http.Duplex, current_pts: i64) needs { std.sys.N
     }
 
     let open: bool = true
-    let turns: u64 = 0u64
-    while open && turns < 256u64 {
-        turns += 1u64
+    let last_seq: i64 = initial_seq
+    let idle_ticks: u64 = 0u64
+    while open {
+        // Push any newly broadcast server events immediately
+        let (new_seq, pending) = ServerStore.poll_ws_events(last_seq)
+        last_seq = new_seq
+        for i in 0u64..pending.len() {
+            let (d_next, sent_ok) = ws_send_text(move cur, pending[i])
+            cur = move d_next
+            if !sent_ok {
+                open = false
+                break
+            }
+            idle_ticks = 0u64
+        }
+        if !open { break }
+
         let (next_d, flow): (http.Duplex, http.DuplexFlow) = http.Duplex.read(move cur, mut rx, 65_536u64)
         cur = move next_d
         if flow is .Ended || flow is .Failed { .. } {
@@ -75,17 +113,24 @@ priv fn drive_ws_duplex(move d: http.Duplex, current_pts: i64) needs { std.sys.N
         } else if flow is .Blocked {
             if registered {
                 ready_events.clear()
-                let n_ready: u64 = match try std.sys.Poll.wait(mut poller, mut ready_events, Option.Some(30_000_000_000u64)) {
+                let n_ready: u64 = match try std.sys.Poll.wait(mut poller, mut ready_events, Option.Some(250_000_000u64)) {
                     .Ok(n) => n
                     .Err(_) => 0u64
                 }
                 if n_ready == 0u64 {
-                    open = false
+                    idle_ticks += 1u64
+                    // 1200 * 250ms = 5 minutes idle timeout without traffic or heartbeat
+                    if idle_ticks >= 1200u64 {
+                        open = false
+                    }
+                } else {
+                    idle_ticks = 0u64
                 }
             } else {
                 open = false
             }
         } else {
+            idle_ticks = 0u64
             let draining: bool = rx.len() > 0u64
             while open && draining && rx.len() > 0u64 {
                 let dec: http.WsDecoded = http.ws_decode_frame(rx.view_of(), 65_536u64)
@@ -113,16 +158,19 @@ priv fn drive_ws_duplex(move d: http.Duplex, current_pts: i64) needs { std.sys.N
                             cur = move df
                         } else if frame.opcode == 1u8 {
                             let txt: str = std.text.from_utf8_slice(frame.payload.view_of()) ?? ""
+                            let cur_pts = ServerStore.current_pts_val()
                             let reply_txt: str = if txt.contains("ping") {
-                                "{\"type\":\"pong\",\"pts\":${current_pts}}"
+                                "{\"type\":\"pong\",\"pts\":${cur_pts}}"
+                            } else if txt.contains("subscribe") {
+                                "{\"type\":\"subscribed\",\"pts\":${cur_pts}}"
+                            } else if txt.contains("typing") {
+                                "{\"type\":\"typing_ack\",\"pts\":${cur_pts}}"
                             } else {
-                                "{\"type\":\"ack\",\"pts\":${current_pts},\"echo_len\":${txt.len}}"
+                                "{\"type\":\"ack\",\"pts\":${cur_pts},\"echo_len\":${txt.len}}"
                             }
-                            let r_bytes: Vec<u8> = std.bytes.of_str(reply_txt)
-                            let out_f: std.bytes.Bytes = http.ws_encode_frame(true, 1u8, r_bytes.view_of(), Option.None)
-                            let (dw, _): (http.Duplex, http.DuplexFlow) = http.Duplex.write(move cur, out_f.view_of())
-                            let (df, _): (http.Duplex, http.DuplexFlush) = http.Duplex.flush(move dw)
-                            cur = move df
+                            let (d_out, ok_out) = ws_send_text(move cur, reply_txt)
+                            cur = move d_out
+                            if !ok_out { open = false }
                         }
                     }
                     .Incomplete => {
@@ -181,7 +229,8 @@ pub layer FabushiExchange: http.Exchange needs { ServerStore, std.sys.Net, std.s
     fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
         let duplex: http.Duplex = http.Duplex.from_detached(move detached)
         let pts: i64 = ServerStore.current_pts_val()
-        drive_ws_duplex(move duplex, pts)
+        let seq: i64 = ServerStore.current_ws_seq()
+        drive_ws_duplex(move duplex, pts, seq)
         Option.None
     }
 
@@ -191,8 +240,12 @@ pub layer FabushiExchange: http.Exchange needs { ServerStore, std.sys.Net, std.s
     }
 }
 
+priv fn flagship_dharma_html() -> str {
+    "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>全球法布施 · Global Dharma</title><style>body{margin:0;background:#141416;color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}header{background:#181819;border-bottom:1px solid #2c2c2e;padding:18px 28px;display:flex;justify-content:space-between;align-items:center}h1{margin:0;font-size:20px;color:#f5c26b}main{max-width:1040px;margin:24px auto;padding:0 20px;display:grid;grid-template-columns:280px 1fr;gap:20px}.card{background:#1e1e1f;border:1px solid #2c2c2e;border-radius:14px;padding:18px}.item{padding:10px 12px;border-radius:10px;cursor:pointer;margin-bottom:6px;background:#252527}.item:hover{background:#2f2f34}.badge{font-size:12px;color:#979797}#reader{white-space:pre-wrap;line-height:1.85;font-size:16px;color:#ececf0;margin-top:12px}.btn{background:#007cf7;color:#fff;border:none;border-radius:10px;padding:8px 14px;cursor:pointer;font-weight:600}</style></head><body><header><h1>🪷 全球法布施 · Global Dharma</h1><div><button class=\"btn\" onclick=\"addMerit()\">回向祈福 +1 (<span id=\"merit\">0</span>)</button></div></header><main><section class=\"card\"><h3>八部经典经文</h3><div id=\"sutras\"></div><h3 style=\"margin-top:18px\">全球共修广播</h3><div id=\"broadcasts\"></div></section><section class=\"card\"><h2 id=\"title\">金刚般若波罗蜜经</h2><div class=\"badge\" id=\"meta\">点击左侧经文即可在线诵读与共修</div><div id=\"reader\">加载经文中...</div></section></main><script>let m=Number(localStorage.getItem('fabushi_merit')||'0');document.getElementById('merit').textContent=m;function addMerit(){m++;localStorage.setItem('fabushi_merit',String(m));document.getElementById('merit').textContent=m;}async function loadSutra(id,title){document.getElementById('title').textContent=title;const r=await fetch('/api/v1/dharma/sutras/'+encodeURIComponent(id));const d=await r.json();document.getElementById('meta').textContent='卷次: '+d.chapters+' 章 · 语言: 简体中文 / English';document.getElementById('reader').textContent=d.opening_zh+'\\n\\n--- English ---\\n'+d.opening_en;}async function boot(){const s=await(await fetch('/api/v1/dharma/sutras')).json();const sc=document.getElementById('sutras');s.forEach((x,i)=>{const el=document.createElement('div');el.className='item';el.innerHTML='<strong>'+x.title_zh+'</strong><div class=\"badge\">'+x.title_en+'</div>';el.onclick=()=>loadSutra(x.id,x.title_zh);sc.appendChild(el);if(i===0)loadSutra(x.id,x.title_zh);});const b=await(await fetch('/api/v1/dharma/broadcasts')).json();const bc=document.getElementById('broadcasts');b.forEach(x=>{const el=document.createElement('div');el.className='item';el.innerHTML='<strong>'+x.name+'</strong><div class=\"badge\">'+x.schedule_hint+'</div>';bc.appendChild(el);});}boot();</script></body></html>"
+}
+
 /// Standalone MiniApp Server `http.App` serving Flagship 全球法布施 (`com.fabushi.global-dharma`)
-/// and `.fapp` manifests with strict CSP sandbox headers.
+/// and `.fapp` manifests with canonical dot-notation capabilities and strict CSP headers.
 pub layer MiniAppServerApp: http.App {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/health", 1u32)?
@@ -200,17 +253,17 @@ pub layer MiniAppServerApp: http.App {
         b.add(http.Method.Get, "/manifest.json", 3u32)?
         b.add(http.Method.Get, "/api/v1/dharma/sutras", 4u32)?
         b.add(http.Method.Get, "/api/v1/dharma/broadcasts", 5u32)?
+        b.add(http.Method.Get, "/api/v1/dharma/sutras/*id", 6u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(ans) { return ans }
-        let csp: str = "default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'self'"
+        let csp: str = "default-src 'self'; style-src 'unsafe-inline' 'self'; script-src 'unsafe-inline' 'self'; object-src 'none'; frame-ancestors 'self'"
         match req.route_id() {
             1u32 => http.Response.text(200u16, "{\"ok\":true,\"service\":\"fabushi-miniapp-server\",\"app\":\"com.fabushi.global-dharma\",\"version\":\"${fabushi_core.APP_VERSION}\"}")
                 .with_content_type("application/json"),
-            2u32 => http.Response.text(200u16,
-                "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>全球法布施 · Global Dharma</title></head><body><h1>全球法布施 (com.fabushi.global-dharma)</h1><p>Blood-Fabushi ${fabushi_core.APP_VERSION} Pure-Blood MiniApp Host — 8部经典 · 4组全球共修广播</p></body></html>"
-            ).with_content_type("text/html; charset=utf-8")
+            2u32 => http.Response.text(200u16, flagship_dharma_html())
+                .with_content_type("text/html; charset=utf-8")
                 .with_header("Content-Security-Policy", csp)
                 .with_header("X-Content-Type-Options", "nosniff"),
             3u32 => http.Response.json(200u16, fabushi_harness.FabushiAppManifestV1 {
@@ -218,12 +271,26 @@ pub layer MiniAppServerApp: http.App {
                 slug: "global-dharma",
                 name: "全球法布施 (Global Dharma)",
                 version: fabushi_core.APP_VERSION,
-                capabilities: ["ui:theme", "audio:play", "storage:local", "im:share"],
+                capabilities: ["storage.local", "media.audio", "ui.toast", "chat.sendMessage"],
             }).with_header("Content-Security-Policy", csp),
             4u32 => http.Response.json(200u16, fabushi_harness.flagship_dharma_sutras())
                 .with_header("Content-Security-Policy", csp),
             5u32 => http.Response.json(200u16, fabushi_harness.flagship_broadcast_presets())
                 .with_header("Content-Security-Policy", csp),
+            6u32 => {
+                let raw_path = std.text.from_utf8_slice(req.path()) ?? ""
+                let sid = if raw_path.len() > 22u64 { raw_path[22u64..raw_path.len()].clone() } else { "diamond" }
+                let sutras = fabushi_harness.flagship_dharma_sutras()
+                let chapters: u32 = 1u32
+                for i in 0u64..sutras.len() {
+                    if sutras[i].id == sid { chapters = sutras[i].chapters }
+                }
+                let zh = fabushi_harness.sutra_opening_text(sid, true)
+                let en = fabushi_harness.sutra_opening_text(sid, false)
+                http.Response.text(200u16, "{\"id\":\"${json_escape(sid)}\",\"chapters\":$chapters,\"opening_zh\":\"${json_escape(zh)}\",\"opening_en\":\"${json_escape(en)}\"}")
+                    .with_content_type("application/json")
+                    .with_header("Content-Security-Policy", csp)
+            },
             _ => http.Response.error_json(404u16, "not_found", "Unknown MiniApp endpoint"),
         }
     }

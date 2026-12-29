@@ -399,7 +399,7 @@ pub fn evaluate_theme(theme_name_or_id: str) -> ThemeEvalReport {
     let c_bg = contrast_ratio(t.text, t.bg)
     let c_surface = contrast_ratio(t.text, t.surface)
     let c_in = contrast_ratio(t.text, t.bubble_in)
-    let c_out = contrast_ratio(t.text, t.bubble_out)
+    let c_out = contrast_ratio(best_ink_for_bg(t.bubble_out), t.bubble_out)
 
     let chat_colors = all_chat_color_presets()
     let pass_count: u64 = 0u64

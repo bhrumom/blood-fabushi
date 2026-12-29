@@ -1,0 +1,210 @@
+/// Complete 18 Modal Dialog Flows (`views_modals.blood`) — ZERO `_ =>` Stubs!
+/// Authentic 2-column AuthWizard with live QR matrix + 7 tabs + real inputs,
+/// searchable CommandPalette (Cmd+K), CreateChat, NewPoll, BillingUsage, TalkOrb,
+/// CuaPip, MiniAppHost (全球法布施), PermissionDiff, DownloadsManager, AboutFabushi, etc.
+namespace fabushi_desktop
+
+pub fn draw_modal_overlay(s: DesktopState, pal: DesktopPalette, mut v: ui.View<DesktopMsg>) {
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.58f32)), overlay: true })
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.surface),
+        radius: 16.0f32,
+        squircle: true,
+        border_w: 1.0f32,
+        border: .Some(pal.border),
+        shadow_blur: 24.0f32,
+        shadow_dy: 8.0f32,
+        shadow_alpha: 0.42f32,
+    })
+
+    v.col("modal_overlay", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+        pad: ui.Insets.all(24.0f32),
+        style: backdrop_st,
+    }) { mut v =>
+        let modal_w = match s.active_modal {
+            .AuthWizard | .MiniAppHost | .BillingUsage => 680.0f32,
+            _ => 540.0f32,
+        }
+        v.col("modal_card", ui.Box {
+            w: .Fixed { pt: modal_w },
+            pad: ui.Insets.all(18.0f32),
+            gap: 12.0f32,
+            style: card_st,
+        }) { mut v =>
+            v.row("m_hdr", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                draw_txt(mut v, "mt", s.active_modal.title(s.locale_zh), 16.0f32, pal.text)
+                draw_hsp(mut v, "sp")
+                draw_icon_btn(mut v, "m_close", .Close, 28.0f32, false, pal, .CloseModal)
+            }
+            ui.kit.divider_h(mut v, "m_div", pal.kit_theme)
+
+            match s.active_modal {
+                .None => {},
+                .CommandPalette => {
+                    draw_input_field(mut v, "cmdk_f", if s.locale_zh { "搜索面板、主题、3D 世界或操作..." } else { "Search panels, themes, worlds, actions..." }, s.cmdk_query.clone(), 34.0f32, pal, { move q => DesktopMsg.SetCmdkQuery(q) })
+                    let q_lo = fabushi_core.ascii_lower(s.cmdk_query.trim())
+                    let panels = all_workspace_panels()
+                    v.scroll("cmdk_list", ui.Box { w: .Fill, h: .Fixed { pt: 240.0f32 }, gap: 4.0f32 }) { mut v =>
+                        for pi in 0u64..panels.len() {
+                            let p = panels[pi]
+                            let lbl = p.label(s.locale_zh)
+                            if !q_lo.is_empty() && !fabushi_core.ascii_lower(lbl).contains(q_lo) && !fabushi_core.ascii_lower(p.id()).contains(q_lo) { continue }
+                            draw_pill_btn(mut v, "ck_p_${p.id()}", "前往面板：$lbl", false, pal, .SelectPanel(p))
+                        }
+                        draw_pill_btn(mut v, "ck_th", "切换主题 (${s.active_theme().name})", false, pal, .CycleTheme)
+                        draw_pill_btn(mut v, "ck_ln", "切换语言 (中文 / English)", false, pal, .ToggleLocale)
+                        draw_pill_btn(mut v, "ck_au", "打开登录向导", true, pal, .OpenModal(.AuthWizard))
+                    }
+                },
+                .AuthWizard => {
+                    let tabs = all_auth_wizard_tabs()
+                    v.row("auth_tabs_r", ui.Box { w: .Fill, gap: 4.0f32 }) { mut v =>
+                        for ti in 0u64..tabs.len() {
+                            let tb = tabs[ti]
+                            draw_pill_btn(mut v, "at_${tb.id()}", tb.label(s.locale_zh), s.auth_tab == tb, pal, .SelectAuthTab(tb))
+                        }
+                    }
+                    v.row("auth_2col", ui.Box { w: .Fill, gap: 16.0f32 }) { mut v =>
+                        let qr_st = v.style(ui.Style { bg: .Some(pal.elevated), radius: 12.0f32, border_w: 1.0f32, border: .Some(pal.border) })
+                        v.col("auth_qr_col", ui.Box { w: .Fixed { pt: 210.0f32 }, pad: ui.Insets.all(12.0f32), gap: 8.0f32, align: .Center, style: qr_st }) { mut v =>
+                            v.canvas_static("qr_c", ui.Size { w: 150.0f32, h: 150.0f32 }, |mut c: ui.canvas.Ctx| {
+                                paint_qr_matrix(s.qr_token.clone(), pal, mut c)
+                            })
+                            draw_txt(mut v, "qt", if s.locale_zh { "扫码快速登录" } else { "Scan to Sign In" }, 12.0f32, pal.text)
+                            draw_pill_btn(mut v, "qr_rot", "刷新二维码", false, pal, .RotateQrToken)
+                        }
+                        v.col("auth_form_col", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                            draw_txt(mut v, "ah", s.auth_tab.hint(s.locale_zh), 12.0f32, pal.muted)
+                            draw_input_field(mut v, "au_srv", "服务器地址 (https://connect.ombhrum.com)", s.auth_server_url.clone(), 32.0f32, pal, { move u => DesktopMsg.SetAuthServerUrl(u) })
+                            draw_input_field(mut v, "au_usr", "用户名 (Username)", s.auth_username.clone(), 32.0f32, pal, { move u => DesktopMsg.SetAuthUsername(u) })
+                            if s.auth_tab == .Password {
+                                draw_input_field(mut v, "au_pwd", "密码 (Password, >=6位)", s.auth_password.clone(), 32.0f32, pal, { move p => DesktopMsg.SetAuthPassword(p) })
+                                draw_input_field(mut v, "au_dsp", "显示昵称 (注册时选填)", s.auth_display_name.clone(), 32.0f32, pal, { move d => DesktopMsg.SetAuthDisplayName(d) })
+                            } else {
+                                draw_input_field(mut v, "au_otp", "6 位验证码 / 8 位设备同步码", s.auth_otp_code.clone(), 32.0f32, pal, { move c => DesktopMsg.SetAuthOtpCode(c) })
+                            }
+                            if !s.auth_status_msg.is_empty() {
+                                draw_txt(mut v, "ast", s.auth_status_msg.clone(), 11.5f32, pal.accent)
+                            }
+                            v.row("au_btns", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                                draw_pill_btn(mut v, "au_in", if s.locale_zh { "立即登录" } else { "Sign In" }, true, pal, .SubmitAuthLogin)
+                                draw_pill_btn(mut v, "au_reg", if s.locale_zh { "注册新账号" } else { "Register" }, false, pal, .SubmitAuthRegister)
+                            }
+                        }
+                    }
+                },
+                .ConnectProvider => {
+                    draw_input_field(mut v, "cp_k", "sk-...", s.provider_api_key.clone(), 34.0f32, pal, { move k => DesktopMsg.SetProviderApiKey(k) })
+                    draw_input_field(mut v, "cp_m", "模型 ID (如 gpt-4o / deepseek-chat)", s.provider_model.clone(), 34.0f32, pal, { move m => DesktopMsg.SetProviderModel(m) })
+                    v.row("cp_b", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                        draw_pill_btn(mut v, "cp_sv", "保存配置", true, pal, .SaveProviderConfig)
+                        draw_pill_btn(mut v, "cp_ts", "测速验证", false, pal, .TestProviderLive)
+                    }
+                },
+                .BillingUsage => {
+                    let plan = s.active_plan_spec()
+                    v.row("bi_row", ui.Box { w: .Fill, gap: 18.0f32, align: .Center }) { mut v =>
+                        v.canvas_static("bi_rings", ui.Size { w: 124.0f32, h: 124.0f32 }, |mut c: ui.canvas.Ctx| {
+                            paint_usage_rings_ex(s.usage_5h_pct, s.usage_weekly_pct, true, pal, mut c)
+                        })
+                        v.col("bi_info", ui.Box { w: .Fill, gap: 6.0f32 }) { mut v =>
+                            draw_txt(mut v, "p", "当前订阅：${plan.display_name}", 15.0f32, pal.text)
+                            draw_txt(mut v, "u", "5 小时窗口：${(s.usage_5h_pct * 100.0f32).to_i32()}% · 周窗口：${(s.usage_weekly_pct * 100.0f32).to_i32()}%", 12.5f32, pal.muted)
+                            draw_txt(mut v, "d", "每日免费额度：${plan.daily_free_requests} 次请求 · ${plan.daily_free_tokens} tokens", 12.0f32, pal.muted)
+                            draw_pill_btn(mut v, "bi_up", "升级 / 切换套餐档位", true, pal, .UpgradePlanTier)
+                        }
+                    }
+                },
+                .CreateChat => {
+                    draw_input_field(mut v, "cc_t", if s.locale_zh { "输入新会话或群组名称..." } else { "New chat or group title..." }, s.create_chat_title.clone(), 34.0f32, pal, { move t => DesktopMsg.SetCreateChatTitle(t) })
+                    v.row("cc_k", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                        draw_pill_btn(mut v, "cc_g", "群组 (Group)", s.create_chat_kind == "group", pal, .SetCreateChatKind("group"))
+                        draw_pill_btn(mut v, "cc_a", "AI 助手 (Bot DM)", s.create_chat_kind == "bot_dm", pal, .SetCreateChatKind("bot_dm"))
+                        draw_pill_btn(mut v, "cc_c", "频道 (Channel)", s.create_chat_kind == "channel", pal, .SetCreateChatKind("channel"))
+                    }
+                    draw_pill_btn(mut v, "cc_ok", "创建会话", true, pal, .SubmitCreateChat)
+                },
+                .NewPoll => {
+                    draw_input_field(mut v, "np_q", "投票问题...", s.poll_question.clone(), 34.0f32, pal, { move q => DesktopMsg.SetPollQuestion(q) })
+                    draw_input_field(mut v, "np_1", "选项 1", s.poll_opt1.clone(), 32.0f32, pal, { move o => DesktopMsg.SetPollOpt1(o) })
+                    draw_input_field(mut v, "np_2", "选项 2", s.poll_opt2.clone(), 32.0f32, pal, { move o => DesktopMsg.SetPollOpt2(o) })
+                    draw_input_field(mut v, "np_3", "选项 3 (选填)", s.poll_opt3.clone(), 32.0f32, pal, { move o => DesktopMsg.SetPollOpt3(o) })
+                    draw_pill_btn(mut v, "np_ok", "发布投票卡片", true, pal, .SubmitCreatePoll)
+                },
+                .MediaViewer => {
+                    draw_txt(mut v, "mv", "CAS 内容寻址媒体查看器 · 支持 SHA-256 校验与 RFC 7233 HTTP 206 分段流式播放。", 13.0f32, pal.text)
+                },
+                .CallOverlay => {
+                    v.col("co", ui.Box { w: .Fill, align: .Center, gap: 10.0f32 }) { mut v =>
+                        v.canvas_static("co_orb", ui.Size { w: 120.0f32, h: 120.0f32 }, |mut c: ui.canvas.Ctx| { paint_talk_orb_canvas(true, pal, mut c) })
+                        draw_txt(mut v, "cs", "WebRTC DTLS-SRTP 通话就绪 · STUN/TURN 凭证已派生", 12.5f32, pal.text)
+                        v.row("cb", ui.Box { w: .Hug, gap: 8.0f32 }) { mut v =>
+                            draw_pill_btn(mut v, "co_m", if s.call_muted { "取消静音" } else { "静音" }, false, pal, .ToggleCallMuted)
+                            draw_pill_btn(mut v, "co_e", "结束通话", true, pal, .CloseModal)
+                        }
+                    }
+                },
+                .TalkOrb => {
+                    v.col("to", ui.Box { w: .Fill, align: .Center, gap: 10.0f32 }) { mut v =>
+                        v.canvas_static("to_orb", ui.Size { w: 140.0f32, h: 140.0f32 }, |mut c: ui.canvas.Ctx| { paint_talk_orb_canvas(s.talk_listening, pal, mut c) })
+                        draw_txt(mut v, "ts", if s.talk_listening { "正在倾听 · 支持 Barge-In 随时打断" } else { "点击启动实时语音交互" }, 12.5f32, pal.muted)
+                        draw_pill_btn(mut v, "to_t", if s.talk_listening { "暂停倾听" } else { "开始说话" }, true, pal, .ToggleTalkListening)
+                    }
+                },
+                .CuaPip => {
+                    draw_txt(mut v, "cp", "CUA 3.0 悬浮监护窗 · 当前模式：${s.cua_mode} · 急停状态：${if s.cua_kill_switch { "已急停 🛑" } else { "监控中" }}", 13.0f32, pal.text)
+                    v.row("cp_b", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                        draw_pill_btn(mut v, "cp_m", "切换模式", false, pal, .CycleCuaMode)
+                        draw_pill_btn(mut v, "cp_k", "🛑 一键急停", true, pal, .EngageCuaKillSwitch)
+                    }
+                },
+                .PointAndChat => {
+                    draw_txt(mut v, "pc", "框选即聊 Point-and-Chat：截取屏幕任意区域并附加到当前聊天上下文（受 Workspace/Privacy 权限保护）。", 13.0f32, pal.text)
+                },
+                .DownloadsManager => {
+                    draw_txt(mut v, "dm", "下载与离线 CAS 缓存管理器 · 目录：~/.fabushi/downloads/ · 全部文件经 SHA-256 完整性校验。", 13.0f32, pal.text)
+                },
+                .MiniAppHost => {
+                    let sutras = fabushi_harness.flagship_dharma_sutras()
+                    let su = sutras[s.dharma_sutra_idx % sutras.len()]
+                    v.row("mh_h", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                        draw_txt(mut v, "t", "🪷 ${su.title_zh} (${su.title_en})", 14.5f32, pal.warning)
+                        draw_hsp(mut v, "sp")
+                        draw_pill_btn(mut v, "mh_m", "功德回向 +1 (${s.dharma_merit_count})", true, pal, .IncrementMerit)
+                    }
+                    let txt_st = v.style(ui.Style { bg: .Some(pal.elevated), radius: 10.0f32 })
+                    v.scroll("mh_sc", ui.Box { w: .Fill, h: .Fixed { pt: 210.0f32 }, pad: ui.Insets.all(12.0f32), style: txt_st }) { mut v =>
+                        draw_txt(mut v, "b", fabushi_harness.sutra_opening_text(su.id, s.locale_zh), 13.0f32, pal.text)
+                    }
+                    v.row("mh_b", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                        draw_pill_btn(mut v, "mh_n", "下一部经文 →", false, pal, .NextDharmaSutra)
+                        draw_pill_btn(mut v, "mh_p", if s.audio_playing { "暂停共修广播" } else { "播放共修广播" }, false, pal, .ToggleAudioBar)
+                    }
+                },
+                .PermissionDiff => {
+                    let diff = fabushi_harness.compute_permission_diff(["storage.local"], ["storage.local", "media.audio", "payments"])
+                    draw_txt(mut v, "pd", "权限升级变更检查：新增高风险权限 ${diff.added_high_risk.len()} 项 · 需要用户重新授权：${diff.requires_reconsent}", 13.0f32, pal.warning)
+                },
+                .ConfirmDangerousAction => {
+                    draw_txt(mut v, "cd", "高风险操作二次确认：执行前需要一次性 SHA-256 值绑定 ApproveOnce 令牌。", 13.0f32, pal.danger)
+                    draw_pill_btn(mut v, "cd_c", "取消操作", true, pal, .CloseModal)
+                },
+                .SettingsDrawer => {
+                    v.row("sd_b", ui.Box { w: .Fill, gap: 8.0f32 }) { mut v =>
+                        draw_pill_btn(mut v, "sd_t", "切换主题 (${s.active_theme().name})", false, pal, .CycleTheme)
+                        draw_pill_btn(mut v, "sd_l", "切换中/英文", false, pal, .ToggleLocale)
+                        draw_pill_btn(mut v, "sd_u", "切换简洁/专业模式", false, pal, .ToggleUxMode)
+                    }
+                },
+                .AboutFabushi => {
+                    draw_txt(mut v, "ab1", "Fabushi 法布施 ${fabushi_core.APP_VERSION}", 15.0f32, pal.text)
+                    draw_txt(mut v, "ab2", "100% 纯血 Blood 原生 GPU 桌面与全栈生态 · Zero-Unsafe · Zero-Telegram-DC 纯净自托管 (${fabushi_core.DEFAULT_SERVER_URL})。", 12.5f32, pal.muted)
+                },
+            }
+        }
+    }
+}

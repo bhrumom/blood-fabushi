@@ -7,7 +7,7 @@ pub fn main() -> u8 {
         for a in args {
             if a == "--help" || a == "-h" {
                 let _ = try std.sys.Stdio.write_out(
-                    "fabushi-tui ${fabushi_core.APP_VERSION} — Pure-Blood Native Terminal UI\nUsage: fabushi-tui [--server URL] [--pro]\n"
+                    "fabushi-tui ${fabushi_core.APP_VERSION} — Pure-Blood Native Terminal UI\nUsage: fabushi-tui [--server URL] [--token TOKEN] [--pro]\n"
                 )
                 return 0u8
             }
@@ -25,33 +25,43 @@ pub fn main() -> u8 {
             } else if args[i] == "--server" && i + 1u64 < args.len() {
                 state.server_origin = args[i + 1u64].clone()
                 i += 2u64
+            } else if args[i] == "--token" && i + 1u64 < args.len() {
+                state.auth_token = args[i + 1u64].clone()
+                i += 2u64
             } else {
                 i += 1u64
             }
         }
-        let config: tui.RunConfig = tui.RunConfig { title: "Fabushi TUI ${fabushi_core.APP_VERSION}" }
-        let rt: tui.Runtime<TuiMsg> = tui.Runtime.new<TuiMsg>(
-            100u16,
-            30u16,
-            ui.tokens.Theme.Dark,
-            terminal.caps_from_env(),
-            config,
-        )
-        let wake: terminal.WakeChannel = terminal.WakeChannel.open()
-        defer terminal.WakeChannel.close(move wake)
-        let inbox: std.sync.Channel<TuiMsg> = std.sync.Channel.new<TuiMsg>(32u64)
-        defer std.sync.Channel.release(inbox)
+        let fetch_cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+            allow_http: true,
+            allow_private_ips: true,
+            ..http.ClientFetchConfig.default()
+        }
+        provide { http.DnsLookup, http.ClientFetch(fetch_cfg) } {
+            let config: tui.RunConfig = tui.RunConfig { title: "Fabushi TUI ${fabushi_core.APP_VERSION}" }
+            let rt: tui.Runtime<TuiMsg> = tui.Runtime.new<TuiMsg>(
+                100u16,
+                30u16,
+                ui.tokens.Theme.Dark,
+                terminal.caps_from_env(),
+                config,
+            )
+            let wake: terminal.WakeChannel = terminal.WakeChannel.open()
+            defer terminal.WakeChannel.close(move wake)
+            let inbox: std.sync.Channel<TuiMsg> = std.sync.Channel.new<TuiMsg>(32u64)
+            defer std.sync.Channel.release(inbox)
 
-        let status: i32 = tui.run(
-            mut rt,
-            mut state,
-            config,
-            wake,
-            inbox,
-            { mut s, mut v => draw_tui(s, mut v) },
-            { mut s, move msg => update_tui(mut s, msg) },
-            { mut s, ev, _ => handle_tui_key(mut s, ev) },
-        )
-        if status == 0i32 { 0u8 } else { 1u8 }
+            let status: i32 = tui.run(
+                mut rt,
+                mut state,
+                config,
+                wake,
+                inbox,
+                { mut s, mut v => draw_tui(s, mut v) },
+                { mut s, move msg => update_tui_live(mut s, msg) },
+                { mut s, ev, _ => handle_tui_key_live(mut s, ev) },
+            )
+            if status == 0i32 { 0u8 } else { 1u8 }
+        }
     }
 }

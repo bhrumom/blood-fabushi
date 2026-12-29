@@ -310,3 +310,60 @@ pub fn cas_put_bytes(base_dir: str, bytes: [u8]) -> (str, str)
     }
     (hex, path)
 }
+
+/// Checks if a SHA-256 content-addressed blob exists on disk.
+pub fn cas_exists(base_dir: str, sha256_hex: str) -> bool needs { std.sys.Fs } {
+    match try cas_object_path(base_dir, sha256_hex) {
+        .Ok(p) => std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false },
+        .Err(_) => false,
+    }
+}
+
+/// Reads and verifies SHA-256 integrity of a CAS object from disk.
+pub fn cas_get_bytes(base_dir: str, sha256_hex: str) -> Vec<u8>
+    needs { std.sys.Fs }
+    fails { fabushi_core.FabushiError }
+{
+    let path = cas_object_path(base_dir, sha256_hex)?
+    let data = match try std.sys.Fs.read(path) {
+        .Ok(b) => b,
+        .Err(_) => fail fabushi_core.FabushiError.NotFound { resource: "cas_object:$sha256_hex" },
+    }
+    let expected = fabushi_core.ascii_lower(sha256_hex)
+    let actual = std.enc.hex_32(std.crypto.sha256(data.view_of()))
+    if actual != expected {
+        fail fabushi_core.FabushiError.Internal { message: "CAS object SHA-256 integrity mismatch" }
+    }
+    data
+}
+
+/// Sniffs common media/document MIME types from magic bytes.
+pub fn sniff_mime_type(data: [u8]) -> str {
+    if data.len >= 8u64 && data[0u64] == 0x89u8 && data[1u64] == 0x50u8 && data[2u64] == 0x4Eu8 && data[3u64] == 0x47u8 {
+        return "image/png"
+    }
+    if data.len >= 3u64 && data[0u64] == 0xFFu8 && data[1u64] == 0xD8u8 && data[2u64] == 0xFFu8 {
+        return "image/jpeg"
+    }
+    if data.len >= 12u64 && data[0u64] == 0x52u8 && data[1u64] == 0x49u8 && data[2u64] == 0x46u8 && data[3u64] == 0x46u8
+        && data[8u64] == 0x57u8 && data[9u64] == 0x45u8 && data[10u64] == 0x42u8 && data[11u64] == 0x50u8
+    {
+        return "image/webp"
+    }
+    if data.len >= 6u64 && data[0u64] == 0x47u8 && data[1u64] == 0x49u8 && data[2u64] == 0x46u8 && data[3u64] == 0x38u8 {
+        return "image/gif"
+    }
+    if data.len >= 4u64 && data[0u64] == 0x25u8 && data[1u64] == 0x50u8 && data[2u64] == 0x44u8 && data[3u64] == 0x46u8 {
+        return "application/pdf"
+    }
+    if data.len >= 4u64 && data[0u64] == 0x4Fu8 && data[1u64] == 0x67u8 && data[2u64] == 0x67u8 && data[3u64] == 0x53u8 {
+        return "audio/ogg"
+    }
+    if data.len >= 8u64 && data[4u64] == 0x66u8 && data[5u64] == 0x74u8 && data[6u64] == 0x79u8 && data[7u64] == 0x70u8 {
+        return "video/mp4"
+    }
+    if data.len >= 4u64 && data[0u64] == 0x50u8 && data[1u64] == 0x4Bu8 && data[2u64] == 0x03u8 && data[3u64] == 0x04u8 {
+        return "application/zip"
+    }
+    "application/octet-stream"
+}

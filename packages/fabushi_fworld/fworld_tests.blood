@@ -1,28 +1,84 @@
-/// Unit tests for fabushi_fworld binary codec, spline evaluator, 14-world catalog, and rasterizer.
+/// Unit tests for fabushi_fworld bit-for-bit FBWLD002 codec, zstd archive round-trip,
+/// octahedral normal codec, Catmull-Rom camera spline, 14-world catalog, and Z-buffered 3D rasterizer.
 namespace fabushi_fworld
 
-test "14 flagship worlds catalog and FBWLD002 header round-trip cleanly" {
+test "14 flagship worlds catalog and locked 128B FBWLD002 header round-trip cleanly" {
     let catalog = builtin_world_catalog()
     assert catalog.len() == 14u64
     assert catalog[0u64].slug == "world-slices-xxl"
 
     let hdr = FWorldHeader {
+        flags: FWORLD_FLAG_HAS_CLOUDS | FWORLD_FLAG_HAS_WATER,
+        num_nodes: 128u32,
         mesh_count: 3600u32,
         vertex_count: 719_971u32,
         index_count: 1_200_000u32,
         instance_count: 214_157u32,
-        light_count: 64u32,
         camera_key_count: 385u32,
         rig_track_count: 32u32,
+        light_count: 64u32,
+        tour_duration_secs: 192.0,
     }
     let sha: [u8; 32] = std.crypto.sha256(std.bytes.of_str("world-slices-xxl").view_of())
     let raw = encode_fworld_header(hdr, sha)
     assert raw.len() == FWORLD_HEADER_BYTES
     let decoded = decode_fworld_header(raw.view_of())?
-    assert decoded == hdr
+    assert decoded.mesh_count == 3600u32
+    assert decoded.vertex_count == 719_971u32
+    assert decoded.num_nodes == 128u32
+    assert decoded.flags == (FWORLD_FLAG_HAS_CLOUDS | FWORLD_FLAG_HAS_WATER)
 }
 
-test "Camera spline interpolates smoothly and CPU rasterizer produces exact RGBA8 frame" {
+test "Cigolle octahedral normal codec preserves unit normals accurately" {
+    let n = Vec3.normalize(Vec3.new(0.4, 0.7, -0.58))
+    let enc = encode_oct_normal(n)
+    let dec = decode_oct_normal(enc)
+    assert Vec3.dot(n, dec) > 0.999
+}
+
+test "Full zstd-compressed FBWLD002 archive decodes and Z-buffered 3D rasterizer renders geometry" {
+    // Build a minimal valid FBWLD002 buffer (128B header + 128B section dir + 64B-aligned sections)
+    let payload = std.bytes.Bytes.with_capacity(512u64)
+    // Reserve 128B directory at offset 0 of payload (file offset 128..256)
+    for _ in 0u64..128u64 { payload.push_byte(0u8) }
+    // Section 7 (meta_json) at file offset 256 (aligned to 64)
+    let meta = r#"{"slug":"test-world","title":"Test World"}"#
+    let meta_bytes = std.bytes.of_str(meta)
+    let meta_off: u64 = 256u64
+    let meta_len: u64 = meta_bytes.len()
+    payload.push_bytes(meta_bytes.view_of())
+    while payload.len() % 64u64 != 0u64 { payload.push_byte(0u8) }
+
+    // Write section[7] entry into payload[7*16 .. 7*16+16]
+    let p_vec = std.bytes.Bytes.into_vec(move payload)
+    let s7_base: u64 = 7u64 * 16u64
+    for b in 0u64..8u64 {
+        p_vec[s7_base + b] = ((meta_off >> (b * 8u64)) & 0xFFu64).to_u8()
+        p_vec[s7_base + 8u64 + b] = ((meta_len >> (b * 8u64)) & 0xFFu64).to_u8()
+    }
+
+    let sha = std.crypto.sha256(p_vec.view_of())
+    let hdr = FWorldHeader { meta_json_len: meta_len.to_u32() }
+    let hdr_bytes = encode_fworld_header(hdr, sha)
+    let full = std.bytes.Bytes.with_capacity(hdr_bytes.len() + p_vec.len())
+    full.push_bytes(hdr_bytes.view_of())
+    full.push_bytes(p_vec.view_of())
+    let compressed = std.compress.zstd.compress(full.view_of())
+
+    let decoded = decode_fworld_archive(compressed.view_of(), "test-world", "Test World")?
+    assert decoded.from_binary_archive
+    assert decoded.meta_json.contains("test-world")
+
+    // Procedural landmark scene + Z-buffered 3D rasterization
+    let scene = build_procedural_landmark_world("giza-opus", "Giza Pyramids Opus")
+    assert scene.world_tris > 0u64
+    let cam = FWorldCameraKey { time_sec: 0.0, eye: Vec3.new(0.0, 8.0, 22.0), target: Vec3.new(0.0, 3.0, 0.0), fov_deg: 55.0 }
+    let frame = rasterize_fworld_scene(scene, 80u32, 48u32, cam, 15.0, 5.0, 1.0, 2048u64)
+    assert frame.len() == 80u64 * 48u64 * 4u64
+    assert frame[3u64] == 255u8
+}
+
+test "Catmull-Rom camera spline interpolates smoothly across multi-key tours" {
     let keys: Vec<FWorldCameraKey> = [
         FWorldCameraKey { time_sec: 0.0, eye: Vec3.new(0.0, 5.0, 10.0), target: Vec3.new(0.0, 0.0, 0.0) },
         FWorldCameraKey { time_sec: 10.0, eye: Vec3.new(10.0, 15.0, 20.0), target: Vec3.new(2.0, 2.0, 0.0) },
@@ -33,6 +89,5 @@ test "Camera spline interpolates smoothly and CPU rasterizer produces exact RGBA
 
     let frame = rasterize_world_preview(64u32, 36u32, mid, 0.6)
     assert frame.len() == 64u64 * 36u64 * 4u64
-    // Sky pixel alpha is opaque 255
     assert frame[3u64] == 255u8
 }

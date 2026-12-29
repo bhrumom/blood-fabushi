@@ -3,7 +3,7 @@
 /// embeddable PDS, Relay/Jetstream, AppView, FeedGen, and Ed25519 Ozone Labeler.
 Package {
     name: "fabushi_atproto"
-    version: "4.0.0-beta.1"
+    version: "4.0.0-beta.2"
     src: "."
     caps: []
     deps: [

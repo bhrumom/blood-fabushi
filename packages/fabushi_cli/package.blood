@@ -4,7 +4,7 @@
 /// 3D Worlds, MiniApps, Federation, Remote Control, Guardrail, UI Probe, and MCP stdio commands.
 Package {
     name: "fabushi_cli"
-    version: "4.0.0-beta.1"
+    version: "4.0.0-beta.2"
     src: "."
     entry: "fabushi_cli.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
@@ -15,10 +15,12 @@ Package {
         Dep { name: "fabushi_proto", source: .Path { path: "../fabushi_proto" } },
         Dep { name: "fabushi_ui_specs", source: .Path { path: "../fabushi_ui_specs" } },
         Dep { name: "fabushi_subscription", source: .Path { path: "../fabushi_subscription" } },
+        Dep { name: "fabushi_atproto", source: .Path { path: "../fabushi_atproto" } },
+        Dep { name: "fabushi_community", source: .Path { path: "../fabushi_community" } },
         Dep { name: "fabushi_fworld", source: .Path { path: "../fabushi_fworld" } },
         Dep { name: "fabushi_crypto", source: .Path { path: "../fabushi_crypto" }, caps: [.Random] },
-        Dep { name: "fabushi_harness", source: .Path { path: "../fabushi_harness" }, caps: [.Clock, .Fs, .Random] },
-        Dep { name: "fabushi_client", source: .Path { path: "../fabushi_client" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "fabushi_harness", source: .Path { path: "../fabushi_harness" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "fabushi_client", source: .Path { path: "../fabushi_client" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] },
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
         Dep { name: "mcp", source: .Blood },
         Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] },

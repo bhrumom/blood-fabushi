@@ -1,6 +1,7 @@
 /// Unified server state combining `FabushiDb` (bsqlite WAL), `FastDialogIndex`,
 /// `CreditLedger`, `CommunityEngine`, `PdsRepoState`, `RelayJetstream`, `AppViewIndex`,
-/// WebRTC calls/SFU rooms, CAS media store, rate limiting, and Prometheus metrics.
+/// WebRTC calls/SFU rooms, Disk CAS media store, live WS event fan-out ring,
+/// rate limiting, and Prometheus metrics.
 namespace fabushi_server
 
 @derive(Eq, Show, std.Json)
@@ -8,10 +9,15 @@ pub struct ServerStartConfig {
     pub host: str = "0.0.0.0"
     pub port: u16 = 8080u16
     pub db_path: str = "./data/fabushi.db"
+    pub media_dir: str = "./data/cas"
     pub turn_secret: str = "fabushi-dev-turn-secret-change-me"
     pub stripe_webhook_secret: str = "whsec_fabushi_dev"
     pub public_origin: str = "https://connect.ombhrum.com"
     pub in_memory_db: bool = false
+    pub default_llm_provider: str = "openai"
+    pub default_llm_api_key: str = ""
+    pub default_llm_base_url: str = ""
+    pub default_llm_model: str = ""
 }
 
 @derive(Eq, Show, std.Json)
@@ -80,6 +86,16 @@ pub struct SendMessageRequest {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct EditMessageRequest {
+    pub text: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReactMessageRequest {
+    pub emoji: str = "👍"
+}
+
+@derive(Eq, Show, std.Json)
 pub struct MessageRecordDto {
     pub id: i64
     pub chat_id: i64
@@ -89,6 +105,35 @@ pub struct MessageRecordDto {
     pub reply_to_id: i64
     pub edited_at_ms: i64
     pub created_at_ms: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CreatePollRequest {
+    pub question: str
+    pub options: Vec<str> = ["Yes", "No"]
+    pub is_quiz: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VotePollRequest {
+    pub option_idx: i64 = 0i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CreateTodoRequest {
+    pub title: str
+    pub items: Vec<str> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ToggleTodoRequest {
+    pub item_idx: i64 = 0i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VaultUpsertRequest {
+    pub sealed_b64: str
+    pub nonce_hex: str = ""
 }
 
 @derive(Eq, Show, std.Json)
@@ -108,9 +153,19 @@ pub struct BotWebhookRequest {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct InferenceChatMsg {
+    pub role: str = "user"
+    pub content: str = ""
+}
+
+@derive(Eq, Show, std.Json)
 pub struct InferenceChatRequest {
-    pub model: str = "fabushi-fast"
+    pub model: str = "gpt-4o-mini"
     pub prompt: str = ""
+    pub messages: Vec<InferenceChatMsg> = []
+    pub provider_id: str = ""
+    pub api_key: str = ""
+    pub base_url: str = ""
     pub estimated_credits: u64 = 10u64
 }
 
@@ -157,6 +212,12 @@ pub struct CommunityPostReq {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct CommunityCommentReq {
+    pub author_id: str = "u_demo"
+    pub body: str
+}
+
+@derive(Eq, Show, std.Json)
 pub struct ModerationReportReq {
     pub target_kind: str
     pub target_id: str
@@ -179,6 +240,12 @@ pub struct MediaUploadResult {
     pub content_type: str
 }
 
+@derive(Eq, Show, std.Json)
+pub struct WsEventEntry {
+    pub seq: i64
+    pub payload_json: str
+}
+
 pub struct ServerState {
     pub cfg: ServerStartConfig
     pub db: FabushiDb
@@ -193,6 +260,8 @@ pub struct ServerState {
     pub calls: Vec<fabushi_webrtc.CallSession>
     pub sfu_rooms: Vec<fabushi_webrtc.SfuRoom>
     pub talk: fabushi_webrtc.TalkCoordinator
+    pub ws_events: Vec<WsEventEntry>
+    pub ws_seq: i64 = 0i64
     pub total_requests: u64 = 0u64
     pub ws_upgrades: u64 = 0u64
     pub bot_calls: u64 = 0u64
@@ -216,7 +285,7 @@ pub fn ServerState.new(cfg: ServerStartConfig) -> ServerState needs { std.sys.Fs
     let _ = try comm.create_post(
         "fabushi-general",
         "u_demo",
-        "Welcome to Blood-Fabushi v4.0.0-beta.1",
+        "Welcome to Blood-Fabushi",
         "Pure-Blood monorepo with #blood #fabushi #zero_unsafe!",
         ["blood", "fabushi"],
         now_ms.to_i64(),
@@ -237,7 +306,7 @@ pub fn ServerState.new(cfg: ServerStartConfig) -> ServerState needs { std.sys.Fs
     }
     let limiter: ratelimit.AtomicLimiter = ratelimit.AtomicLimiter.new(lim_cfg)
 
-    ServerState {
+    let st = ServerState {
         cfg: cfg.clone(),
         db,
         dialog_index: fabushi_opencode.FastDialogIndex.new(),
@@ -251,9 +320,64 @@ pub fn ServerState.new(cfg: ServerStartConfig) -> ServerState needs { std.sys.Fs
         calls: [],
         sfu_rooms: [],
         talk: fabushi_webrtc.TalkCoordinator.new(),
+        ws_events: [],
         started_at_ms: now_ms,
         limiter: move limiter,
     }
+    st.hydrate_from_db()
+    st
+}
+
+priv fn ServerState.hydrate_from_db(mut s: ServerState) needs { std.sys.Fs } {
+    // Hydrate persisted community posts into MMR CommunityEngine
+    if (try s.db.db.query("SELECT slug, author_id, title, body, created_at_ms FROM community_posts ORDER BY id ASC LIMIT 200")) is .Ok(rs) {
+        for i in 0u64..rs.len() {
+            let slug = row_str(rs, i, 0u64)
+            let author = row_str(rs, i, 1u64)
+            let title = row_str(rs, i, 2u64)
+            let body = row_str(rs, i, 3u64)
+            let ts = row_i64(rs, i, 4u64)
+            let _ = try s.community.create_post(slug, author, title, body, [], ts)
+        }
+    }
+    // Hydrate persisted ATProto records into AppView
+    if (try s.db.db.query("SELECT repo, collection, record_json, created_at_ms FROM atproto_records ORDER BY created_at_ms ASC LIMIT 200")) is .Ok(rs) {
+        for i in 0u64..rs.len() {
+            let repo = row_str(rs, i, 0u64)
+            let col = row_str(rs, i, 1u64)
+            let rec_json = row_str(rs, i, 2u64)
+            let ts = row_i64(rs, i, 3u64)
+            if (try s.atproto_pds.create_record(repo, col, Option.None, rec_json, ts)) is .Ok((_, ev)) {
+                if (try s.atproto_relay.ingest_commit("connect.ombhrum.com", ev)) is .Ok(je) {
+                    s.atproto_appview.ingest_event(je)
+                }
+            }
+        }
+    }
+}
+
+/// Appends a real-time JSON event to the server's WS broadcast ring (capped at 512 entries).
+pub fn ServerState.broadcast_ws_event(mut s: ServerState, payload_json: str) {
+    s.ws_seq += 1i64
+    s.ws_events.push(WsEventEntry { seq: s.ws_seq, payload_json: payload_json.clone() })
+    if s.ws_events.len() > 512u64 {
+        let kept: Vec<WsEventEntry> = Vec.with_capacity(512u64)
+        for i in 128u64..s.ws_events.len() {
+            kept.push(s.ws_events[i].clone())
+        }
+        s.ws_events = kept
+    }
+}
+
+/// Returns all WS events strictly newer than `last_seq` along with the latest `ws_seq`.
+pub fn ServerState.ws_events_since(s: ServerState, last_seq: i64) -> (i64, Vec<str>) {
+    let out: Vec<str> = []
+    for i in 0u64..s.ws_events.len() {
+        if s.ws_events[i].seq > last_seq {
+            out.push(s.ws_events[i].payload_json.clone())
+        }
+    }
+    (s.ws_seq, out)
 }
 
 pub fn ServerState.close(move s: ServerState) needs { std.sys.Fs } {
@@ -301,18 +425,15 @@ pub fn ServerState.resolve_user_from_bearer(mut s: ServerState, bearer: Option<s
 }
 
 pub fn json_escape(raw: str) -> str {
-    let out: str = ""
-    let bytes: Vec<u8> = std.bytes.of_str(raw)
-    for b in bytes {
-        if b == 34u8 { out.push("\\\"") }
-        else if b == 92u8 { out.push("\\\\") }
-        else if b == 10u8 { out.push("\\n") }
-        else if b == 13u8 { out.push("\\r") }
-        else if b == 9u8 { out.push("\\t") }
-        else {
-            let one: Vec<u8> = [b]
-            out.push(std.text.from_utf8_slice(one.view_of()) ?? "")
-        }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(b) }
     }
-    out
+    std.text.from_utf8_slice(out.view_of()) ?? ""
 }

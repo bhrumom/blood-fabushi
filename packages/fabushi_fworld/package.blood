@@ -3,7 +3,7 @@
 /// 24 procedural PBR materials, tile-binned CPU 3D rasterizer, and 14-world catalog (`caps: []`).
 Package {
     name: "fabushi_fworld"
-    version: "4.0.0-beta.1"
+    version: "4.0.0-beta.2"
     src: "."
     caps: []
     deps: [
