@@ -135,6 +135,13 @@ def main() -> int:
             print(f"[package_windows] $ {' '.join(cmd)}", flush=True)
             subprocess.run(cmd, check=True)
 
+    # 3. Standalone fabushi-remote-daemon.exe (matching gpui-fabushi release asset parity)
+    daemon_src = bin_dir / "fabushi-remote-daemon.exe"
+    daemon_name = f"fabushi-remote-daemon-{tag}-windows-{args.arch}.exe"
+    daemon_out = out_dir / daemon_name
+    if daemon_src.is_file():
+        shutil.copy2(daemon_src, daemon_out)
+
     base_url = f"https://github.com/{GITHUB_REPO}/releases/download/{tag}"
     zip_sha = sha256_file(zip_path)
     zip_size = zip_path.stat().st_size
@@ -150,6 +157,8 @@ def main() -> int:
         entry["pkg_sha256"] = setup_sha
         checksum_lines.append(f"{setup_sha}  {setup_name}")
     checksum_lines.append(f"{zip_sha}  {zip_name}")
+    if daemon_out.is_file():
+        checksum_lines.append(f"{sha256_file(daemon_out)}  {daemon_name}")
 
     latest_win = {
         "version": version,
