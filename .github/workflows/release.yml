@@ -439,26 +439,29 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           shopt -s nullglob
           TAG="${{ needs.resolve-tag.outputs.tag }}"
-          cat artifacts/SHA256SUMS-*.txt | sort -k2 > artifacts/SHA256SUMS.txt
+          cat artifacts/SHA256SUMS-*.txt | sort -k2 -u > artifacts/SHA256SUMS.txt
           cat artifacts/SHA256SUMS.txt
           PRERELEASE_FLAG=""
           if [[ "${TAG}" == *-* ]]; then
             PRERELEASE_FLAG="--prerelease"
           fi
-          UPLOAD_FILES=()
-          for f in artifacts/*.dmg artifacts/*.pkg artifacts/*.exe artifacts/*.deb artifacts/*.rpm artifacts/*.zip artifacts/*.tar.gz artifacts/fabushi-remote-daemon-* artifacts/latest-*.json artifacts/SHA256SUMS.txt; do
-            if [ -f "$f" ]; then
-              UPLOAD_FILES+=("$f")
-            fi
-          done
-          gh release create "${TAG}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            "${UPLOAD_FILES[@]}" \
-            --title "Blood-Fabushi ${TAG}" \
-            --generate-notes \
-            ${PRERELEASE_FLAG} || \
-          gh release upload "${TAG}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            "${UPLOAD_FILES[@]}" --clobber
+          mapfile -t UPLOAD_FILES < <(
+            for f in artifacts/*.dmg artifacts/*.pkg artifacts/*.exe artifacts/*.deb artifacts/*.rpm artifacts/*.zip artifacts/*.tar.gz artifacts/fabushi-remote-daemon-* artifacts/latest-*.json artifacts/SHA256SUMS.txt; do
+              if [ -f "$f" ]; then
+                printf '%s\n' "$f"
+              fi
+            done | sort -u
+          )
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" "${UPLOAD_FILES[@]}" --clobber
+          else
+            gh release create "${TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              "${UPLOAD_FILES[@]}" \
+              --title "Blood-Fabushi ${TAG}" \
+              --generate-notes \
+              ${PRERELEASE_FLAG}
+          fi
