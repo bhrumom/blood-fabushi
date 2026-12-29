@@ -9,6 +9,14 @@ on:
       - "scripts/**"
       - ".github/workflows/release.yml"
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.25"
 
 jobs:
   verify:
@@ -17,25 +25,119 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
-    env:
-      BLOOD_VERSION: "0.0.25"
+        os: [ubuntu-24.04, macos-15, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Blood v${{ env.BLOOD_VERSION }}
+      - name: Exclude Build & Cache Paths from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $BloodCacheRoot = Join-Path $env:USERPROFILE "AppData\Local\blood"
+          $BloodToolDir   = Join-Path $env:USERPROFILE ".local\blood"
+          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $BloodCacheRoot, $BloodToolDir)) {
+            New-Item -ItemType Directory -Force -Path $p | Out-Null
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+            } catch {
+              Write-Warning "Defender exclusion skipped for ${p}: $_"
+            }
+          }
+
+      - name: Cache Blood Toolchain v${{ env.BLOOD_VERSION }}
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/blood
+          key: blood-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            ASSET="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
-          else
-            ASSET="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          set -euo pipefail
+          BLOOD_DIR="$HOME/.local/blood"
+          if [ ! -x "$BLOOD_DIR/blood" ]; then
+            if [ "${{ runner.os }}" = "macOS" ]; then
+              ASSET="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+            else
+              ASSET="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+            fi
+            mkdir -p "$BLOOD_DIR"
+            curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ASSET}" \
+              | tar -xz -C "$BLOOD_DIR"
           fi
-          mkdir -p "$HOME/.local/blood"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ASSET}" \
-            | tar -xz -C "$HOME/.local/blood"
-          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
-          "$HOME/.local/blood/blood" --version
+          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+          "$BLOOD_DIR/blood" --version
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $BloodDir = Join-Path $env:USERPROFILE ".local\blood"
+          $BloodExe = Get-ChildItem -Path $BloodDir -Filter "blood.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $BloodExe) {
+            New-Item -ItemType Directory -Force -Path $BloodDir | Out-Null
+            $ZipPath = "$env:TEMP\blood-${env:BLOOD_VERSION}-windows-x86_64.zip"
+            Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v${env:BLOOD_VERSION}/blood-${env:BLOOD_VERSION}-windows-x86_64.zip" -OutFile $ZipPath
+            Expand-Archive -Path $ZipPath -DestinationPath $BloodDir -Force
+            Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+            $BloodExe = Get-ChildItem -Path $BloodDir -Filter "blood.exe" -Recurse | Select-Object -First 1
+            if (-not $BloodExe) { throw "blood.exe not found after extraction" }
+          }
+          $BloodExe.Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $BloodExe.FullName --version
+
+      - name: Cache Blood Objects, Packages & Store (Unix)
+        if: runner.os != 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/blood
+            ~/.cache/blood-store
+          key: blood-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-${{ hashFiles('packages/**/*.blood') }}
+          restore-keys: |
+            blood-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-
+            blood-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Cache Blood Objects, Packages & Store (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/AppData/Local/blood/cache
+            ~/AppData/Local/blood/store
+          key: blood-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-${{ hashFiles('packages/**/*.blood') }}
+          restore-keys: |
+            blood-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-
+            blood-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Configure Blood Cache Environment (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BLOOD_CACHE_DIR="$HOME/.cache/blood"
+          BLOOD_DB="$HOME/.cache/blood-store"
+          mkdir -p "$BLOOD_CACHE_DIR" "$BLOOD_DB"
+          chmod 755 "$BLOOD_CACHE_DIR" "$BLOOD_DB"
+          {
+            echo "BLOOD_CACHE_DIR=$BLOOD_CACHE_DIR"
+            echo "BLOOD_DB=$BLOOD_DB"
+          } >> "$GITHUB_ENV"
+
+      - name: Configure Blood Cache Environment (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $BloodCacheDir = Join-Path $env:USERPROFILE "AppData\Local\blood\cache"
+          $BloodDbDir    = Join-Path $env:USERPROFILE "AppData\Local\blood\store"
+          New-Item -ItemType Directory -Force -Path $BloodCacheDir, $BloodDbDir | Out-Null
+          @(
+            "BLOOD_CACHE_DIR=$BloodCacheDir"
+            "BLOOD_DB=$BloodDbDir"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Fetch Locked Packages
         run: blood pkg fetch
@@ -49,18 +151,45 @@ jobs:
       - name: Blood Test (all workspace packages)
         run: blood test
 
-      - name: Run Guardrail & Benchmark Suite
-        run: blood run fabushi_verify.main
-
-      - name: Build Release Binaries
+      - name: Build & Verify Release Binaries (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist
           blood build --release fabushi_server.main -o dist/fabushi-server
           blood build --release fabushi_miniapp_server.main -o dist/fabushi-miniapp-server
+          blood build --release fabushi_desktop.main -o dist/fabushi-desktop
+          blood build --release fabushi_tui.main -o dist/fabushi-tui
           blood build --release fabushi_cli.main -o dist/fabushi-cli
           blood build --release fabushi_remote_daemon.main -o dist/fabushi-remote-daemon
-          blood build --release fabushi_tui.main -o dist/fabushi-tui
-          blood build --release fabushi_desktop.main -o dist/fabushi-desktop
           blood build --release fabushi_verify.main -o dist/fabushi-verify
           ./dist/fabushi-verify
+          ./dist/fabushi-desktop --headless-probe
           ./dist/fabushi-cli version
+
+      - name: Build & Verify Release Binaries (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $Targets = @(
+            @("fabushi_server.main", "dist\fabushi-server.exe"),
+            @("fabushi_miniapp_server.main", "dist\fabushi-miniapp-server.exe"),
+            @("fabushi_desktop.main", "dist\fabushi-desktop.exe"),
+            @("fabushi_tui.main", "dist\fabushi-tui.exe"),
+            @("fabushi_cli.main", "dist\fabushi-cli.exe"),
+            @("fabushi_remote_daemon.main", "dist\fabushi-remote-daemon.exe"),
+            @("fabushi_verify.main", "dist\fabushi-verify.exe")
+          )
+          foreach ($t in $Targets) {
+            Write-Host ">>> Building $($t[0]) -> $($t[1])"
+            blood build --release $t[0] -o $t[1]
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          .\dist\fabushi-verify.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\dist\fabushi-desktop.exe --headless-probe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\dist\fabushi-cli.exe version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

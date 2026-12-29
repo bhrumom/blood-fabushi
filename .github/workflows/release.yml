@@ -10,68 +10,169 @@ on:
         description: "Release tag to build and attach installers to (e.g. v4.0.0-beta.1)"
         required: true
         default: "v4.0.0-beta.1"
+      build_profile:
+        description: "Build route: auto (fast for prerelease tags with '-', full for stable), fast, or full"
+        required: false
+        type: choice
+        default: "auto"
+        options:
+          - auto
+          - fast
+          - full
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
+  cancel-in-progress: ${{ contains(github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name, '-') }}
 
 env:
   BLOOD_VERSION: "0.0.25"
 
 jobs:
   resolve-tag:
-    name: Resolve Release Tag
+    name: Resolve Release Tag & Prepare Release
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      profile: ${{ steps.meta.outputs.profile }}
     steps:
       - id: meta
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ github.event.inputs.tag_name }}
+          INPUT_PROFILE: ${{ github.event.inputs.build_profile }}
         run: |
+          set -euo pipefail
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag_name }}"
+            TAG="${INPUT_TAG}"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
           VERSION="${TAG#v}"
+          if [[ "${TAG}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${INPUT_PROFILE}" != "auto" ] && [ -n "${INPUT_PROFILE}" ]; then
+            PROFILE="${INPUT_PROFILE}"
+          elif [ "${IS_PRERELEASE}" = "true" ]; then
+            PROFILE="fast"
+          else
+            PROFILE="full"
+          fi
+
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "profile=${PROFILE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=${TAG} version=${VERSION} prerelease=${IS_PRERELEASE} profile=${PROFILE}"
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; platform assets will be updated in place."
+          else
+            CREATE_ARGS=(--title "Blood-Fabushi ${TAG}" --generate-notes --target "${GITHUB_SHA}")
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            else
+              CREATE_ARGS+=(--draft)
+            fi
+            gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" "${CREATE_ARGS[@]}"
+          fi
 
   build-linux:
-    name: Build Linux Installers (.deb, .rpm, .tar.gz)
+    name: Build Linux Installers (${{ needs.resolve-tag.outputs.profile }})
     needs: resolve-tag
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Packaging Tools (rpm)
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm
+      - name: Restore Blood Toolchain v${{ env.BLOOD_VERSION }}
+        id: cache-toolchain
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.local/blood
+          key: blood-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
 
-      - name: Install Blood v${{ env.BLOOD_VERSION }}
+      - name: Install Blood v${{ env.BLOOD_VERSION }} & Packaging Tools
         shell: bash
         run: |
-          mkdir -p "$HOME/.local/blood"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
-            | tar -xz -C "$HOME/.local/blood"
-          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
-          "$HOME/.local/blood/blood" --version
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends rpm
+          BLOOD_DIR="$HOME/.local/blood"
+          if [ ! -x "$BLOOD_DIR/blood" ]; then
+            mkdir -p "$BLOOD_DIR"
+            curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+              | tar -xz -C "$BLOOD_DIR"
+          fi
+          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+          "$BLOOD_DIR/blood" --version
+
+      - name: Save Blood Toolchain Cache (main dispatch only)
+        if: github.ref == 'refs/heads/main' && steps.cache-toolchain.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.local/blood
+          key: blood-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Restore Blood Build & Store Cache
+        id: cache-blood
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/blood
+            ~/.cache/blood-store
+          key: blood-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-${{ hashFiles('packages/**/*.blood') }}
+          restore-keys: |
+            blood-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-
+            blood-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
 
       - name: Verify, Build & Package Linux Installers
         shell: bash
+        env:
+          VERSION: ${{ needs.resolve-tag.outputs.version }}
+          PROFILE: ${{ needs.resolve-tag.outputs.profile }}
         run: |
-          VERSION="${{ needs.resolve-tag.outputs.version }}"
+          set -euo pipefail
+          export BLOOD_CACHE_DIR="$HOME/.cache/blood"
+          export BLOOD_DB="$HOME/.cache/blood-store"
+          mkdir -p "$BLOOD_CACHE_DIR" "$BLOOD_DB" build/bin release/linux
+          chmod 755 "$BLOOD_CACHE_DIR" "$BLOOD_DB"
+
           blood pkg fetch
-          blood check
-          blood lint
-          blood test
-          mkdir -p build/bin release/linux
-          blood build --release fabushi_server.main -o build/bin/fabushi-server
-          blood build --release fabushi_miniapp_server.main -o build/bin/fabushi-miniapp-server
-          blood build --release fabushi_desktop.main -o build/bin/fabushi-desktop
-          blood build --release fabushi_tui.main -o build/bin/fabushi-tui
-          blood build --release fabushi_cli.main -o build/bin/fabushi-cli
-          blood build --release fabushi_remote_daemon.main -o build/bin/fabushi-remote-daemon
-          blood build --release fabushi_verify.main -o build/bin/fabushi-verify
+
+          BUILD_ARGS=(--release)
+          if [ "$PROFILE" = "full" ]; then
+            echo ">>> Full quality gate enabled (stable release)"
+            blood check
+            blood lint
+            blood test
+          else
+            echo ">>> Fast prerelease route enabled (skipping redundant check/lint/test; CI gates commits)"
+            HAS_WARM_OBJS="$(python3 -c 'import os,sys; d=sys.argv[1]; print("1" if os.path.isdir(d) and any(fs for _,_,fs in os.walk(d)) else "0")' "$BLOOD_CACHE_DIR/objs")"
+            if [ "${{ github.ref }}" != "refs/heads/main" ] && [ "$HAS_WARM_OBJS" != "1" ]; then
+              echo ">>> Cold object cache on prerelease tag: using --opt=1 for faster cold LLVM compile"
+              BUILD_ARGS+=(--opt=1)
+            else
+              echo ">>> Warm object cache detected (or warming main): using standard --release to hit cached -O2 objects"
+            fi
+          fi
+
+          blood build "${BUILD_ARGS[@]}" fabushi_server.main -o build/bin/fabushi-server
+          blood build "${BUILD_ARGS[@]}" fabushi_miniapp_server.main -o build/bin/fabushi-miniapp-server
+          blood build "${BUILD_ARGS[@]}" fabushi_desktop.main -o build/bin/fabushi-desktop
+          blood build "${BUILD_ARGS[@]}" fabushi_tui.main -o build/bin/fabushi-tui
+          blood build "${BUILD_ARGS[@]}" fabushi_cli.main -o build/bin/fabushi-cli
+          blood build "${BUILD_ARGS[@]}" fabushi_remote_daemon.main -o build/bin/fabushi-remote-daemon
+          blood build "${BUILD_ARGS[@]}" fabushi_verify.main -o build/bin/fabushi-verify
+
           ./build/bin/fabushi-verify
           ./build/bin/fabushi-desktop --headless-probe
           python3 scripts/package_linux.py \
@@ -85,23 +186,43 @@ jobs:
       - name: Upload Linux Installers to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
         run: |
-          TAG="${{ needs.resolve-tag.outputs.tag }}"
+          set -euo pipefail
           gh release upload "$TAG" \
             --repo "${GITHUB_REPOSITORY}" \
             release/linux/*.deb \
             release/linux/*.rpm \
             release/linux/*.tar.gz \
-            --clobber || true
+            --clobber
 
-      - name: Upload Linux Artifacts
+      - name: Upload Linux Checksum Manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: checksums-linux
+          path: release/linux/SHA256SUMS-linux.txt
+          compression-level: 0
+
+      - name: Upload Linux Backup Artifacts (full profile only)
+        if: needs.resolve-tag.outputs.profile == 'full'
         uses: actions/upload-artifact@v4
         with:
           name: release-linux-x86_64
           path: release/linux/*
+          compression-level: 0
+
+      - name: Save Blood Build & Store Cache (main dispatch only)
+        if: github.ref == 'refs/heads/main' && steps.cache-blood.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/blood
+            ~/.cache/blood-store
+          key: blood-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-${{ hashFiles('packages/**/*.blood') }}
 
   build-macos:
-    name: Build, Sign & Notarize macOS Installers (Styled DMG + ZIP + PKG)
+    name: Build, Sign & Notarize macOS Installers (${{ needs.resolve-tag.outputs.profile }})
     needs: resolve-tag
     runs-on: macos-15
     steps:
@@ -180,31 +301,83 @@ jobs:
             echo "APPLE_NOTARIZE=0" >> "$GITHUB_ENV"
           fi
 
+      - name: Restore Styled DMG Tooling Cache
+        id: cache-dmgbuild
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/fabushi-dmgbuild-venv
+          key: dmgbuild-venv-v1-${{ runner.os }}-${{ runner.arch }}-1.6.7
+
       - name: Setup Styled DMG Tooling (dmgbuild>=1.6.7)
         shell: bash
         run: |
           set -euo pipefail
           test -x /usr/bin/SetFile
           test -x /usr/bin/tiffutil
-          DMGBUILD_PY="$(command -v python3.13 || command -v python3.12 || command -v python3.11 || command -v python3)"
-          "$DMGBUILD_PY" -m venv "$RUNNER_TEMP/dmgbuild-venv"
-          "$RUNNER_TEMP/dmgbuild-venv/bin/pip" install --quiet --upgrade pip "dmgbuild>=1.6.7"
-          "$RUNNER_TEMP/dmgbuild-venv/bin/python" -c "import dmgbuild, ds_store, mac_alias; print('dmgbuild ready:', getattr(dmgbuild, '__version__', 'ok'))"
-          echo "DMGBUILD_VENV=$RUNNER_TEMP/dmgbuild-venv" >> "$GITHUB_ENV"
-          echo "DMGBUILD_BIN=$RUNNER_TEMP/dmgbuild-venv/bin/dmgbuild" >> "$GITHUB_ENV"
+          DMGBUILD_VENV="$HOME/.cache/fabushi-dmgbuild-venv"
+          if ! "$DMGBUILD_VENV/bin/python" -c "import dmgbuild, ds_store, mac_alias" 2>/dev/null; then
+            rm -rf "$DMGBUILD_VENV"
+            DMGBUILD_PY="$(command -v python3.13 || command -v python3.12 || command -v python3.11 || command -v python3)"
+            "$DMGBUILD_PY" -m venv "$DMGBUILD_VENV"
+            "$DMGBUILD_VENV/bin/pip" install --quiet --upgrade pip "dmgbuild>=1.6.7"
+          fi
+          "$DMGBUILD_VENV/bin/python" -c "import dmgbuild, ds_store, mac_alias; print('dmgbuild ready:', getattr(dmgbuild, '__version__', 'ok'))"
+          echo "DMGBUILD_VENV=$DMGBUILD_VENV" >> "$GITHUB_ENV"
+          echo "DMGBUILD_BIN=$DMGBUILD_VENV/bin/dmgbuild" >> "$GITHUB_ENV"
+
+      - name: Save Styled DMG Tooling Cache (main dispatch only)
+        if: github.ref == 'refs/heads/main' && steps.cache-dmgbuild.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/fabushi-dmgbuild-venv
+          key: dmgbuild-venv-v1-${{ runner.os }}-${{ runner.arch }}-1.6.7
+
+      - name: Restore Blood Toolchain v${{ env.BLOOD_VERSION }}
+        id: cache-toolchain
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.local/blood
+          key: blood-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
 
       - name: Install Blood v${{ env.BLOOD_VERSION }}
         shell: bash
         run: |
-          mkdir -p "$HOME/.local/blood"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz" \
-            | tar -xz -C "$HOME/.local/blood"
-          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
-          "$HOME/.local/blood/blood" --version
+          set -euo pipefail
+          BLOOD_DIR="$HOME/.local/blood"
+          if [ ! -x "$BLOOD_DIR/blood" ]; then
+            mkdir -p "$BLOOD_DIR"
+            curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz" \
+              | tar -xz -C "$BLOOD_DIR"
+          fi
+          echo "$BLOOD_DIR" >> "$GITHUB_PATH"
+          "$BLOOD_DIR/blood" --version
+
+      - name: Save Blood Toolchain Cache (main dispatch only)
+        if: github.ref == 'refs/heads/main' && steps.cache-toolchain.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.local/blood
+          key: blood-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Restore Blood Build & Store Cache
+        id: cache-blood
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/blood
+            ~/.cache/blood-store
+          key: blood-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-${{ hashFiles('packages/**/*.blood') }}
+          restore-keys: |
+            blood-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-
+            blood-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
 
       - name: Verify, Build, Sign, Notarize & Package macOS Styled DMG
         shell: bash
         env:
+          VERSION: ${{ needs.resolve-tag.outputs.version }}
+          PROFILE: ${{ needs.resolve-tag.outputs.profile }}
           MACOS_CODESIGN_IDENTITY: ${{ env.MACOS_CODESIGN_IDENTITY }}
           MACOS_INSTALLER_IDENTITY: ${{ env.MACOS_INSTALLER_IDENTITY }}
           APPLE_TEAM_ID: ${{ env.APPLE_TEAM_ID_RESOLVED }}
@@ -217,34 +390,53 @@ jobs:
           APPLE_NOTARIZE: ${{ env.APPLE_NOTARIZE }}
         run: |
           set -euo pipefail
-          VERSION="${{ needs.resolve-tag.outputs.version }}"
+          export BLOOD_CACHE_DIR="$HOME/.cache/blood"
+          export BLOOD_DB="$HOME/.cache/blood-store"
+          mkdir -p "$BLOOD_CACHE_DIR" "$BLOOD_DB" build/bin release/macos
+          chmod 755 "$BLOOD_CACHE_DIR" "$BLOOD_DB"
+
           blood pkg fetch
-          blood check
-          blood lint
-          blood test
-          mkdir -p build/bin release/macos
-          blood build --release fabushi_server.main -o build/bin/fabushi-server
-          blood build --release fabushi_miniapp_server.main -o build/bin/fabushi-miniapp-server
-          blood build --release fabushi_desktop.main -o build/bin/fabushi-desktop
-          blood build --release fabushi_tui.main -o build/bin/fabushi-tui
-          blood build --release fabushi_cli.main -o build/bin/fabushi-cli
-          blood build --release fabushi_remote_daemon.main -o build/bin/fabushi-remote-daemon
-          blood build --release fabushi_verify.main -o build/bin/fabushi-verify
+
+          BUILD_ARGS=(--release)
+          if [ "$PROFILE" = "full" ]; then
+            echo ">>> Full quality gate enabled (stable release)"
+            blood check
+            blood lint
+            blood test
+          else
+            echo ">>> Fast prerelease route enabled (skipping redundant check/lint/test; CI gates commits)"
+            HAS_WARM_OBJS="$(python3 -c 'import os,sys; d=sys.argv[1]; print("1" if os.path.isdir(d) and any(fs for _,_,fs in os.walk(d)) else "0")' "$BLOOD_CACHE_DIR/objs")"
+            if [ "${{ github.ref }}" != "refs/heads/main" ] && [ "$HAS_WARM_OBJS" != "1" ]; then
+              echo ">>> Cold object cache on prerelease tag: using --opt=1 for faster cold LLVM compile"
+              BUILD_ARGS+=(--opt=1)
+            else
+              echo ">>> Warm object cache detected (or warming main): using standard --release to hit cached -O2 objects"
+            fi
+          fi
+
+          blood build "${BUILD_ARGS[@]}" fabushi_server.main -o build/bin/fabushi-server
+          blood build "${BUILD_ARGS[@]}" fabushi_miniapp_server.main -o build/bin/fabushi-miniapp-server
+          blood build "${BUILD_ARGS[@]}" fabushi_desktop.main -o build/bin/fabushi-desktop
+          blood build "${BUILD_ARGS[@]}" fabushi_tui.main -o build/bin/fabushi-tui
+          blood build "${BUILD_ARGS[@]}" fabushi_cli.main -o build/bin/fabushi-cli
+          blood build "${BUILD_ARGS[@]}" fabushi_remote_daemon.main -o build/bin/fabushi-remote-daemon
+          blood build "${BUILD_ARGS[@]}" fabushi_verify.main -o build/bin/fabushi-verify
+
           ./build/bin/fabushi-verify
           ./build/bin/fabushi-desktop --headless-probe
 
-          NOTARIZE_FLAG=""
+          PKG_ARGS=(
+            --version "$VERSION"
+            --arch arm64
+            --bin-dir build/bin
+            --out-dir release/macos
+            --require-styled-dmg
+            --dmgbuild "$DMGBUILD_BIN"
+          )
           if [ "${APPLE_NOTARIZE:-0}" = "1" ]; then
-            NOTARIZE_FLAG="--notarize"
+            PKG_ARGS+=(--notarize)
           fi
-          python3 scripts/package_macos.py \
-            --version "$VERSION" \
-            --arch arm64 \
-            --bin-dir build/bin \
-            --out-dir release/macos \
-            --require-styled-dmg \
-            --dmgbuild "$DMGBUILD_BIN" \
-            ${NOTARIZE_FLAG}
+          python3 scripts/package_macos.py "${PKG_ARGS[@]}"
           ls -lh release/macos/
 
       - name: Verify Styled Drag-to-Applications DMG Layout & Gatekeeper Assessment
@@ -309,11 +501,11 @@ jobs:
       - name: Upload macOS Installers to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+          VERSION: ${{ needs.resolve-tag.outputs.version }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          TAG="${{ needs.resolve-tag.outputs.tag }}"
-          VERSION="${{ needs.resolve-tag.outputs.version }}"
           # If notarized mode skipped unsigned .pkg, remove any stale unsigned .pkg from the release
           if [ "${APPLE_NOTARIZE:-0}" = "1" ] && [ ! -f "release/macos/Fabushi-${VERSION}-macos-arm64.pkg" ]; then
             gh release delete-asset "$TAG" "Fabushi-${VERSION}-macos-arm64.pkg" --repo "${GITHUB_REPOSITORY}" --yes || true
@@ -325,7 +517,7 @@ jobs:
             release/macos/fabushi-remote-daemon-*
             release/macos/latest-mac.json
           )
-          gh release upload "$TAG" --repo "${GITHUB_REPOSITORY}" "${FILES[@]}" --clobber || true
+          gh release upload "$TAG" --repo "${GITHUB_REPOSITORY}" "${FILES[@]}" --clobber
 
       - name: Clean Up Temporary Signing Keychain
         if: always()
@@ -335,31 +527,96 @@ jobs:
             security delete-keychain "$SIGNING_KEYCHAIN_PATH" || true
           fi
 
-      - name: Upload macOS Artifacts
+      - name: Upload macOS Checksum Manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: checksums-macos
+          path: release/macos/SHA256SUMS-macos.txt
+          compression-level: 0
+
+      - name: Upload macOS Backup Artifacts (full profile only)
+        if: needs.resolve-tag.outputs.profile == 'full'
         uses: actions/upload-artifact@v4
         with:
           name: release-macos-arm64
           path: release/macos/*
+          compression-level: 0
+
+      - name: Save Blood Build & Store Cache (main dispatch only)
+        if: github.ref == 'refs/heads/main' && steps.cache-blood.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/blood
+            ~/.cache/blood-store
+          key: blood-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-${{ hashFiles('packages/**/*.blood') }}
 
   build-windows:
-    name: Build Windows Installers (-setup.exe, .zip)
+    name: Build Windows Installers (${{ needs.resolve-tag.outputs.profile }})
     needs: resolve-tag
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
+      - name: Exclude Build & Cache Paths from Windows Defender
+        shell: pwsh
+        run: |
+          $BloodCacheRoot = Join-Path $env:USERPROFILE "AppData\Local\blood"
+          $BloodToolDir   = Join-Path $env:USERPROFILE ".local\blood"
+          foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $BloodCacheRoot, $BloodToolDir)) {
+            New-Item -ItemType Directory -Force -Path $p | Out-Null
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+            } catch {
+              Write-Warning "Defender exclusion skipped for ${p}: $_"
+            }
+          }
+
+      - name: Restore Blood Toolchain v${{ env.BLOOD_VERSION }}
+        id: cache-toolchain
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.local/blood
+          key: blood-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
       - name: Install Blood v${{ env.BLOOD_VERSION }}
         shell: pwsh
         run: |
-          $BloodDir = "$env:USERPROFILE\.local\blood"
-          New-Item -ItemType Directory -Force -Path $BloodDir | Out-Null
-          $ZipPath = "$env:TEMP\blood-${env:BLOOD_VERSION}-windows-x86_64.zip"
-          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v${env:BLOOD_VERSION}/blood-${env:BLOOD_VERSION}-windows-x86_64.zip" -OutFile $ZipPath
-          Expand-Archive -Path $ZipPath -DestinationPath $BloodDir -Force
-          $BloodExe = Get-ChildItem -Path $BloodDir -Filter "blood.exe" -Recurse | Select-Object -First 1
-          if (-not $BloodExe) { throw "blood.exe not found after extraction" }
+          $ErrorActionPreference = "Stop"
+          $BloodDir = Join-Path $env:USERPROFILE ".local\blood"
+          $BloodExe = Get-ChildItem -Path $BloodDir -Filter "blood.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $BloodExe) {
+            New-Item -ItemType Directory -Force -Path $BloodDir | Out-Null
+            $ZipPath = "$env:TEMP\blood-${env:BLOOD_VERSION}-windows-x86_64.zip"
+            Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v${env:BLOOD_VERSION}/blood-${env:BLOOD_VERSION}-windows-x86_64.zip" -OutFile $ZipPath
+            Expand-Archive -Path $ZipPath -DestinationPath $BloodDir -Force
+            Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+            $BloodExe = Get-ChildItem -Path $BloodDir -Filter "blood.exe" -Recurse | Select-Object -First 1
+            if (-not $BloodExe) { throw "blood.exe not found after extraction" }
+          }
           $BloodExe.Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & $BloodExe.FullName --version
+
+      - name: Save Blood Toolchain Cache (main dispatch only)
+        if: github.ref == 'refs/heads/main' && steps.cache-toolchain.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.local/blood
+          key: blood-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Restore Blood Build & Store Cache
+        id: cache-blood
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/AppData/Local/blood/cache
+            ~/AppData/Local/blood/store
+          key: blood-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-${{ hashFiles('packages/**/*.blood') }}
+          restore-keys: |
+            blood-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-
+            blood-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
 
       - name: Ensure Inno Setup 6 (ISCC)
         shell: pwsh
@@ -371,15 +628,40 @@ jobs:
 
       - name: Verify, Build & Package Windows Installers
         shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve-tag.outputs.version }}
+          PROFILE: ${{ needs.resolve-tag.outputs.profile }}
         run: |
-          $Version = "${{ needs.resolve-tag.outputs.version }}"
+          $BloodCacheDir = Join-Path $env:USERPROFILE "AppData\Local\blood\cache"
+          $BloodDbDir    = Join-Path $env:USERPROFILE "AppData\Local\blood\store"
+          New-Item -ItemType Directory -Force -Path $BloodCacheDir, $BloodDbDir, "build\bin", "release\windows" | Out-Null
+          $env:BLOOD_CACHE_DIR = $BloodCacheDir
+          $env:BLOOD_DB        = $BloodDbDir
+
           blood pkg fetch
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          blood check
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          blood test
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Force -Path "build\bin", "release\windows" | Out-Null
+
+          $BuildArgs = @("--release")
+          if ($env:PROFILE -eq "full") {
+            Write-Host ">>> Full quality gate enabled (stable release)"
+            blood check
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            blood lint
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            blood test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host ">>> Fast prerelease route enabled (skipping redundant check/lint/test; CI gates commits)"
+            $ObjsDir = Join-Path $BloodCacheDir "objs"
+            $HasWarmObjs = (Test-Path $ObjsDir) -and ($null -ne (Get-ChildItem -Path $ObjsDir -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1))
+            if ("${{ github.ref }}" -ne "refs/heads/main" -and -not $HasWarmObjs) {
+              Write-Host ">>> Cold object cache on prerelease tag: using --opt=1 for faster cold LLVM compile"
+              $BuildArgs += "--opt=1"
+            } else {
+              Write-Host ">>> Warm object cache detected (or warming main): using standard --release to hit cached -O2 objects"
+            }
+          }
+
           $Targets = @(
             @("fabushi_server.main", "build\bin\fabushi-server.exe"),
             @("fabushi_miniapp_server.main", "build\bin\fabushi-miniapp-server.exe"),
@@ -391,15 +673,16 @@ jobs:
           )
           foreach ($t in $Targets) {
             Write-Host ">>> Building $($t[0]) -> $($t[1])"
-            blood build --release $t[0] -o $t[1]
+            blood build @BuildArgs $t[0] -o $t[1]
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
           .\build\bin\fabushi-verify.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\build\bin\fabushi-desktop.exe --headless-probe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/package_windows.py `
-            --version "$Version" `
+            --version "$env:VERSION" `
             --arch x86_64 `
             --bin-dir build\bin `
             --out-dir release\windows `
@@ -410,58 +693,77 @@ jobs:
       - name: Upload Windows Installers to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
         shell: pwsh
         run: |
-          $Tag = "${{ needs.resolve-tag.outputs.tag }}"
           $Files = @(Get-ChildItem -Path "release\windows\*" -Include *.exe,*.zip,latest-windows.json -File | ForEach-Object { $_.FullName })
           if ($Files.Count -eq 0) { throw "No Windows release installers found in release\windows" }
           Write-Host "Uploading Windows installers: $($Files -join ', ')"
-          gh release upload "$Tag" --repo "${env:GITHUB_REPOSITORY}" @Files --clobber
+          gh release upload "$env:TAG" --repo "${env:GITHUB_REPOSITORY}" @Files --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Upload Windows Artifacts
+      - name: Upload Windows Checksum Manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: checksums-windows
+          path: release/windows/SHA256SUMS-windows.txt
+          compression-level: 0
+
+      - name: Upload Windows Backup Artifacts (full profile only)
+        if: needs.resolve-tag.outputs.profile == 'full'
         uses: actions/upload-artifact@v4
         with:
           name: release-windows-x86_64
           path: release/windows/*
+          compression-level: 0
+
+      - name: Save Blood Build & Store Cache (main dispatch only)
+        if: github.ref == 'refs/heads/main' && steps.cache-blood.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/AppData/Local/blood/cache
+            ~/AppData/Local/blood/store
+          key: blood-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('workspace.blood', 'package.lock') }}-${{ hashFiles('packages/**/*.blood') }}
 
   publish-release:
     name: Combine Checksums & Finalize Release
     needs: [resolve-tag, build-linux, build-macos, build-windows]
-    if: always() && (needs.build-linux.result == 'success' || needs.build-macos.result == 'success' || needs.build-windows.result == 'success')
+    if: always() && needs.resolve-tag.result == 'success' && (needs.build-linux.result == 'success' || needs.build-macos.result == 'success' || needs.build-windows.result == 'success')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with:
-          path: artifacts
+          pattern: checksums-*
+          path: checksums
           merge-multiple: true
 
-      - name: Combine SHA256SUMS.txt & Upload All Release Assets
+      - name: Combine SHA256SUMS.txt & Finalize Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve-tag.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.resolve-tag.outputs.is_prerelease }}
+          LINUX_RESULT: ${{ needs.build-linux.result }}
+          MACOS_RESULT: ${{ needs.build-macos.result }}
+          WINDOWS_RESULT: ${{ needs.build-windows.result }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          TAG="${{ needs.resolve-tag.outputs.tag }}"
-          cat artifacts/SHA256SUMS-*.txt | sort -k2 -u > artifacts/SHA256SUMS.txt
-          cat artifacts/SHA256SUMS.txt
-          PRERELEASE_FLAG=""
-          if [[ "${TAG}" == *-* ]]; then
-            PRERELEASE_FLAG="--prerelease"
-          fi
-          mapfile -t UPLOAD_FILES < <(
-            for f in artifacts/*.dmg artifacts/*.pkg artifacts/*.exe artifacts/*.deb artifacts/*.rpm artifacts/*.zip artifacts/*.tar.gz artifacts/fabushi-remote-daemon-* artifacts/latest-*.json artifacts/SHA256SUMS.txt; do
-              if [ -f "$f" ]; then
-                printf '%s\n' "$f"
-              fi
-            done | sort -u
-          )
-          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" "${UPLOAD_FILES[@]}" --clobber
-          else
-            gh release create "${TAG}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              "${UPLOAD_FILES[@]}" \
-              --title "Blood-Fabushi ${TAG}" \
-              --generate-notes \
-              ${PRERELEASE_FLAG}
+          cat checksums/SHA256SUMS-*.txt | sort -k2 -u > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            SHA256SUMS.txt \
+            --clobber
+
+          if [ "${IS_PRERELEASE}" != "true" ]; then
+            if [ "${LINUX_RESULT}" != "success" ] || [ "${MACOS_RESULT}" != "success" ] || [ "${WINDOWS_RESULT}" != "success" ]; then
+              echo "::error::Stable release ${TAG} had failed platform builds (linux=${LINUX_RESULT}, macos=${MACOS_RESULT}, windows=${WINDOWS_RESULT}); keeping release in draft state."
+              exit 1
+            fi
+            IS_DRAFT="$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft --jq .isDraft)"
+            if [ "${IS_DRAFT}" = "true" ]; then
+              gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --draft=false
+              echo "Published stable release ${TAG}."
+            fi
           fi
