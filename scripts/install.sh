@@ -38,11 +38,14 @@ case "$OS" in
     mkdir -p "$TARGET_APP_DIR" "$INSTALL_DIR"
     rm -rf "${TARGET_APP_DIR}/${APP_NAME}"
     cp -R "$APP_SRC" "${TARGET_APP_DIR}/${APP_NAME}"
-    for bin in fabushi fabushi-cli fabushi-server fabushi-miniapp-server fabushi-tui fabushi-remote-daemon fabushi-verify; do
+    for bin in fabushi-cli fabushi-server fabushi-miniapp-server fabushi-tui fabushi-remote-daemon fabushi-verify; do
       if [ -x "${TARGET_APP_DIR}/${APP_NAME}/Contents/MacOS/${bin}" ]; then
         ln -sf "${TARGET_APP_DIR}/${APP_NAME}/Contents/MacOS/${bin}" "${INSTALL_DIR}/${bin}"
       fi
     done
+    if [ -x "${TARGET_APP_DIR}/${APP_NAME}/Contents/MacOS/fabushi-cli" ]; then
+      ln -sf "${TARGET_APP_DIR}/${APP_NAME}/Contents/MacOS/fabushi-cli" "${INSTALL_DIR}/fabushi"
+    fi
     echo "Installed ${APP_NAME} -> ${TARGET_APP_DIR}/${APP_NAME}"
     echo "CLI & services linked into ${INSTALL_DIR}"
     ;;

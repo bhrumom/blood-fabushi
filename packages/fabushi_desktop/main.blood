@@ -83,6 +83,45 @@ priv fn write_stdout_line(text: str) -> u8 needs { std.sys.Stdio } {
     0u8
 }
 
+priv fn desktop_window_title() -> str {
+    "${fabushi_core.BRAND_NAME} ${fabushi_core.APP_VERSION}"
+}
+
+priv fn desktop_shell(s: DesktopState, mut sh: ui.app.Shell<ui.app.Main, DesktopMsg>) {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(1280.0f32, 800.0f32),
+            min: .Some(ui.app.Size.new(480.0f32, 520.0f32)),
+        },
+        theme: s.ui_kit_theme(),
+        capacity: 512u64,
+    }
+    sh.window_with(ui.app.MAIN, desktop_window_title(), spec)
+    sh.on_change { info =>
+        let w = if info.w >= 320.0f32 { info.w.to_u32() } else { 320u32 }
+        let h = if info.h >= 320.0f32 { info.h.to_u32() } else { 320u32 }
+        DesktopMsg.ResizeViewport(w, h)
+    }
+}
+
+priv fn draw_desktop_window(_win: ui.app.Main, s: DesktopState, mut v: ui.View<DesktopMsg>) {
+    draw_desktop(s, mut v)
+}
+
+priv fn run_native_desktop() -> u8 needs { ui.WindowHost } {
+    let r = ui.app.Runner.open<ui.app.Main, DesktopMsg>()
+    defer r.close()
+    let state = DesktopState.new()
+    desktop_shell(state, mut r.sh)
+    r.reconcile_windows()
+    if !r.is_open(ui.app.MAIN) {
+        return 2u8
+    }
+    while r.next(mut state, desktop_shell, draw_desktop_window, update_desktop) {
+    }
+    0u8
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -101,7 +140,7 @@ pub fn main() -> u8 {
             }
         }
         if show_help {
-            let usage = "fabushi-desktop ${fabushi_core.APP_VERSION} — Pure-Blood Native GPU Desktop GUI\nUsage: fabushi-desktop [--help] [--version] [--headless-probe]\n"
+            let usage = "fabushi-desktop ${fabushi_core.APP_VERSION} — Pure-Blood Native GPU Desktop GUI\nUsage: fabushi-desktop [--help] [--version] [--headless-probe] [--headless-render <png> --frames <n>]\n"
             return write_stdout_line(usage)
         }
         if show_version {
@@ -117,8 +156,13 @@ pub fn main() -> u8 {
         }
     }
 
-    let title = "${fabushi_core.BRAND_NAME} ${fabushi_core.APP_VERSION}"
-    provide { ui.WindowHost } {
-        ui.app.run(title, 1280.0f32, 800.0f32, DesktopState.new(), draw_desktop, update_desktop)
+    let exit_code = provide { ui.WindowHost } {
+        run_native_desktop()
     }
+    if exit_code != 0u8 {
+        provide { std.sys.Host } {
+            std.sys.Stdio.eprintln("fabushi-desktop: failed to open native GPU window (exit=${exit_code})")
+        }
+    }
+    exit_code
 }

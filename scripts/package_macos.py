@@ -46,8 +46,10 @@ DMG_GRID_SPACING = 54  # Must remain < 100 or macOS Finder ignores saved .DS_Sto
 DMG_APP_ICON_POS = (168, 196)
 DMG_APPLICATIONS_ICON_POS = (432, 196)
 
+# Never place a lowercase "fabushi" binary alongside "Fabushi" in Contents/MacOS/:
+# macOS APFS is case-insensitive by default, so copying "fabushi" overwrites "Fabushi" (fabushi-desktop)!
+# CLI launchers symlink `fabushi` -> `Contents/MacOS/fabushi-cli` instead.
 COMPANION_BINARIES = [
-    ("fabushi-cli", "fabushi"),
     ("fabushi-cli", "fabushi-cli"),
     ("fabushi-server", "fabushi-server"),
     ("fabushi-miniapp-server", "fabushi-miniapp-server"),
@@ -289,20 +291,27 @@ def build_app_bundle(
     if not desktop_src.is_file():
         raise FileNotFoundError(f"Missing required desktop binary: {desktop_src}")
 
+    desktop_sha = sha256_file(desktop_src)
     main_exec = macos_dir / "Fabushi"
     shutil.copy2(desktop_src, main_exec)
     make_executable(main_exec)
 
-    seen: set[str] = set()
+    seen_lower: set[str] = {main_exec.name.lower()}
     for src_name, dst_name in COMPANION_BINARIES:
-        if dst_name in seen:
-            continue
+        key = dst_name.lower()
+        if key in seen_lower:
+            raise ValueError(
+                f"Case-insensitive collision in Contents/MacOS/: {dst_name!r} conflicts with existing binary"
+            )
         src = bin_dir / src_name
         if src.is_file():
             dst = macos_dir / dst_name
             shutil.copy2(src, dst)
             make_executable(dst)
-            seen.add(dst_name)
+            seen_lower.add(key)
+
+    if sha256_file(main_exec) != desktop_sha:
+        raise RuntimeError("Contents/MacOS/Fabushi was modified after copying fabushi-desktop!")
 
     generate_icns(repo_root, res_dir / "AppIcon.icns", is_beta=is_beta)
 
@@ -319,6 +328,7 @@ def build_app_bundle(
             shutil.copy2(p, res_dir / plist_name)
 
     info_plist = {
+        "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleName": app_name,
         "CFBundleDisplayName": app_name,
         "CFBundleIdentifier": bundle_id,
@@ -328,6 +338,7 @@ def build_app_bundle(
         "CFBundleSignature": "FBSH",
         "CFBundleExecutable": "Fabushi",
         "CFBundleIconFile": "AppIcon",
+        "NSPrincipalClass": "NSApplication",
         "LSMinimumSystemVersion": "13.0",
         "LSApplicationCategoryType": "public.app-category.social-networking",
         "NSHighResolutionCapable": True,
@@ -506,9 +517,10 @@ def build_pkg(
             'LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"\n'
             'if [ -x "$LSREGISTER" ]; then "$LSREGISTER" -f "$APP_PATH" || true; fi\n'
             "mkdir -p /usr/local/bin\n"
-            "for tool in fabushi fabushi-cli fabushi-server fabushi-miniapp-server fabushi-tui fabushi-remote-daemon fabushi-verify; do\n"
+            "for tool in fabushi-cli fabushi-server fabushi-miniapp-server fabushi-tui fabushi-remote-daemon fabushi-verify; do\n"
             '  if [ -x "${APP_BIN}/${tool}" ]; then ln -sf "${APP_BIN}/${tool}" "/usr/local/bin/${tool}"; fi\n'
             "done\n"
+            'if [ -x "${APP_BIN}/fabushi-cli" ]; then ln -sf "${APP_BIN}/fabushi-cli" "/usr/local/bin/fabushi"; fi\n'
             'CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"\n'
             'if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then\n'
             '  sudo -u "$CONSOLE_USER" /usr/bin/open -a "$APP_PATH" || true\n'

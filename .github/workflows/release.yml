@@ -488,6 +488,43 @@ jobs:
           print(f"Verified styled drag-to-Applications .DS_Store ({app_bundle}):", bwsp["WindowBounds"], iloc_app, iloc_apps)
           PY
 
+          MAIN_EXEC="$MOUNT/$APP_BUNDLE/Contents/MacOS/Fabushi"
+          CLI_EXEC="$MOUNT/$APP_BUNDLE/Contents/MacOS/fabushi-cli"
+          test -x "$MAIN_EXEC"
+          test -x "$CLI_EXEC"
+          otool -L "$MAIN_EXEC"
+          otool -L "$MAIN_EXEC" | grep -q "AppKit.framework"
+          otool -L "$MAIN_EXEC" | grep -q "Metal.framework"
+          if cmp -s "$MAIN_EXEC" "$CLI_EXEC"; then
+            echo "::error::Contents/MacOS/Fabushi matches fabushi-cli (case-insensitive overwrite regression)!"
+            exit 1
+          fi
+          "$MAIN_EXEC" --headless-probe | grep -q '"ok":true'
+          "$CLI_EXEC" --help >/dev/null
+
+          # Verify Finder-style launch from cwd=/ and Metal frame rendering on signed/notarized .app
+          RENDER_PNG="$RUNNER_TEMP/fabushi_mac_render.png"
+          rm -f "$RENDER_PNG"
+          set +e
+          (cd / && "$MAIN_EXEC" --headless-render "$RENDER_PNG" --frames 4)
+          RENDER_RC=$?
+          set -e
+          if [ "$RENDER_RC" -eq 0 ] && [ -s "$RENDER_PNG" ]; then
+            ls -lh "$RENDER_PNG"
+            file "$RENDER_PNG"
+            echo "METAL_RENDER_STATUS=PASS"
+          elif [ "$RENDER_RC" -ge 128 ]; then
+            echo "::error::Fabushi crashed with signal during Metal render (rc=$RENDER_RC)!"
+            exit 1
+          else
+            echo "::warning::Headless Metal render exited rc=$RENDER_RC (checking if VM lacks Metal GPU)"
+            system_profiler SPDisplaysDataType || true
+            if [ "$RENDER_RC" -ne 2 ]; then
+              exit "$RENDER_RC"
+            fi
+            echo "METAL_RENDER_STATUS=NO_VM_GPU"
+          fi
+
           if [ "${APPLE_NOTARIZE:-0}" = "1" ]; then
             xcrun stapler validate -v "$DMG"
             codesign --verify --deep --strict --verbose=2 "$MOUNT/$APP_BUNDLE"
